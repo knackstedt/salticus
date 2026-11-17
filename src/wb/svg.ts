@@ -13,7 +13,8 @@ import {
   rectRadius,
   type Frame, type MeasureFn,
 } from "./geometry";
-import { STROKE_COLORS, FILL_COLORS, STICKY_COLORS, textLayout, mdParseLine, mdWrapLine } from "./draw";
+import { STROKE_COLORS, FILL_COLORS, STICKY_COLORS, mdParseLine, mdWrapLine } from "./draw";
+import { richLayout, type SpanField } from "./richtext";
 
 const esc = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -29,7 +30,7 @@ const n = (v: number) => Math.round(v * 100) / 100;
 function fontFam(font: string | undefined): string {
   if (font === "mono") return "'JetBrains Mono', monospace";
   if (font === "inter") return "Inter, system-ui, sans-serif";
-  return "Caveat, 'Segoe Print', cursive";
+  return "'Shantell Sans', 'Segoe Print', cursive";
 }
 
 /** World-space AABB of one item (bound linears use resolved endpoints). */
@@ -113,7 +114,7 @@ function arrowheadSvg(kind: string | undefined, tipX: number, tipY: number, ang:
   return `<polyline points="${n(lx)},${n(ly)} ${n(tipX)},${n(tipY)} ${n(rx)},${n(ry)}" fill="none" stroke="${color}" stroke-width="${n(lw)}" stroke-linecap="round" stroke-linejoin="round"/>`;
 }
 
-function textLinesSvg(it: WbItem, f: Frame): string {
+function textLinesSvg(it: WbItem, f: Frame, measure: MeasureFn): string {
   const str = it.kind === "sticky" || it.kind === "text" ? (it.text ?? "") : (it.boundText ?? "");
   if (!str) return "";
   const fs = wbFontSize(it);
@@ -144,22 +145,32 @@ function textLinesSvg(it: WbItem, f: Frame): string {
     return `<g font-family="${fam}">${parts.join("")}</g>`;
   }
 
-  const lay = textLayout(it, str, measureStub(it));
+  const field: SpanField = it.kind === "text" ? "text" : "boundText";
+  const lay = richLayout(it, field, measure);
   const isBound = it.kind !== "text";
-  const totalH = lay.lines.length * fs * 1.25;
-  let wy = f.y + (isBound ? Math.max(8, (f.h - totalH) / 2) : 8);
+  const wy0 = it.kind === "text" ? f.y
+    : f.y + Math.max(8, (f.h - lay.textH) / 2);
   const parts: string[] = [];
   lay.lines.forEach(l => {
     const wx = isBound ? f.x + f.w / 2 - l.w / 2 : f.x + lay.padX;
-    parts.push(`<text x="${n(wx)}" y="${n(wy + fs * 0.82)}" font-size="${n(fs)}" fill="${col}">${esc(l.str) || " "}</text>`);
-    wy += fs * 1.25;
+    const baseline = wy0 + l.y + l.h * 0.71;
+    let inner = "";
+    l.segs.forEach(seg => {
+      if (!seg.str) return;
+      const st = seg.st;
+      const attrs: string[] = [`x="${n(wx + seg.x)}"`];
+      if (st?.b) attrs.push('font-weight="700"');
+      if (seg.r.ital) attrs.push('font-style="italic"');
+      const deco = [st?.u ? "underline" : "", st?.s ? "line-through" : ""].filter(Boolean).join(" ");
+      if (deco) attrs.push(`text-decoration="${deco}"`);
+      if (typeof st?.c === "number") attrs.push(`fill="${css(STROKE_COLORS[st.c % STROKE_COLORS.length]!)}"`);
+      if (st?.px) attrs.push(`font-size="${n(st.px)}"`);
+      if (st?.f) attrs.push(`font-family="${fontFam(st.f)}"`);
+      inner += `<tspan ${attrs.join(" ")}>${esc(seg.str)}</tspan>`;
+    });
+    parts.push(`<text y="${n(baseline)}" font-size="${n(fs)}" fill="${col}">${inner || " "}</text>`);
   });
   return `<g font-family="${fam}">${parts.join("")}</g>`;
-}
-
-// crude width stub for SVG wrapping — real metrics live in the runtime cache
-function measureStub(it: WbItem): MeasureFn {
-  return (_f, size, t) => t.length * size * (it.font === "hand" ? 0.45 : 0.52);
 }
 
 export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
@@ -178,16 +189,16 @@ export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
     case "rect": {
       const rx = rectRadius(it, f);
       return `<rect x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" rx="${n(rx)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f);
+        + textLinesSvg(it, f, measure);
     }
     case "diamond": {
       const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
       return `<polygon points="${n(cx)},${n(f.y)} ${n(f.x + f.w)},${n(cy)} ${n(cx)},${n(f.y + f.h)} ${n(f.x)},${n(cy)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f);
+        + textLinesSvg(it, f, measure);
     }
     case "ellipse": {
       return `<ellipse cx="${n(f.x + f.w / 2)}" cy="${n(f.y + f.h / 2)}" rx="${n(f.w / 2)}" ry="${n(f.h / 2)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f);
+        + textLinesSvg(it, f, measure);
     }
     case "line":
     case "arrow": {
@@ -203,7 +214,7 @@ export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
         const sa = Math.atan2(pts[1]! - pts[3]!, pts[0]! - pts[2]!);
         s += arrowheadSvg(it.startArrow, pts[0]!, pts[1]!, sa, it.size, strokeCol);
       }
-      return s + textLinesSvg(it, f);
+      return s + textLinesSvg(it, f, measure);
     }
     case "image": {
       const b64 = it.asset && imgData ? imgData(it.asset) : null;
@@ -215,11 +226,11 @@ export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
         + `<text x="${n(f.x + f.w / 2)}" y="${n(f.y + f.h / 2)}" font-size="${n(Math.min(18, f.h * 0.4))}" fill="${strokeCol}" text-anchor="middle">image</text>`;
     }
     case "text":
-      return `<g${tr}>${textLinesSvg(it, f)}</g>`;
+      return `<g${tr}>${textLinesSvg(it, f, measure)}</g>`;
     case "sticky": {
       const bg = STICKY_COLORS[it.fill >= 0 ? it.fill % STICKY_COLORS.length : 0]!;
       return `<rect x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" rx="7" fill="${css(bg)}" stroke="rgba(0,0,0,0.15)" stroke-width="1"${tr}/>`
-        + `<g${tr}>${textLinesSvg(it, f)}</g>`;
+        + `<g${tr}>${textLinesSvg(it, f, measure)}</g>`;
     }
   }
   return "";

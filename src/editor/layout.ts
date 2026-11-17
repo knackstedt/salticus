@@ -12,7 +12,7 @@
 import { RunCache, type RunShape } from "../text/run-cache";
 import type { Rgba } from "../text/gpu-text";
 import { FALLBACK_FACES, faceKey } from "../text/fonts";
-import { blockBaseStyle, blockText, type Block, type Doc, type DocPos, type TextStyle } from "./model";
+import { blockBaseStyle, blockText, type Block, type Doc, type DocPos, type SpanStyle, type TextStyle } from "./model";
 import { highlightLine, type SyntaxPalette } from "./highlight";
 import { wikiLinks } from "./links";
 
@@ -63,6 +63,16 @@ export interface DocLayout {
   blocks: LaidBlock[];
   height: number;
   width: number;
+}
+
+export interface SelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Marks only the break AFTER a line (selected \n, wrap, or block edge) —
+   *  no glyphs are covered. Excluded from the format toolbar's anchor check. */
+  eol: boolean;
 }
 
 // Applied to the font's real ascent+descent (~1.21em for Inter) — lands body
@@ -348,8 +358,8 @@ export class DocLayouter {
   }
 
   /** Selection highlight rects for [a,b] (doc space): per-line quads. */
-  selectionRects(layout: DocLayout, a: DocPos, b: DocPos): { x: number; y: number; w: number; h: number }[] {
-    const out: { x: number; y: number; w: number; h: number }[] = [];
+  selectionRects(layout: DocLayout, a: DocPos, b: DocPos): SelRect[] {
+    const out: SelRect[] = [];
     if (docOrder(a, b) === 0) return out;
     layout.lines.forEach(line => {
       if (line.block < a.block || line.block > b.block) return;
@@ -357,10 +367,32 @@ export class DocLayouter {
       // wrapped blocks fell outside the line and produced phantom rects.
       const lo = Math.max(line.block === a.block ? a.offset : line.blockStart, line.blockStart);
       const hi = Math.min(line.block === b.block ? b.offset : line.blockEnd, line.blockEnd);
-      if (hi <= lo) return;
+      // The break after a line (\n, soft wrap, or block edge) owns no segment
+      // — its offset IS the line end. When the selection covers it, fill to
+      // the text-column edge (the LEFT edge for RTL runs) so it reads.
+      const lineEnd = { block: line.block, offset: line.blockEnd };
+      const through = docOrder(lineEnd, b) < 0;
+      const last = line.segments[line.segments.length - 1];
+      const rtl = !!last &&
+        (last.run.clusterOffsets[last.end] ?? 0) < (last.run.clusterOffsets[last.start] ?? 0);
+      const y = line.y + line.height * 0.08;
+      const h = line.height * 0.84;
+      if (hi <= lo) {
+        // Only the break is on this line (bare \n, block boundary, empty
+        // line) — still paint a stub or the selected break is invisible.
+        if (through && docOrder(a, lineEnd) <= 0) {
+          const x = this.xForPos(line, lineEnd);
+          out.push(rtl ? { x: 0, y, w: x, h, eol: true } : { x, y, w: layout.width - x, h, eol: true });
+        }
+        return;
+      }
       const x0 = this.xForPos(line, { block: line.block, offset: lo });
       const x1 = this.xForPos(line, { block: line.block, offset: hi });
-      out.push({ x: Math.min(x0, x1), y: line.y + line.height * 0.08, w: Math.abs(x1 - x0), h: line.height * 0.84 });
+      const lx = Math.min(x0, x1);
+      const rx = Math.max(x0, x1);
+      out.push(!through ? { x: lx, y, w: rx - lx, h, eol: false }
+        : rtl ? { x: 0, y, w: rx, h, eol: false }
+          : { x: lx, y, w: layout.width - lx, h, eol: false });
     });
     return out;
   }
@@ -401,7 +433,10 @@ export class DocLayouter {
     if (first && pos.offset <= first.blockOffset) return first.x;
     const last = line.segments[line.segments.length - 1];
     if (last) {
-      return last.x + Math.abs((last.run.clusterOffsets[last.end] ?? 0) - (last.run.clusterOffsets[last.start] ?? 0));
+      // A position just past the last segment (a \n's own offset) is the
+      // line's logical end — the right edge for LTR runs, left for RTL.
+      const lo = Math.min(last.run.clusterOffsets[last.end] ?? 0, last.run.clusterOffsets[last.start] ?? 0);
+      return last.x + ((last.run.clusterOffsets[last.end] ?? lo) - lo);
     }
     return line.indent;
   }
@@ -489,7 +524,7 @@ function lineHeightFor(block: Block, runs: { shape: RunShape | null; sizePx: num
   return Math.max(max, base.sizePx) * (block.kind === "codeblock" ? CODE_SPACING : LINE_SPACING);
 }
 
-function resolveStyle(block: Block, s: TextStyle, theme: EditorTheme): TextStyle {
+function resolveStyle(block: Block, s: SpanStyle, theme: EditorTheme): TextStyle {
   const base = blockBaseStyle(block.kind);
   const isCode = block.kind === "codeblock";
   return {

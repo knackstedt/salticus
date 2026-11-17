@@ -110,7 +110,15 @@ engine's capped `dt`.
   `getChunk()` prefers CBDT color bitmaps when present. `FaceDef.data` is
   dropped at registration (harfbuzz copies into its WASM heap, ft_shim
   reads `path`); only faces with real color strikes retain bytes inside
-  their `CbdtFont` (~50 MB of system Noto faces freed).
+  their `CbdtFont` (~50 MB of system Noto faces freed). Two shapers exist:
+  harfbuzz shapes for `clusterOffsets`/coverage, but `ft_shim`
+  (cosmic-text) owns the rasterized layout — `getRun().advance` therefore
+  comes from `ft.measure`, and only static face files may be registered
+  (neither engine applies fvar variation coordinates, so a variable font
+  renders at its default instance; regenerate instances via
+  `fonttools varLib.instancer <varfont> wght=<w> ... -o <static>.ttf`).
+  `faceFor` in `src/wb/model.ts` mirrors the shipped face set — keep
+  `WB_FACES` in sync with `FACE_FILES`.
 - `src/text/color.ts` — memoized `hex`/`withAlpha`; surfaces call these
   per-frame, don't add per-file copies.
 - `src/text/cbdt.ts` — NotoColorEmoji CBDT/CBLC parser (format-17 records:
@@ -118,4 +126,8 @@ engine's capped `dt`.
 - `src/text/image-decode.ts` — FFI wrapper for `image_shim_decode`.
 - `src/text/shaper.ts` — clusterOffsets handle descending (RTL) clusters.
 - `src/editor/layout.ts` — token widths/hit-test/caret use absolute
-  cluster-offset deltas (RTL-safe).
+  cluster-offset deltas (RTL-safe). `selectionRects` returns `SelRect[]`:
+  a selection covering a line's trailing break (\n, wrap, block edge) fills
+  to the text-column edge (left edge for RTL), and break-only rects carry
+  `eol: true` — `showToolbar` ignores them so bare-newline selections don't
+  raise the format toolbar.

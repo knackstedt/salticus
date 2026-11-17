@@ -450,7 +450,7 @@ export class KanbanSurface implements ScreenUiCompositor {
     if (!chunk || !chunk.region) return;
     const run = this.cache.getRun(face, size, str);
     const baseline = y + (run?.ascent ?? size * 0.8);
-    this.pass.text(Math.round(x + chunk.inkX), Math.round(baseline - chunk.baselineInBitmap),
+    this.pass.text(Math.round(x), Math.round(baseline - chunk.baselineInBitmap),
       chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, color);
   }
 

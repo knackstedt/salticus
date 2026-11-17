@@ -16,6 +16,13 @@ import { createLogger } from "@downdraft/engine/util/logger";
 
 const log = createLogger();
 
+// HarfBuzz positions are integers — shaping at the pixel size rounds every
+// glyph advance to whole px, drifting up to ~0.5px/glyph away from the
+// cosmic-text rasterizer's f32 layout (a 12-char run lands the caret ~3px
+// inside the last glyph). Shape at 64× and divide: subpixel positions that
+// match the rendered bitmaps.
+const SUBPX = 64;
+
 export interface ShapedRun {
   /** Total advance width in pixels (at the font scale set via sizePx). */
   advance: number;
@@ -105,12 +112,12 @@ export class TextShaper {
   metrics(key: string, sizePx: number): FaceMetrics {
     const f = this.fonts.get(key);
     if (!f) return { ascent: sizePx * 0.8, descent: sizePx * 0.2, lineGap: 0, upem: 1000 };
-    f.font.setScale(sizePx, sizePx);
+    f.font.setScale(sizePx * SUBPX, sizePx * SUBPX);
     const ext = f.font.hExtents();
     return {
-      ascent: ext.ascender,
-      descent: -ext.descender,
-      lineGap: ext.lineGap,
+      ascent: ext.ascender / SUBPX,
+      descent: -ext.descender / SUBPX,
+      lineGap: ext.lineGap / SUBPX,
       upem: f.face.upem,
     };
   }
@@ -145,7 +152,7 @@ export class TextShaper {
     }
     buf.guessSegmentProperties();
 
-    f.font.setScale(sizePx, sizePx);
+    f.font.setScale(sizePx * SUBPX, sizePx * SUBPX);
     hbShape(f.font, buf);
 
     const infos = buf.getGlyphInfos();
@@ -162,11 +169,11 @@ export class TextShaper {
     let nextBoundary = 0;
     for (let i = 0; i < infos.length; i++) {
       const cluster = Math.max(0, Math.min(text.length, infos[i]!.cluster));
-      const adv = positions[i]!.xAdvance;
+      const adv = positions[i]!.xAdvance / SUBPX;
       glyphs.push({
         glyphId: infos[i]!.codepoint,
-        penX: penX + positions[i]!.xOffset,
-        penY: penY + positions[i]!.yOffset,
+        penX: penX + positions[i]!.xOffset / SUBPX,
+        penY: penY + positions[i]!.yOffset / SUBPX,
         cluster,
       });
       if (offsets) {
@@ -188,7 +195,7 @@ export class TextShaper {
         nextBoundary = Math.max(nextBoundary, cluster + 1);
       }
       penX += adv;
-      penY += positions[i]!.yAdvance;
+      penY += positions[i]!.yAdvance / SUBPX;
     }
     if (offsets && !rtl) {
       for (let j = nextBoundary; j <= text.length; j++) offsets[j] = penX;

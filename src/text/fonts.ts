@@ -17,7 +17,7 @@ const FONTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../assets/fo
 // static-prefix subtree into dd-assets/, and import.meta.url is rewritten
 // into that tree — so this bare call is what makes FONTS_DIR resolve in
 // packaged builds. Return value intentionally unused.
-import.meta.glob("../../assets/fonts/*.ttf");
+if (typeof import.meta.glob === "function") import.meta.glob("../../assets/fonts/*.ttf");
 
 export type FontStyle = "normal" | "italic";
 export type FontFamily = "inter" | "jetbrains" | "hand";
@@ -35,14 +35,16 @@ const FACE_FILES: Record<FontFamily, Partial<Record<number, Partial<Record<FontS
   },
   jetbrains: {
     400: { normal: "JetBrainsMono-Regular.ttf", italic: "JetBrainsMono-Italic.ttf" },
-    500: { normal: "JetBrainsMono-Medium.ttf" },
-    700: { normal: "JetBrainsMono-Bold.ttf" },
+    500: { normal: "JetBrainsMono-Medium.ttf", italic: "JetBrainsMono-MediumItalic.ttf" },
+    700: { normal: "JetBrainsMono-Bold.ttf", italic: "JetBrainsMono-BoldItalic.ttf" },
   },
-  // Hand-drawn face for the whiteboard (Caveat, OFL — stands in for
-  // Excalidraw's Virgil). Variable font: both weights share the file.
+  // Hand-drawn face for the whiteboard (Shantell Sans, OFL — stands in for
+  // Excalidraw's Virgil). Static wght=400/700 instances of the variable
+  // fonts — the shaper/rasterizer never applies variation coordinates, so a
+  // bare variable file renders at its default (wght 300) for every face.
   hand: {
-    400: { normal: "Caveat-Regular.ttf" },
-    700: { normal: "Caveat-Regular.ttf" },
+    400: { normal: "ShantellSans-Regular.ttf", italic: "ShantellSans-Italic.ttf" },
+    700: { normal: "ShantellSans-Bold.ttf", italic: "ShantellSans-BoldItalic.ttf" },
   },
 };
 

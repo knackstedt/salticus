@@ -54,8 +54,6 @@ export interface ChunkBitmap {
    *  native bitmap size; `w`/`h` are the LOGICAL draw size — for color
    *  bitmap strikes the region is upscaled and the GPU stretch is free AA. */
   region: AtlasRegion | null;
-  /** Left ink edge in pen space — draw at penX + inkX (overhangs go <0). */
-  inkX: number;
   /** Draw dims in px. */
   w: number;
   h: number;
@@ -271,7 +269,13 @@ export class RunCache {
 
     const shaped = this.shaper.shape(face, text, size);
     const m = this.shaper.metrics(face, size);
-    const advance = shaped?.advance ?? Math.max(0, this.ft.measure(this.ftHandle(face), text, size));
+    // The rasterizer (ft_shim → cosmic-text) lays drawn bitmaps out with its
+    // own pen positions — harfbuzz advances drift ~0.3px/glyph away from the
+    // ink on some faces (Shantell: ~14px over a 54-char run), landing carets
+    // inside glyphs. ft.measure shares the layout engine that draws, so
+    // measure the same way we rasterize.
+    const ftAdv = this.ft.measure(this.ftHandle(face), text, size);
+    const advance = ftAdv > 0 ? ftAdv : (shaped?.advance ?? 0);
     const shape: RunShape = {
       advance,
       clusterOffsets: shaped?.clusterOffsets ?? monotonicOffsets(text.length),
@@ -324,7 +328,7 @@ export class RunCache {
       baselineInBitmap = baseline;
     }
     if (!bmp || bmp.width === 0 || bmp.height === 0) {
-      const empty: ChunkBitmap = { region: null, inkX: 0, w: 0, h: 0, baselineInBitmap: baseline };
+      const empty: ChunkBitmap = { region: null, w: 0, h: 0, baselineInBitmap: baseline };
       this.chunks.set(ck, empty);
       this.touch(ck);
       return empty;
@@ -341,7 +345,6 @@ export class RunCache {
     this.atlas.upload(region, bmp.data);
     const chunk: ChunkBitmap = {
       region,
-      inkX: color ? 0 : inkMinX(this.shaper, face, size, text),
       w: drawW,
       h: drawH,
       baselineInBitmap,
@@ -474,20 +477,4 @@ function monotonicOffsets(len: number): Float32Array {
   const o = new Float32Array(len + 1);
   for (let i = 0; i <= len; i++) o[i] = i;
   return o;
-}
-
-/** Left ink edge of a substring in pen space. Negative = overhang left of
- *  the pen origin (italic f, quotes). Derived from hb glyph extents. */
-function inkMinX(shaper: TextShaper, face: string, sizePx: number, text: string): number {
-  const f = shaper.font(face);
-  if (!f) return 0;
-  const shaped = shaper.shapeGlyphs(face, text, sizePx);
-  if (!shaped || shaped.glyphs.length === 0) return 0;
-  f.font.setScale(sizePx, sizePx);
-  let minX = Infinity;
-  for (const g of shaped.glyphs) {
-    const ext = f.font.glyphExtents(g.glyphId);
-    if (ext) minX = Math.min(minX, g.penX + ext.xBearing);
-  }
-  return minX === Infinity ? 0 : minX;
 }

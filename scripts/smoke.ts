@@ -199,6 +199,56 @@ await check("whiteboard eraser", async () => {
   assert((st.items as number) === 0, `erased all (items=${st.items})`);
 });
 
+await check("whiteboard rich text", async () => {
+  // Free text: double-click with the text tool, type, format ranges.
+  await key("t");
+  await click(600, 560);
+  await click(600, 560);
+  await Bun.sleep(150);
+  await mcp("wb_type_text", { text: "plain styled" });
+  await key("a", { ctrlKey: true });
+  await key("b", { ctrlKey: true }); // all bold
+  await key("Home");
+  await key("ArrowRight", { ctrlKey: true }); // → start of "styled"
+  await key("End", { shiftKey: true });       // select "styled"
+  await key("i", { ctrlKey: true });
+  await key("End");                            // collapse at end
+  await key("u", { ctrlKey: true });           // pending underline
+  await mcp("wb_type_text", { text: " u" });
+  let st = await mcp("wb_state");
+  const t = (st.detail as { kind: string; spans?: { text: string; st?: Record<string, unknown> }[] }[])
+    .find((i) => i.kind === "text");
+  const spans = t?.spans ?? [];
+  const allBold = spans.length > 0 && spans.every(s => s.st?.b === true);
+  const styledItalic = spans.find(s => s.text.trim() === "styled");
+  const tailU = spans.find(s => s.text === " u");
+  assert(allBold, `all bold ${JSON.stringify(spans)}`);
+  assert(styledItalic?.st?.i === true, `"styled" italic ${JSON.stringify(spans)}`);
+  assert(tailU?.st?.u === true, `pending-underline typed span ${JSON.stringify(spans)}`);
+  await key("Escape");
+  // Bound text: eraser cleared the board, so draw a fresh rect first.
+  await key("r");
+  await click(500, 400, "mousedown");
+  await click(640, 470, "mousemove");
+  await click(640, 470, "mouseup");
+  await key("v");
+  await click(640, 435); // rect right edge
+  await key("Enter");
+  st = await mcp("wb_state");
+  assert((st.editing as { field?: string } | null)?.field === "boundText", "boundText editing");
+  await mcp("wb_type_text", { text: "bold label" });
+  await key("a", { ctrlKey: true });
+  await key("b", { ctrlKey: true });
+  await key("Escape");
+  st = await mcp("wb_state");
+  const r = (st.detail as { kind: string; boundSpans?: { text: string; st?: Record<string, unknown> }[] }[])
+    .find((i) => i.kind === "rect");
+  const bspans = r?.boundSpans ?? [];
+  assert(bspans.length === 1 && bspans[0]!.text === "bold label" && bspans[0]!.st?.b === true,
+    `boundSpans ${JSON.stringify(bspans)}`);
+  await shot("wb-richtext");
+});
+
 await check("palette open/search/open", async () => {
   await key("k", { ctrlKey: true });
   await shot("palette");

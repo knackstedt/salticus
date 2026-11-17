@@ -19,20 +19,82 @@ import {
   rectRadius, roundRectSdf, unrot,
   type MeasureFn, type Frame,
 } from "./geometry";
+import {
+  richLayout, textStartY, lineBaseX, lineForOff, xInLine,
+  type RichLayout, type RichLine, type RichSeg, type SpanField,
+} from "./richtext";
 
 // ── palettes ────────────────────────────────────────────────────────────────
 
 export const STROKE_COLORS: Rgba[] = [
-  [0.92, 0.92, 0.92, 1], // ink
-  [0.93, 0.42, 0.46, 1], // red
-  [0.95, 0.65, 0.28, 1], // orange
-  [0.48, 0.80, 0.48, 1], // green
-  [0.38, 0.68, 0.98, 1], // blue
-  [0.68, 0.58, 0.98, 1], // violet
+  // Original six — persisted files reference indices 0-5; keep them stable.
+  [0.92, 0.92, 0.92, 1], // 0 ink
+  [0.93, 0.42, 0.46, 1], // 1 red
+  [0.95, 0.65, 0.28, 1], // 2 orange
+  [0.48, 0.80, 0.48, 1], // 3 green
+  [0.38, 0.68, 0.98, 1], // 4 blue
+  [0.68, 0.58, 0.98, 1], // 5 violet
+  // Expanded shades — PALETTE_ROWS lays them out light→deep per hue.
+  [0.64, 0.66, 0.72, 1], // 6 gray mid
+  [0.38, 0.40, 0.46, 1], // 7 gray deep
+  [0.96, 0.62, 0.64, 1], // 8 red light
+  [0.76, 0.24, 0.30, 1], // 9 red deep
+  [0.98, 0.78, 0.48, 1], // 10 orange light
+  [0.84, 0.48, 0.14, 1], // 11 orange deep
+  [0.98, 0.88, 0.55, 1], // 12 yellow light
+  [0.93, 0.77, 0.30, 1], // 13 yellow
+  [0.78, 0.59, 0.15, 1], // 14 yellow deep
+  [0.66, 0.90, 0.64, 1], // 15 green light
+  [0.27, 0.62, 0.34, 1], // 16 green deep
+  [0.55, 0.88, 0.82, 1], // 17 teal light
+  [0.30, 0.74, 0.71, 1], // 18 teal
+  [0.15, 0.55, 0.54, 1], // 19 teal deep
+  [0.62, 0.82, 1.00, 1], // 20 blue light
+  [0.21, 0.47, 0.84, 1], // 21 blue deep
+  [0.80, 0.72, 1.00, 1], // 22 violet light
+  [0.49, 0.37, 0.84, 1], // 23 violet deep
+  [0.97, 0.68, 0.82, 1], // 24 pink light
+  [0.92, 0.45, 0.66, 1], // 25 pink
+  [0.76, 0.26, 0.48, 1], // 26 pink deep
 ];
 export const STROKE_NAMES = ["Ink", "Red", "Orange", "Green", "Blue", "Violet"];
 
-/** Fill swatches — muted, slightly translucent so shapes stay sketchy. */
+/** Compact swatch-row subset — the original six; the rest live behind the
+ *  palette popover's expand button. */
+export const BASE_SWATCHES = [0, 1, 2, 3, 4, 5];
+
+/** Palette popup layout — each row is a hue family listed light→deep as
+ *  indices into the color palettes (STROKE_COLORS, FILL_COLORS and
+ *  STICKY_COLORS all share this hue-corresponding ordering). */
+export const PALETTE_ROWS: { name: string; idx: number[] }[] = [
+  { name: "Gray", idx: [0, 6, 7] },
+  { name: "Red", idx: [8, 1, 9] },
+  { name: "Orange", idx: [10, 2, 11] },
+  { name: "Yellow", idx: [12, 13, 14] },
+  { name: "Green", idx: [15, 3, 16] },
+  { name: "Teal", idx: [17, 18, 19] },
+  { name: "Blue", idx: [20, 4, 21] },
+  { name: "Violet", idx: [22, 5, 23] },
+  { name: "Pink", idx: [24, 25, 26] },
+];
+
+/** Derives a translucent fill swatch from a stroke color — pulled toward
+ *  its own luma and dimmed, matching the hand-tuned original six. */
+const mutedFill = (c: Rgba, a = 0.32): Rgba => {
+  const l = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+  const f = (v: number): number => Math.min(1, (v * 0.72 + l * 0.28) * 0.92);
+  return [f(c[0]), f(c[1]), f(c[2]), a];
+};
+
+/** Derives a dark sticky-paper shade from a stroke color. */
+const dimSticky = (c: Rgba): Rgba => {
+  const l = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+  const f = (v: number): number => Math.min(1, v * 0.36 + l * 0.12);
+  return [f(c[0]), f(c[1]), f(c[2]), 1];
+};
+
+/** Fill swatches — muted, slightly translucent so shapes stay sketchy.
+ *  Indices pair hue-wise with STROKE_COLORS. */
 export const FILL_COLORS: Rgba[] = [
   [0.83, 0.83, 0.83, 0.28],
   [0.88, 0.36, 0.40, 0.32],
@@ -40,8 +102,10 @@ export const FILL_COLORS: Rgba[] = [
   [0.40, 0.72, 0.40, 0.32],
   [0.32, 0.60, 0.92, 0.34],
   [0.60, 0.50, 0.94, 0.34],
+  ...STROKE_COLORS.slice(6).map((c) => mutedFill(c)),
 ];
 
+/** Sticky paper colors — dark shades; indices pair with FILL_COLORS. */
 export const STICKY_COLORS: Rgba[] = [
   [0.25, 0.25, 0.25, 1],
   [0.42, 0.28, 0.30, 1],
@@ -49,6 +113,7 @@ export const STICKY_COLORS: Rgba[] = [
   [0.24, 0.36, 0.28, 1],
   [0.24, 0.32, 0.44, 1],
   [0.34, 0.28, 0.46, 1],
+  ...STROKE_COLORS.slice(6).map(dimSticky),
 ];
 
 export { hex, withAlpha };
@@ -72,82 +137,6 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-// ── text layout (shared with the surface for caret math) ────────────────────
-
-export interface TextLine { str: string; start: number; w: number }
-export interface TextLayout {
-  lines: TextLine[];
-  lineH: number;
-  boxW: number;
-  boxH: number;
-  /** Horizontal inset applied to wrapped text (container padding). */
-  padX: number;
-  padY: number;
-}
-
-/** Layout an item's text field. For containers this wraps to the inscribed
- *  box; for text items it keeps raw lines. */
-export function textLayout(it: WbItem, text: string, measure: MeasureFn): TextLayout {
-  const size = wbFontSize(it);
-  const lineH = size * LINE_H;
-  if (it.kind === "text") {
-    const lines: TextLine[] = [];
-    let start = 0;
-    let boxW = 4;
-    text.split("\n").forEach(raw => {
-      const w = measure(it.font, size, raw) + 2;
-      lines.push({ str: raw, start, w });
-      boxW = Math.max(boxW, w);
-      start += raw.length + 1;
-    });
-    return { lines, lineH, boxW, boxH: Math.max(1, lines.length) * lineH, padX: 0, padY: 0 };
-  }
-  // Containers: inscribed box (narrower for diamond/ellipse), small padding.
-  const shrink = it.kind === "diamond" ? 0.52 : it.kind === "ellipse" ? 0.72 : 0.9;
-  const boxW = Math.max(20, it.w * shrink);
-  const padX = it.kind === "sticky" ? 12 : Math.max(6, (it.w - boxW) / 2);
-  const padY = it.kind === "sticky" ? 34 : 8;
-  const lines = wrapIndexed(text, it.font, size, boxW - 8, measure);
-  return { lines, lineH, boxW, boxH: lines.length * lineH + padY * 2, padX, padY };
-}
-
-/** Word-wrap with source-index tracking — every emitted line knows where it
- *  starts in `text`, which is what makes wrapped-text caret math possible. */
-export function wrapIndexed(text: string, font: string | undefined, size: number,
-  maxW: number, measure: MeasureFn): TextLine[] {
-  const lines: TextLine[] = [];
-  let cur = "", curStart = 0;
-  const flush = () => {
-    lines.push({ str: cur, start: curStart, w: measure(font, size, cur) + 2 });
-    cur = "";
-  };
-  const n = text.length;
-  for (let i = 0; i < n;) {
-    if (text[i] === "\n") { flush(); i++; curStart = i; continue; }
-    // Grab the next word [i, j).
-    let j = i;
-    for (; j < n && text[j] !== " " && text[j] !== "\n"; j++) {}
-    const word = text.slice(i, j);
-    const cand = cur ? cur + " " + word : word;
-    if (cur && measure(font, size, cand) > maxW) {
-      flush();
-      cur = word;
-      curStart = i;
-    } else {
-      cur = cand;
-    }
-    i = j;
-    // Skip a single space separator (its width was accounted in cand).
-    if (text[i] === " ") i++;
-    if (i >= n) break;
-    if (text[i] === "\n") continue;
-    // If we just flushed, the next word starts the new line.
-    if (!cur) curStart = i;
-  }
-  if (cur || lines.length === 0) flush();
-  return lines;
-}
-
 // ── markdown-lite (sticky notes) ──────────────────────────────────────────────
 //
 // Supported: `#`/`##`/`###` headings, `-`/`*`/`•` bullets, `N.` lists,
@@ -159,7 +148,7 @@ export interface MdSrcLine { segs: MdSeg[]; sizeMul: number; hang: number }
 export interface MdVisLine { segs: MdSeg[]; w: number; sizeMul: number; indent: number }
 
 function mdSegFace(font: string | undefined, bold: boolean, ital: boolean, mono: boolean): string {
-  return faceFor(mono ? "mono" : font, bold ? 700 : 400, ital && font !== "hand" && !mono);
+  return faceFor(mono ? "mono" : font, bold ? 700 : 400, ital);
 }
 
 export function mdParseLine(raw: string, font: string | undefined): MdSrcLine {
@@ -275,11 +264,17 @@ export class WbPainter {
     return [this.w2sX(wx), this.w2sY(wy)];
   }
 
-  /** Measure in WORLD units (font size = world px). */
-  measure: MeasureFn = (font, size, text) => {
+  /** Measure in WORLD units (font size = world px). Advances are shaped at
+   *  the same integer screen size the rasterizer uses — getRun/getChunk/
+   *  ft_shim all round(size·zoom) — with the zoom divided back out. Measuring
+   *  at the raw world size returns a fractional advance the renderer never
+   *  draws; the error scales with string length and lands the caret visibly
+   *  off on long lines. */
+  measure: MeasureFn = (font, size, text, weight, ital) => {
     if (!text) return 0;
-    const face = faceFor(font);
-    return this.runAdvance(face, Math.max(4, size), text) ?? text.length * size * (font === "hand" ? 0.42 : 0.52);
+    const face = faceFor(font, weight ?? 400, ital ?? false);
+    const adv = this.runAdvance(face, Math.max(5, size * this.zoom), text);
+    return adv === null ? text.length * size * (font === "hand" ? 0.7 : 0.52) : adv / this.zoom;
   };
 
   private fallbackChain(): string[] {
@@ -302,7 +297,7 @@ export class WbPainter {
     if (!str) return 0;
     const chunk = this.cache.getChunk(face, sizePx, str);
     if (chunk?.region) {
-      this.pass.text(Math.round(penX + chunk.inkX), Math.round(y), chunk.w, chunk.h,
+      this.pass.text(Math.round(penX), Math.round(y), chunk.w, chunk.h,
         { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
     }
     return this.cache.getRun(face, sizePx, str)?.advance ?? 0;
@@ -323,6 +318,26 @@ export class WbPainter {
   /** Convenience: draw `str` so its BASELINE sits at `baselineY` (screen). */
   textBaseline(x: number, y: number, face: string, sizePx: number, str: string, color: Rgba): void {
     this.text(x, y, face, sizePx, str || " ", color);
+  }
+
+  /** Draw a run with its BASELINE at baselineY (screen px); returns advance.
+   *  Mixed-size/family segs line up on a shared baseline via
+   *  chunk.baselineInBitmap. */
+  private textAtBaseline(x: number, baselineY: number, face: string,
+    sizePx: number, str: string, color: Rgba): number {
+    const size = Math.max(4, sizePx);
+    let penX = x;
+    this.cache.fallbackPieces(face, size, str, this.fallbackChain()).forEach(p => {
+      if (/^\u200D+$/.test(p.text)) return;
+      const chunk = this.cache.getChunk(p.face, size, p.text);
+      if (chunk?.region) {
+        this.pass.text(Math.round(penX), Math.round(baselineY - chunk.baselineInBitmap),
+          chunk.w, chunk.h,
+          { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
+      }
+      penX += this.cache.getRun(p.face, size, p.text)?.advance ?? 0;
+    });
+    return penX - x;
   }
 
   /** Advance width of a run at a screen-px size. */
@@ -371,10 +386,18 @@ export class WbPainter {
       const ux = (x1 - x0) / len, uy = (y1 - y0) / len;
       for (let d = 0; d < len;) {
         const gd = acc + d;
-        const inDash = (gd % (on + off)) < on;
-        const segEnd = inDash
-          ? Math.min(len, d + (on - (gd % (on + off))))
-          : Math.min(len, d + ((on + off) - (gd % (on + off))));
+        const period = on + off;
+        const rem = gd % period;
+        const inDash = rem < on;
+        // rem can land within <1 ulp of a boundary: adv underflows and
+        // `d + adv === d`, so the loop would spin forever emitting
+        // zero-length capsules until the instance buffer OOMs. When the
+        // step can't advance, treat it as sitting on the boundary and
+        // jump the rest of that half-cycle (off past rem≈on, on past
+        // rem≈period).
+        let adv = inDash ? on - rem : period - rem;
+        if (d + adv === d) adv = inDash ? off : on;
+        const segEnd = Math.min(len, d + adv);
         if (inDash) {
           p.capsule(x0 + ux * d, y0 + uy * d, x0 + ux * segEnd, y0 + uy * segEnd, r, color);
         }
@@ -394,6 +417,22 @@ export class WbPainter {
     for (let i = 0; i < passes; i++) {
       const pts = jitterPolyline(corners, seed, i, jitter, closed, roughness);
       this.strokePath(pts, lw, i === 1 ? withAlpha(color, 0.85) : color, dash);
+    }
+  }
+
+  /** Sketchy ellipse outline — a true SDF ring (one quad), smooth at every
+   *  zoom. Roughness keeps the two-pass structure of roughStroke but the
+   *  jitter becomes a smooth radial wobble in the shader, so the outline
+   *  stays curvy instead of collapsing into a faceted polygon. */
+  private roughEllipse(sx: number, sy: number, w: number, h: number, seed: string,
+    lw: number, color: Rgba, roughness: number): void {
+    const passes = roughness <= 0 ? 1 : 2;
+    const wobble = roughness <= 0 ? 0 : roughness === 1 ? 0.45 : 0.9;
+    const base = hash32(seed);
+    for (let i = 0; i < passes; i++) {
+      const phase = ((base + i * 7919) % 6283) / 1000;
+      this.pass.ellipseStroke(sx, sy, w, h, lw,
+        i === 1 ? withAlpha(color, 0.85) : color, wobble * (i === 1 ? 0.7 : 1), phase);
     }
   }
 
@@ -646,13 +685,20 @@ export class WbPainter {
           if (it.fillStyle === "solid") p.ellipse(sx, sy, w, h, fillCA);
           else this.hachure(it, f, it.id, withAlpha(fillCA, 0.8), it.fillStyle === "cross", lw * 0.6, it.roughness);
         }
-        const n = 30;
-        const ring: number[] = [];
-        for (let i = 0; i <= n; i++) {
-          const a = (i / n) * Math.PI * 2;
-          ring.push(sx + w / 2 + Math.cos(a) * w / 2, sy + h / 2 + Math.sin(a) * h / 2);
+        if (dashPat) {
+          // Dashed/dotted rings ride the capsule chain — tessellation
+          // scales with the on-screen circumference so the dashes follow
+          // a smooth curve instead of a fixed 30-gon.
+          const n = Math.max(36, Math.min(240, Math.ceil(Math.PI * (w + h) / 24)));
+          const ring: number[] = [];
+          for (let i = 0; i <= n; i++) {
+            const a = (i / n) * Math.PI * 2;
+            ring.push(sx + w / 2 + Math.cos(a) * w / 2, sy + h / 2 + Math.sin(a) * h / 2);
+          }
+          this.roughStroke(ring, it.id, true, lw, strokeC, it.roughness, dashPat);
+        } else {
+          this.roughEllipse(sx, sy, w, h, it.id, lw, strokeC, it.roughness);
         }
-        this.roughStroke(ring, it.id, true, lw, strokeC, it.roughness, dashPat);
         this.boundText(it, opts, c);
         break;
       }
@@ -736,45 +782,64 @@ export class WbPainter {
   }
 
   /** Multi-line text with optional editing caret/selection. `topPad` = world
-   *  px pushed down from the frame top (sticky header). */
+   *  px pushed down from the frame top (sticky header). Spans draw as
+   *  baseline-aligned styled segments (bold/italic/underline/strike/color/
+   *  font/size); unstyled items collapse to the single-span plain path. */
   private containerText(it: WbItem, str: string,
     edit: { field: "text" | "boundText"; caret: number; anchor: number; blinkOn: boolean } | undefined,
     color: Rgba, f: Frame, topPad: number): void {
-    const z = this.zoom;
-    const fs = wbFontSize(it);
-    const sizePx = Math.max(5, fs * z);
-    const face = faceFor(it.font ?? (it.kind === "sticky" ? "inter" : "hand"));
-    const lay = textLayout(it, str, this.measure);
-    // Vertical centering for bound text; sticky/text top-align.
-    const isBound = it.kind !== "sticky" && it.kind !== "text";
     if (it.kind === "sticky" && !edit) {
-      this.mdText(it, str, color, f, topPad, fs);
+      this.mdText(it, str, color, f, topPad, wbFontSize(it));
       return;
     }
-    const totalH = lay.lines.length * fs * LINE_H;
-    let startWY = f.y + (isBound ? Math.max(topPad, (f.h - totalH) / 2) : topPad);
-    const [fx0] = this.s(f.x, f.y);
-    void fx0;
-    for (let i = 0; i < lay.lines.length; i++) {
-      const l = lay.lines[i]!;
-      const lw = this.measure(it.font, fs, l.str) * z;
-      let wx: number;
-      if (isBound) wx = f.x + f.w / 2 - lw / (2 * z);
-      else wx = f.x + lay.padX;
-      const [tx, ty] = this.s(wx, startWY);
-      const lineTop = ty + i * sizePx * LINE_H;
-      // Bitmap top = line top + (lineH - glyph) padding.
-      const bmpTop = lineTop + (sizePx * LINE_H - sizePx) * 0.35;
-      this.text(tx, bmpTop, face, sizePx, l.str || " ", color);
-    }
-    if (edit) this.drawCaret(it, lay, str, edit, startWY, isBound, f);
+    const field: SpanField = it.kind === "sticky" ? "text" : "boundText";
+    const lay = richLayout(it, field, this.measure);
+    const isBound = it.kind !== "sticky" && it.kind !== "text";
+    const startWY = textStartY(it, field, f, lay);
+    lay.lines.forEach(l => {
+      this.richLine(l, lineBaseX(it, field, f, l, lay), startWY + l.y, it, color);
+    });
+    void isBound;
+    if (edit) this.drawCaret(it, lay, edit, startWY, field === "boundText" && it.kind !== "sticky", f);
   }
 
-  /** Measure a styled face directly (world px). */
+  /** One laid-out line: styled segs on a shared baseline + underline /
+   *  strikethrough decoration strokes. */
+  private richLine(l: RichLine, baseW: number, lineTopW: number,
+    it: WbItem, color: Rgba): void {
+    const z = this.zoom;
+    const lineTopS = this.w2sY(lineTopW);
+    // Baseline fraction matching the old chunk-top math for uniform lines:
+    // bmpTop+0.0875·size then + baselineInBitmap ≈ lineH·0.71.
+    const baselineS = lineTopS + l.h * z * 0.71;
+    l.segs.forEach(seg => {
+      if (!seg.str) return;
+      const sizePx = Math.max(4, seg.r.px * z);
+      const col = this.segColor(seg, it, color);
+      const x0s = this.w2sX(baseW + seg.x);
+      this.textAtBaseline(x0s, baselineS, seg.r.face, sizePx, seg.str, col);
+      const thick = Math.max(1, sizePx * 0.055);
+      const w = seg.w * z;
+      if (seg.r.u) this.pass.rect(x0s, baselineS + Math.max(1, sizePx * 0.07), w, thick, col);
+      if (seg.r.s) this.pass.rect(x0s, baselineS - sizePx * 0.30 - thick / 2, w, thick, col);
+    });
+  }
+
+  /** Per-seg text color — a `c` override pulls the palette swatch; the item
+   *  stroke/fallback color applies otherwise (opacity already folded in for
+   *  bound labels, applied here for free text). */
+  private segColor(seg: RichSeg, it: WbItem, color: Rgba): Rgba {
+    return seg.r.c !== undefined
+      ? withAlpha(STROKE_COLORS[seg.r.c % STROKE_COLORS.length]!, it.opacity ?? 1)
+      : color;
+  }
+
+  /** Measure a styled face directly (world px) — quantized to the integer
+   *  raster size like `measure`, so md wrap/pen math tracks the bitmaps. */
   private measureFace(face: string, sizeW: number, str: string): number {
     if (!str) return 0;
-    const run = this.cache.getRun(face, Math.max(4, sizeW), str);
-    return run?.advance ?? str.length * sizeW * 0.52;
+    const run = this.cache.getRun(face, Math.max(5, sizeW * this.zoom), str);
+    return run ? run.advance / this.zoom : str.length * sizeW * 0.52;
   }
 
   /** Markdown-rendered sticky body — per-line headings/bullets/quotes and
@@ -806,69 +871,43 @@ export class WbPainter {
   }
 
   /** Caret + selection highlight for the active edit session. */
-  private drawCaret(it: WbItem, lay: TextLayout, str: string,
+  private drawCaret(it: WbItem, lay: RichLayout,
     edit: { caret: number; anchor: number; blinkOn: boolean }, startWY: number,
     isBound: boolean, f: Frame): void {
     const z = this.zoom;
     const p = this.pass;
     const accent = hex(this.t.accent);
-    const lineOf = (idx: number): { line: TextLine; li: number } => {
-      for (let i = 0; i < lay.lines.length; i++) {
-        const l = lay.lines[i]!;
-        if (idx <= l.start + l.str.length || i === lay.lines.length - 1) return { line: l, li: i };
-      }
-      return { line: lay.lines[lay.lines.length - 1]!, li: lay.lines.length - 1 };
-    };
-    const fs = wbFontSize(it);
-    const xOf = (l: TextLine, col: number): number => {
-      const prefix = l.str.slice(0, col);
-      return this.measure(it.font, fs, prefix);
-    };
-    const baseX = (l: TextLine): number => {
-      const lw = this.measure(it.font, fs, l.str);
-      return isBound ? f.x + f.w / 2 - lw / 2 : f.x + lay.padX;
-    };
+    const baseX = (l: RichLine): number =>
+      isBound ? f.x + f.w / 2 - l.w / 2 : f.x + lay.padX;
     // Selection highlight.
     if (edit.anchor !== edit.caret) {
       const lo = Math.min(edit.anchor, edit.caret), hi = Math.max(edit.anchor, edit.caret);
       for (let i = 0; i < lay.lines.length; i++) {
         const l = lay.lines[i]!;
-        const lEnd = l.start + l.str.length;
-        const s = Math.max(lo, l.start), e = Math.min(hi, lEnd + (i < lay.lines.length - 1 ? 1 : 0));
+        const s = Math.max(lo, l.start), e = Math.min(hi, l.end + (i < lay.lines.length - 1 ? 1 : 0));
         if (s > e || (s === e && s !== l.start)) continue;
-        const x0 = baseX(l) + xOf(l, Math.max(0, s - l.start));
-        const x1 = baseX(l) + xOf(l, Math.max(0, Math.min(e, lEnd) - l.start)) + (e > lEnd ? 6 : 0);
-        const [sx, sy] = this.s(x0, startWY + i * fs * LINE_H);
-        p.rect(sx, sy, Math.max(2, (x1 - x0) * z), fs * LINE_H * z, hex(this.t.selSoft));
+        const x0 = baseX(l) + xInLine(l, Math.min(s, l.end), this.measure);
+        const x1 = baseX(l) + xInLine(l, Math.min(e, l.end), this.measure) + (e > l.end ? 6 : 0);
+        const [sx, sy] = this.s(x0, startWY + l.y);
+        p.rect(sx, sy, Math.max(2, (x1 - x0) * z), l.h * z, hex(this.t.selSoft));
       }
     }
     if (!edit.blinkOn) return;
-    const { line, li } = lineOf(edit.caret);
-    const col = Math.max(0, Math.min(edit.caret - line.start, line.str.length));
-    const cx = baseX(line) + xOf(line, col);
-    const [sx, sy] = this.s(cx, startWY + li * fs * LINE_H);
-    p.rect(sx, sy + fs * 0.1 * z, Math.max(1.4, 1.4 * z * 0.5), fs * LINE_H * z * 0.85, accent);
+    const { line } = lineForOff(lay, edit.caret);
+    const cx = baseX(line) + xInLine(line, edit.caret, this.measure);
+    const [sx, sy] = this.s(cx, startWY + line.y);
+    p.rect(sx, sy + line.basePx * 0.1 * z, Math.max(1.4, 1.4 * z * 0.5), line.h * z * 0.85, accent);
   }
 
-  /** Free text item. */
+  /** Free text item — styled spans, unwrapped. */
   private textItem(it: WbItem, str: string,
     edit: { field: "text" | "boundText"; caret: number; anchor: number; blinkOn: boolean } | undefined,
     color: Rgba, f: Frame): void {
-    const z = this.zoom;
-    const sizePx = Math.max(5, it.size * z);
-    const face = faceFor(it.font ?? "hand");
-    const lines = str.split("\n");
-    const [fx] = this.s(f.x, f.y);
-    void fx;
-    for (let i = 0; i < lines.length; i++) {
-      const [tx, ty] = this.s(f.x, f.y + i * it.size * LINE_H);
-      const bmpTop = ty + (sizePx * LINE_H - sizePx) * 0.35;
-      this.text(tx, bmpTop, face, sizePx, lines[i] || " ", withAlpha(color, it.opacity ?? 1));
-    }
-    if (edit) {
-      const lay = textLayout(it, str, this.measure);
-      this.drawCaret(it, lay, str, edit, f.y, false, f);
-    }
+    const lay = richLayout(it, "text", this.measure);
+    const col = withAlpha(color, it.opacity ?? 1);
+    lay.lines.forEach(l => this.richLine(l, f.x, f.y + l.y, it, col));
+    if (edit) this.drawCaret(it, lay, edit, f.y, false, f);
+    void str;
   }
 }
 

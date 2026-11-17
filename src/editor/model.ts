@@ -22,9 +22,14 @@ export interface TextStyle {
   strikethrough?: boolean;
 }
 
+/** A span's style is a DELTA over the block's base style — unset fields
+ *  inherit blockBaseStyle(kind) at layout, so "Turn into" restyles the
+ *  whole block. (TextStyle stays the fully-resolved type used downstream.) */
+export type SpanStyle = Partial<TextStyle>;
+
 export interface Span {
   text: string;
-  style: TextStyle;
+  style: SpanStyle;
 }
 
 export type BlockKind =

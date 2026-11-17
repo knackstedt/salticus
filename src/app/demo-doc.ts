@@ -3,13 +3,11 @@
 // Used until workspace storage lands (Phase 3).
 // ============================================================================
 
-import { newBlockId, type Doc, type TextStyle } from "../editor/model";
+import { newBlockId, type Doc, type SpanStyle, type TextStyle } from "../editor/model";
 
-const T = (over: Partial<TextStyle> = {}): TextStyle => ({
-  family: "inter",
-  weight: 400,
-  italic: false,
-  sizePx: 16,
+/** Span styles are deltas over the block base — only marks/overrides here,
+ *  so headings still pick up their kind's size and weight. */
+const T = (over: Partial<TextStyle> = {}): SpanStyle => ({
   color: [0.86, 0.86, 0.86, 1],
   ...over,
 });

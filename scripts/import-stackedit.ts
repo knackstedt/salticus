@@ -35,7 +35,7 @@ import { basename, dirname, join } from "node:path";
 import sharp from "sharp";
 
 import { newId } from "../src/app/store";
-import { newBlockId, type Block, type Doc, type TextStyle } from "../src/editor/model";
+import { newBlockId, type Block, type Doc, type SpanStyle } from "../src/editor/model";
 import { parseMarkdownBlocks } from "../src/editor/clipmd";
 import { normalizeWbItem, type WbArrowhead, type WbContent, type WbFont, type WbItem } from "../src/wb/model";
 
@@ -187,7 +187,7 @@ function scanLibrary(root: string): { items: Item[]; present: Set<string>; trash
 
 // ── markdown → doc ──────────────────────────────────────────────────────────
 
-const BASE: TextStyle = { family: "inter", weight: 400, italic: false, sizePx: 16 };
+const BASE: SpanStyle = {};
 
 /** Markdown source → editor Doc — the shared clipmd parser does the work
  *  (tables → codeblocks, callouts from > [!x], inline marks → span patches).

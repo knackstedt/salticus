@@ -16,6 +16,68 @@ export type WbStrokeStyle = "solid" | "dashed" | "dotted";
 export type WbArrowhead = "none" | "arrow" | "triangle" | "dot";
 export type WbFont = "hand" | "inter" | "mono";
 
+export const LINE_H = 1.25; // line height as a multiple of font size
+
+/** Text measurement callback — advance width of `text` in `font` at `size`
+ *  (world px). `weight`/`ital` pick the styled face (default 400/normal). */
+export type MeasureFn = (font: string | undefined, size: number, text: string,
+  weight?: number, ital?: boolean) => number;
+
+/** Faces shipped per family — mirrors FACE_FILES in text/fonts.ts (this file
+ *  can't import it: its import.meta.glob side effect breaks plain bun runs).
+ *  Any combination faceFor emits must be a registered face. */
+const WB_FACES: Record<string, Partial<Record<number, ("normal" | "italic")[]>>> = {
+  inter: { 400: ["normal", "italic"], 500: ["normal", "italic"], 600: ["normal", "italic"], 700: ["normal", "italic"] },
+  jetbrains: { 400: ["normal", "italic"], 500: ["normal", "italic"], 700: ["normal", "italic"] },
+  hand: { 400: ["normal", "italic"], 700: ["normal", "italic"] },
+};
+
+/** Resolve a whiteboard font name (+ weight/italic) to a run-cache face key.
+ *  Missing combos degrade italic before weight — a silent normal bold beats
+ *  a faux-slant or a fallback-face substitution. */
+export function faceFor(font: string | undefined, weight = 400, italic = false): string {
+  const fam = font === "mono" ? "jetbrains" : font === "hand" ? "hand" : "inter";
+  const styles = WB_FACES[fam];
+  const nearest = (style: string): number => {
+    let best = Infinity, bw = 400;
+    Object.keys(styles).map(Number).forEach(w => {
+      const d = Math.abs(w - weight);
+      if (styles[w]!.includes(style as "normal" | "italic") && d < best) { best = d; bw = w; }
+    });
+    return bw;
+  };
+  const ital = italic && Object.values(styles).some(s => s!.includes("italic"));
+  const style = ital ? "italic" : "normal";
+  return `${fam}:${nearest(style)}:${style}`;
+}
+
+/** Inline style marks on a text span — WYSIWYG subsets of a text node's
+ *  string. Every key absent = inherit the item defaults. */
+export interface WbSpanStyle {
+  /** Bold (weight 700). */
+  b?: boolean;
+  /** Italic. */
+  i?: boolean;
+  /** Underline. */
+  u?: boolean;
+  /** Strikethrough. */
+  s?: boolean;
+  /** Text color — palette index into STROKE_COLORS. */
+  c?: number;
+  /** Font family override. */
+  f?: WbFont;
+  /** Absolute font size override, world px. */
+  px?: number;
+}
+
+/** A styled run of text. The `spans`/`boundSpans` lists partition their
+ *  string field: join(spans.text) === text, always — the plain string stays
+ *  the source of truth for caret offsets. */
+export interface WbSpan {
+  text: string;
+  st?: WbSpanStyle;
+}
+
 /** Fractional anchor inside a bound shape's local frame (0..1). */
 export interface WbBinding {
   id: string;
@@ -57,8 +119,13 @@ export interface WbItem {
   round: boolean;
   /** Free text (text/sticky items). */
   text?: string;
+  /** Rich-text spans partitioning `text` (text items only — stickies keep
+   *  markdown). Absent = uniformly styled by the item props. */
+  spans?: WbSpan[];
   /** Text centered inside a container shape. */
   boundText?: string;
+  /** Rich-text spans partitioning `boundText`. */
+  boundSpans?: WbSpan[];
   font?: WbFont;
   /** Group membership — grouped items select/move as one. */
   group?: string;
@@ -116,6 +183,38 @@ const STROKE_STYLES: WbStrokeStyle[] = ["solid", "dashed", "dotted"];
 const ARROWHEADS: WbArrowhead[] = ["none", "arrow", "triangle", "dot"];
 const FONTS: WbFont[] = ["hand", "inter", "mono"];
 
+/** Sanitize a persisted span style — drops unknown/invalid keys. */
+function normSpanStyle(raw: unknown): WbSpanStyle | undefined {
+  const s = raw as WbSpanStyle | null;
+  if (!s || typeof s !== "object") return undefined;
+  const o: WbSpanStyle = {};
+  if (s.b) o.b = true;
+  if (s.i) o.i = true;
+  if (s.u) o.u = true;
+  if (s.s) o.s = true;
+  if (typeof s.c === "number" && isFinite(s.c) && s.c >= 0) o.c = Math.floor(s.c);
+  if (FONTS.includes(s.f as WbFont)) o.f = s.f;
+  if (typeof s.px === "number" && isFinite(s.px) && s.px > 2 && s.px <= 400) o.px = s.px;
+  return Object.keys(o).length ? o : undefined;
+}
+
+/** Validate a persisted span list against its text field — the spans must
+ *  partition the text exactly or the whole list is dropped (the plain string
+ *  always wins). Uniformly plain lists collapse to undefined. */
+function normWbSpans(raw: unknown, text: string | undefined): WbSpan[] | undefined {
+  if (!Array.isArray(raw) || text === undefined || !raw.length) return undefined;
+  const spans: WbSpan[] = [];
+  let joined = "";
+  for (const r of raw) {
+    const sp = r as WbSpan;
+    if (!sp || typeof sp.text !== "string" || !sp.text) continue;
+    spans.push({ text: sp.text, st: normSpanStyle(sp.st) });
+    joined += sp.text;
+  }
+  if (joined !== text) return undefined;
+  return spans.some((s) => s.st) ? spans : undefined;
+}
+
 /** Normalize an item loaded from disk (or pasted) — fills in fields added
  *  after earlier saves. `legacy` marks v<2 content where stroke points were
  *  stored in absolute world coords (rebased into the local frame here). */
@@ -152,6 +251,8 @@ export function normalizeWbItem(raw: Partial<WbItem> & { kind: WbItemKind }, leg
     asset: raw.asset,
     link: typeof raw.link === "string" && raw.link ? raw.link : undefined,
   };
+  it.spans = normWbSpans(raw.spans, it.text);
+  it.boundSpans = normWbSpans(raw.boundSpans, it.boundText);
   if (raw.points) it.points = raw.points.slice();
   // Legacy saves kept stroke points in absolute world coords. Rebase them
   // into the local frame (x,y = AABB min) so every kind stores frame-relative

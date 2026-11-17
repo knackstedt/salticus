@@ -16,7 +16,7 @@
 //            \* backslash escapes, &entity; decoding
 // ============================================================================
 
-import { blockText, newBlockId, takeSpansFrom, type Block, type BlockKind, type DocPos, type Span, type TextStyle } from "./model";
+import { blockText, newBlockId, takeSpansFrom, type Block, type BlockKind, type DocPos, type Span, type SpanStyle, type TextStyle } from "./model";
 
 // ── Serialize ───────────────────────────────────────────────────────────────
 
@@ -55,12 +55,12 @@ export function wrapCode(t: string): string {
 }
 
 /** Serialize one text piece (no newlines) with its inline marks. */
-function wrapMarks(t: string, st: TextStyle): string {
+function wrapMarks(t: string, st: SpanStyle): string {
   if (!t) return "";
   let out = st.code ? wrapCode(t) : escInline(t);
   if (st.strikethrough) out = `~~${out}~~`;
   if (st.underline) out = `<u>${out}</u>`;
-  const bold = st.weight >= 700;
+  const bold = (st.weight ?? 400) >= 700;
   if (bold && st.italic) out = `***${out}***`;
   else if (bold) out = `**${out}**`;
   else if (st.italic) out = `*${out}*`;
@@ -449,7 +449,7 @@ export function markdownToItems(text: string): MdItem[] | null {
 
 /** Build a real Block from a parsed item — parsed style patches compose
  *  over the paste target's base style. */
-export function itemToBlock(it: MdItem, base: TextStyle): Block {
+export function itemToBlock(it: MdItem, base: SpanStyle): Block {
   return {
     id: newBlockId(),
     kind: it.kind,

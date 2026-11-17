@@ -8,6 +8,8 @@
 //
 //   3 — capsule segment      (dst = x0,y0,x1,y1 endpoints; aux.y = radius)
 //   4 — ellipse              (dst = bounding box)
+//   6 — ellipse ring         (dst = bounding box; aux.y = stroke half-px,
+//                             aux.z = radial wobble px, aux.w = wobble phase)
 //
 // Instances live in a storage buffer; the unit quad corner comes from
 // vertex_index. Everything renders in surface pixel space; uniforms carry
@@ -65,6 +67,13 @@ fn vs(@builtin(vertex_index) vi : u32, @builtin(instance_index) ii : u32) -> VsO
     let across = (c.y - 0.5) * 2.0 * r;
     px = p0 + dir * along + perp * across;
     local = vec2f(along, across);
+  } else if (kind == 6) {
+    // Ellipse ring: dst stays the true bounding box; expand the quad by
+    // stroke half-width + wobble + AA fringe so the ring isn't clipped.
+    // `local` keeps dst-box coordinates so the fs SDF centers on the box.
+    let pad = instData.aux.y + instData.aux.z + 1.5;
+    px = instData.dst.xy + c * (instData.dst.zw + 2.0 * pad) - pad;
+    local = px - instData.dst.xy;
   } else {
     px = instData.dst.xy + c * instData.dst.zw;
     local = c * instData.dst.zw;
@@ -138,6 +147,22 @@ fn fs(in : VsOut) -> @location(0) vec4f {
     let p = in.local - half;
     let k = length(p / half);
     let a = d.color.a * clamp((1.0 - k) * min(half.x, half.y) + 0.5, 0.0, 1.0);
+    return vec4f(d.color.rgb * a, a);
+  }
+
+  if (kind == 6) {
+    // Ellipse ring — gradient-normalized SDF banded to ±aux.y px around the
+    // boundary: |∇k| = |q / half| keeps the stroke width uniform even on
+    // very eccentric ellipses (min(half) alone thickens the narrow ends).
+    // aux.z displaces the ring radially with two low harmonics (phased by
+    // aux.w) for the sketchy wobble — a smooth curve, never a polygon.
+    let half = max(d.dst.zw * 0.5, vec2f(0.5, 0.5));
+    let q = (in.local - half) / half;
+    let th = atan2(q.y, q.x);
+    let wob = d.aux.z * (0.62 * sin(2.0 * th + d.aux.w)
+                     + 0.38 * sin(3.0 * th + d.aux.w * 1.37 + 1.1));
+    let dist = (length(q) - 1.0) / max(length(q / half), 1e-4) - wob;
+    let a = d.color.a * clamp(d.aux.y + 0.5 - abs(dist), 0.0, 1.0);
     return vec4f(d.color.rgb * a, a);
   }
 

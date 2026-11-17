@@ -5,22 +5,14 @@
 // the frame center; everything here bridges local ↔ world space.
 // ============================================================================
 
-import type { WbItem } from "./model";
+import type { MeasureFn, WbItem } from "./model";
+import { richLayout } from "./richtext";
+
+export { LINE_H, faceFor } from "./model";
+export type { MeasureFn } from "./model";
 
 export interface Frame { x: number; y: number; w: number; h: number }
 export interface Pt { x: number; y: number }
-
-/** Text measurement callback — advance width of `text` in `font` at `size`. */
-export type MeasureFn = (font: string | undefined, size: number, text: string) => number;
-
-export const LINE_H = 1.25; // line height as a multiple of font size
-
-export function faceFor(font: string | undefined, weight = 400, italic = false): string {
-  if (font === "mono") return `jetbrains:${weight}:${italic ? "italic" : "normal"}`;
-  // Caveat ships no italic — slant would need a fake transform; keep normal.
-  if (font === "hand") return `hand:${weight}:normal`;
-  return `inter:${weight}:${italic ? "italic" : "normal"}`;
-}
 
 // ── basics ──────────────────────────────────────────────────────────────────
 
@@ -69,10 +61,8 @@ export function wrapText(text: string, font: string | undefined, size: number, m
 
 /** Measured frame of a text item (unwrapped multi-line). */
 export function textFrame(it: WbItem, measure: MeasureFn): Frame {
-  const lines = (it.text ?? "").split("\n");
-  let w = 4;
-  lines.forEach(l => { w = Math.max(w, measure(it.font, it.size, l) + 2); });
-  return { x: it.x, y: it.y, w, h: Math.max(1, lines.length) * it.size * LINE_H };
+  const lay = richLayout(it, "text", measure);
+  return { x: it.x, y: it.y, w: lay.boxW, h: Math.max(1, lay.textH) };
 }
 
 /** Local (unrotated) frame of any item, world coords. */

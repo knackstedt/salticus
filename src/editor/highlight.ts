@@ -6,7 +6,7 @@
 // tuned for the editor theme.
 // ============================================================================
 
-import type { Span, TextStyle } from "./model";
+import type { TextStyle } from "./model";
 import type { Rgba } from "../text/gpu-text";
 
 export interface SyntaxPalette {
@@ -69,12 +69,13 @@ function langOf(lang?: string): string {
 
 const TOKEN = /(\/\/[^\n]*|--[^\n]*|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`)|(\b\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?\b)|(\b[A-Za-z_$][\w$]*\b)|(\n)|([^\sA-Za-z0-9_$]+)|(\s+)/g;
 
-/** Highlight one line; returns styled spans. */
-export function highlightLine(text: string, lang: string | undefined, base: TextStyle, pal: SyntaxPalette): Span[] {
+/** Highlight one line; returns styled sub-spans (resolved styles — they're
+ *  built over the caller's resolved base, not model deltas). */
+export function highlightLine(text: string, lang: string | undefined, base: TextStyle, pal: SyntaxPalette): { text: string; style: TextStyle }[] {
   const langKey = langOf(lang);
   const kw = KEYWORDS[langKey] ?? KEYWORDS.ts!;
   const bi = BUILTINS[langKey] ?? new Set<string>();
-  const spans: Span[] = [];
+  const spans: { text: string; style: TextStyle }[] = [];
   const push = (t: string, color: Rgba) => {
     if (!t) return;
     const last = spans[spans.length - 1];

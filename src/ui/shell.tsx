@@ -132,31 +132,49 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   // merged data-* attrs carry the data-menu marker set on page rows/tabs in
   // shell-markup. The menu itself is a transient full-window transparent
   // panel — clicks off the menu land on its backdrop (ctx-dismiss).
-  let menu: UiPanelHandle | null = null;
+  // The menu is a persistent panel kept mounted at zero size — mounting a
+  // fresh Blitz document on every right-click stalled visibly (doc + CSS +
+  // font-face setup). Opening it just resizes and swaps inner HTML.
+  let menuOpen = false;
+  const CTX_ROOT = `<div id="ctxroot" style="width:100%;height:100%"></div>`;
+  const menu = ui.mount(
+    `<div class="sc-col" style="width:100%;height:100%">${pageCss(t, fontFaces)}${CTX_ROOT}</div>`,
+    { id: "ctxmenu", rect: { x: 0, y: 0, w: 0, h: 0 }, z: 60, scale: 2, zoom: dpr0 },
+  );
+  menu.onEvent((ev) => {
+    if (ev.t === "contextmenu" || (ev.t === "keydown" && ev.k === "Escape")) closeCtxMenu();
+  });
+  /** Stylesheet last pushed into the menu doc — kept in step with the
+   *  chrome css (theme flips, async font arrival), not rebuilt per open. */
+  let menuCss = pageCss(t, fontFaces);
 
   store.setState({
     uiState: () => {
       const s = store.getState();
-      return { renamingId: s.renamingId, renamingDraft: s.renamingDraft, ctxMenuOpen: menu !== null };
+      return { renamingId: s.renamingId, renamingDraft: s.renamingDraft, ctxMenuOpen: menuOpen };
     },
   });
 
-  const closeCtxMenu = () => { menu?.dispose(); menu = null; };
+  const closeCtxMenu = () => {
+    if (!menuOpen) return;
+    menuOpen = false;
+    menu.setRect({ x: 0, y: 0, w: 0, h: 0 });
+  };
 
   const openCtxMenu = (pageId: string, kind: CtxMenuKind, sx: number, sy: number) => {
     closeCtxMenu();
     const s = store.getState();
+    const css = pageCss(tokens(s.theme), fontFaces);
+    if (css !== menuCss) {
+      menuCss = css;
+      menu.setHtml(`<div class="sc-col" style="width:100%;height:100%">${css}${CTX_ROOT}</div>`);
+    }
     // No .sc-panel here — the menu is a transparent full-window overlay, so
     // only the .sc-menu card itself paints (its backdrop is event-only).
-    menu = ui.mount(
-      `<div class="sc-col" style="width:100%;height:100%">${pageCss(tokens(s.theme), fontFaces)}${ctxMenuMarkup(s, pageId, kind, sx, sy)}</div>`,
-      { id: "ctxmenu", rect: { x: 0, y: 0, w: s.windowW, h: s.windowH }, z: 60, scale: 2, zoom: s.dpr },
-    );
-    menu.onEvent((ev) => {
-      if (ev.t === "contextmenu" || (ev.t === "keydown" && ev.k === "Escape")) closeCtxMenu();
-    });
+    menu.setRect({ x: 0, y: 0, w: s.windowW, h: s.windowH }, s.dpr);
+    menu.setInnerHtml("#ctxroot", ctxMenuMarkup(s, pageId, kind, sx, sy));
+    menuOpen = true;
   };
-  ui.onDispose(closeCtxMenu);
 
   const commitRename = () => {
     const s = store.getState();

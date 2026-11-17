@@ -156,6 +156,13 @@ function sanitizeDoc(c: PageContent): void {
       if (col && themeTexts.some(t => Math.abs(t[0]! - col[0]) < 0.02 && Math.abs(t[1]! - col[1]) < 0.02 && Math.abs(t[2]! - col[2]) < 0.02)) {
         delete sp.style.color;
       }
+      // Span styles are deltas over the block base — older saves baked the
+      // paragraph defaults into every span, which pins headings/code to
+      // body size+weight. Strip values that just restate the default.
+      if (sp.style?.family === "inter") delete sp.style.family;
+      if (sp.style?.weight === 400) delete sp.style.weight;
+      if (sp.style?.sizePx === 16) delete sp.style.sizePx;
+      if (sp.style?.italic === false) delete sp.style.italic;
     }
   }
 }
@@ -242,8 +249,11 @@ function contentText(c: PageContent): string {
       for (const card of col.cards ?? []) out += "\n" + card.title + "\n" + (card.desc ?? "");
     }
   }
-  const wb = c.wb as { items?: { text?: string }[] } | undefined;
-  if (wb?.items) for (const it of wb.items) if (it.text) out += "\n" + it.text;
+  const wb = c.wb as { items?: { text?: string; boundText?: string }[] } | undefined;
+  if (wb?.items) for (const it of wb.items) {
+    if (it.text) out += "\n" + it.text;
+    if (it.boundText) out += "\n" + it.boundText;
+  }
   return out;
 }
 

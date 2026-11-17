@@ -20,7 +20,7 @@ import { GpuTextPass, type Rgba } from "../text/gpu-text";
 import { TextAtlas } from "../text/atlas";
 import { RunCache } from "../text/run-cache";
 import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment } from "./layout";
-import { docCompare, blockText, newBlockId, spliceSpans, takeSpansFrom, type Block, type BlockKind, type Doc, type DocPos, type TextStyle } from "./model";
+import { docCompare, blockText, newBlockId, spliceSpans, takeSpansFrom, type Block, type BlockKind, type Doc, type DocPos, type SpanStyle, type TextStyle } from "./model";
 import { itemToBlock, markdownToItems, mergeBlocksAtCaret, parseMarkdownBlocks, serializeBlocks, serializeFragment } from "./clipmd";
 import { htmlToMarkdown } from "./htmlmd";
 import { History } from "./history";
@@ -694,6 +694,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!b) return;
     const t = blockText(b);
     const n = t.length;
+    if (n === 0) { this.caret = { block: pos.block, offset: 0 }; this.anchor = null; return; }
     // Select the contiguous run of the clicked char's class — word chars,
     // whitespace, or punctuation — without crossing into neighbors.
     const clsOf = (c: string) => (/\w/.test(c) ? 1 : /\s/.test(c) ? 0 : 2);
@@ -1095,6 +1096,7 @@ export class EditorSurface implements ScreenUiCompositor {
 
   private deleteSelection(mutate = true): void {
     if (this.anchor === null) return;
+    if (docCompare(this.anchor, this.caret) === 0) { this.anchor = null; return; }
     if (mutate) this.mutate("delete");
     const a = docCompare(this.anchor, this.caret) <= 0 ? this.anchor : this.caret;
     const b = docCompare(this.anchor, this.caret) <= 0 ? this.caret : this.anchor;
@@ -1322,12 +1324,14 @@ export class EditorSurface implements ScreenUiCompositor {
   // ── Format toolbar ────────────────────────────────────────────────────────
 
   private showToolbar(): void {
-    if (!this.layout || this.anchor === null) return;
+    if (!this.layout || this.anchor === null) { this.toolbar = null; return; }
     const [a, b] = docCompare(this.anchor, this.caret) <= 0
       ? [this.anchor, this.caret] : [this.caret, this.anchor];
     const rects = this.layouter.selectionRects(this.layout, a, b);
-    if (rects.length === 0) return;
-    const top = rects[0]!;
+    // A selection covering only invisible content (block boundary, bare \n,
+    // divider) paints only eol stubs — nothing for the toolbar to anchor to.
+    const top = rects.find(r => !r.eol);
+    if (!top) { this.toolbar = null; return; }
     const w = TOOLBAR_BTNS.reduce((n, b) => n + b.w, 0) + 12;
     const x = clamp(this.rect.x + PAD_X + top.x, this.rect.x + 4, this.rect.x + this.rect.w - w - 4);
     const y = Math.max(this.rect.y + 4, this.rect.y + PAD_TOP + TITLE_H - this.scrollY + top.y - 38);
@@ -1367,7 +1371,7 @@ export class EditorSurface implements ScreenUiCompositor {
 
   /** The style freshly typed text would inherit at `offset` — mirrors the
    *  span pick in insertRaw (first span whose end reaches the caret). */
-  private typingStyle(b: Block, offset: number): TextStyle | null {
+  private typingStyle(b: Block, offset: number): SpanStyle | null {
     let off = 0;
     for (let i = 0; i < b.spans.length; i++) {
       const sp = b.spans[i]!;
@@ -1425,7 +1429,7 @@ export class EditorSurface implements ScreenUiCompositor {
   private clearFormat(): void {
     if (this.anchor === null) { this.pending = null; return; }
     const patch: Partial<TextStyle> =
-      { weight: 400, italic: false, underline: false, strikethrough: false, code: false };
+      { weight: undefined, italic: false, underline: false, strikethrough: false, code: false };
     this.mutate("format");
     const a = docCompare(this.anchor, this.caret) <= 0 ? this.anchor : this.caret;
     const b = docCompare(this.anchor, this.caret) <= 0 ? this.caret : this.anchor;
@@ -1463,7 +1467,7 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private copy(cut: boolean): void {
-    if (this.anchor === null) return;
+    if (this.anchor === null || docCompare(this.anchor, this.caret) === 0) return;
     const a = docCompare(this.anchor, this.caret) <= 0 ? this.anchor : this.caret;
     const b = docCompare(this.anchor, this.caret) <= 0 ? this.caret : this.anchor;
     const blocks = this.sliceSelection();
@@ -1513,7 +1517,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const items = mdFromHtml ? parseMarkdownBlocks(mdFromHtml)
         : text && cur ? markdownToItems(text) : null;
       if (items && items.length > 0) {
-        const base: TextStyle = {
+        const base: SpanStyle = {
           ...(cur ? this.typingStyle(cur, this.caret.offset) ?? FALLBACK_STYLE : FALLBACK_STYLE),
           code: undefined,
           underline: undefined,
@@ -2060,7 +2064,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (chunk?.region) {
       // Snap the quad origin to whole pixels — a coverage-atlas blit is
       // sharpest when it lands on integer device pixels.
-      const imgX = Math.round(ox + seg.x + chunk.inkX);
+      const imgX = Math.round(ox + seg.x);
       const imgY = Math.round(baselineY - chunk.baselineInBitmap);
       p.text(imgX, imgY, chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
     }
@@ -2105,7 +2109,7 @@ export class EditorSurface implements ScreenUiCompositor {
     const baseline = this.rect.y + PAD_TOP - 8 + (run?.ascent ?? 19);
     const color = title ? t.text : t.textMuted;
     if (chunk.region) {
-      p.text(Math.round(this.rect.x + PAD_X + chunk.inkX), Math.round(baseline - chunk.baselineInBitmap),
+      p.text(Math.round(this.rect.x + PAD_X), Math.round(baseline - chunk.baselineInBitmap),
         chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, color);
     }
   }
@@ -2121,7 +2125,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!chunk?.region) return;
     const line = this.layout.lines[0]!;
     const baseline = oy + line.baseline;
-    p.text(Math.round(ox + chunk.inkX), Math.round(baseline - chunk.baselineInBitmap),
+    p.text(Math.round(ox), Math.round(baseline - chunk.baselineInBitmap),
       chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, t.textMuted);
   }
 
@@ -2226,12 +2230,17 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private renderToolbar(p: GpuTextPass, t: EditorTheme): void {
-    if (this.anchor === null) { this.toolbar = null; return; }
+    // Collapsed-with-anchor (shift-arrows/drag back to origin) still counts
+    // as no selection — drop a stale toolbar, don't just stop repositioning.
+    if (this.anchor === null || docCompare(this.anchor, this.caret) === 0) {
+      this.toolbar = null;
+      return;
+    }
     // Lazily appear whenever a non-collapsed selection exists — covers
     // keyboard-made selections (shift+arrows/home/end) which never hit the
     // pointer-up showToolbar path. Suppressed while the context menu is up —
     // otherwise it re-pops on the same selection every frame.
-    if (!this.ctxMenu && !this.toolbar && docCompare(this.anchor, this.caret) !== 0) this.showToolbar();
+    if (!this.ctxMenu && !this.toolbar) this.showToolbar();
     if (!this.toolbar) return;
     // Keep the rect glued to the selection while it keeps changing (e.g.
     // holding shift+arrow grows the highlight under a keyboard user's hand).
@@ -2398,16 +2407,17 @@ export class EditorSurface implements ScreenUiCompositor {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-const FALLBACK_STYLE: TextStyle = { family: "inter", weight: 400, italic: false, sizePx: 16 };
+/** Plain-span style — empty delta, inherits whatever block base applies. */
+const FALLBACK_STYLE: SpanStyle = {};
 
 interface FormatDef {
-  has: (s: TextStyle) => boolean;
+  has: (s: SpanStyle) => boolean;
   on: Partial<TextStyle>;
   off: Partial<TextStyle>;
 }
 
 const FORMAT: Record<string, FormatDef> = {
-  bold:      { has: (s) => s.weight >= 700, on: { weight: 700 }, off: { weight: 400 } },
+  bold:      { has: (s) => (s.weight ?? 400) >= 700, on: { weight: 700 }, off: { weight: 400 } },
   italic:    { has: (s) => !!s.italic, on: { italic: true }, off: { italic: false } },
   underline: { has: (s) => !!s.underline, on: { underline: true }, off: { underline: false } },
   strike:    { has: (s) => !!s.strikethrough, on: { strikethrough: true }, off: { strikethrough: false } },

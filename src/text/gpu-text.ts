@@ -17,6 +17,7 @@ export const KIND_ROUNDED = 2;
 export const KIND_CAPSULE = 3;
 export const KIND_ELLIPSE = 4;
 export const KIND_COLOR = 5;
+export const KIND_ELLIPSE_STROKE = 6;
 
 const FLOATS_PER_INSTANCE = 20; // 5 × vec4f
 const INITIAL_CAPACITY = 2048;
@@ -161,6 +162,14 @@ export class GpuTextPass {
   /** Ellipse fill in a bounding box. */
   ellipse(x: number, y: number, w: number, h: number, color: Rgba): void {
     this.quad([x, y, w, h], [0, 0, 0, 0], color, [KIND_ELLIPSE, 0, 0, 0]);
+  }
+
+  /** Ellipse outline in a bounding box — a true SDF ring, smooth at any
+   *  zoom. `r` is the stroke half-width in px; `wobble` adds a smooth
+   *  radial displacement (px) phased by `phase` for the sketchy look. */
+  ellipseStroke(x: number, y: number, w: number, h: number, r: number,
+    color: Rgba, wobble = 0, phase = 0): void {
+    this.quad([x, y, w, h], [0, 0, 0, 0], color, [KIND_ELLIPSE_STROKE, r, wobble, phase]);
   }
 
   /** Polyline as a capsule chain (screen-space points). */
