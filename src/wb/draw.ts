@@ -889,7 +889,9 @@ export class WbPainter {
         const x0 = baseX(l) + xInLine(l, Math.min(s, l.end), this.measure);
         const x1 = baseX(l) + xInLine(l, Math.min(e, l.end), this.measure) + (e > l.end ? 6 : 0);
         const [sx, sy] = this.s(x0, startWY + l.y);
-        p.rect(sx, sy, Math.max(2, (x1 - x0) * z), l.h * z, hex(this.t.selSoft));
+        const sh = l.h * z;
+        p.roundedRect(sx, sy, Math.max(2, (x1 - x0) * z), sh,
+          Math.min(4.5, sh * 0.22), hex(this.t.selSoft));
       }
     }
     if (!edit.blinkOn) return;

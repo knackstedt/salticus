@@ -3470,7 +3470,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       if (hi > lo) {
         const lx = tx + pt.advance(faceFor("inter"), fs, str.slice(0, lo));
         const rx = tx + pt.advance(faceFor("inter"), fs, str.slice(0, hi));
-        p.rect(lx, y + 7, rx - lx, 16, hex(t.selSoft));
+        p.roundedRect(lx, y + 7, rx - lx, 16, 4, hex(t.selSoft));
       }
       this.pt(tx, y + 9, fs, str, hex(t.text), pt);
     }

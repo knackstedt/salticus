@@ -1978,7 +1978,8 @@ export class EditorSurface implements ScreenUiCompositor {
         ? [this.anchor, this.caret] : [this.caret, this.anchor];
       const rects = this.layouter.selectionRects(this.layout, a, b);
       for (const r of rects) {
-        p.rect(ox + r.x, oy + r.y, Math.max(2, r.w), r.h, t.selection);
+        p.roundedRect(ox + r.x, oy + r.y, Math.max(2, r.w), r.h,
+          Math.min(4.5, r.h * 0.22), t.selection);
       }
     }
 
