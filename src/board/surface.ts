@@ -24,6 +24,9 @@ const HEADER_H = 34;
 const CARD_PAD = 10;
 const CARD_GAP = 8;
 const ADD_H = 30;
+/** Caret on-fraction of each 1s blink cycle — update() marks frames on the
+ *  same transition render() draws, or an OFF window can go unpresented. */
+const BLINK_DUTY = 0.53;
 
 const COL_DOT: Rgba[] = [
   [0.62, 0.58, 0.98, 1], // violet
@@ -82,7 +85,7 @@ export class KanbanSurface implements ScreenUiCompositor {
   /** Engine damage-gate mark for mutations that don't ride a store/input
    *  wake — set in dirty() and the setters below. */
   private framePending = true;
-  private blinkPhase = -1;
+  private blinkOn = true;
   onChange: ((b: BoardContent) => void) | null = null;
 
   constructor(private ctx: RendererModuleContext, sharedCache?: RunCache) {
@@ -465,9 +468,9 @@ export class KanbanSurface implements ScreenUiCompositor {
     this.lastTickMs = nowMs;
     this.time += rdt;
     this.blinkT += rdt;
-    const phase = Math.floor(this.blinkT * 2);
-    if (phase !== this.blinkPhase) {
-      this.blinkPhase = phase;
+    const on = this.blinkT % 1 < BLINK_DUTY;
+    if (on !== this.blinkOn) {
+      this.blinkOn = on;
       if (this.wantsBlink()) this.ctx.requestFrame();
     }
   }
@@ -538,7 +541,7 @@ export class KanbanSurface implements ScreenUiCompositor {
       p.roundedRect(cx + COL_W - 28, cy + 9, 18, 16, 4, hex(t.bgHover));
       this.text(cx + COL_W - 23, cy + 10, "inter:400:normal", 11, "+", hex(t.textDim));
       // Caret on column title edit.
-      if (this.editing?.cardId === null && this.editing.colId === col.id && this.blinkT % 1 < 0.53) {
+      if (this.editing?.cardId === null && this.editing.colId === col.id && this.blinkT % 1 < BLINK_DUTY) {
         const tw = this.measure("inter:600:normal", 13, this.editing.text);
         p.rect(cx + 26 + tw + 1, cy + 9, 1.5, 15, hex(t.accent));
       }
@@ -564,7 +567,7 @@ export class KanbanSurface implements ScreenUiCompositor {
         } else {
           this.text(g.x + CARD_PAD, g.y + CARD_PAD - 1, "inter:400:normal", 13, "New card", hex(t.textFaint));
         }
-        if (editingThis && this.blinkT % 1 < 0.53) {
+        if (editingThis && this.blinkT % 1 < BLINK_DUTY) {
           const tw = this.measure("inter:500:normal", 13, shown);
           p.rect(g.x + CARD_PAD + tw + 1, g.y + CARD_PAD, 1.5, 15, hex(t.accent));
         }

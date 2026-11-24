@@ -14,6 +14,34 @@ import { TextAtlas, type AtlasRegion } from "./atlas";
 export const KIND_TEXT = 0;
 export const KIND_RECT = 1;
 export const KIND_ROUNDED = 2;
+
+/** `roundedRect` corner mask bits — a corner rounds only when its bit is
+ *  set, so contiguous translucent fills can square off shared edges
+ *  (overlapping quads double-blend; abutting rounded corners leave notches). */
+export const CORNER_TL = 1;
+export const CORNER_TR = 2;
+export const CORNER_BR = 4;
+export const CORNER_BL = 8;
+export const CORNERS_ALL = 15;
+
+/** Per-corner round mask for one fragment of a vertically contiguous
+ *  multi-rect fill (e.g. a multi-line selection band). A corner stays
+ *  rounded only where the abutting fragment doesn't cover that edge —
+ *  covered corners sit inside the union and must stay square, or they
+ *  carve notches / force double-blended bridge strips at every seam. */
+export function fragmentCorners(
+  rects: { x: number; y: number; w: number; h: number }[], i: number): number {
+  const r = rects[i]!;
+  const pv = rects[i - 1], nx = rects[i + 1];
+  const top = pv && Math.abs(pv.y + pv.h - r.y) < 1 ? pv : undefined;
+  const bot = nx && Math.abs(r.y + r.h - nx.y) < 1 ? nx : undefined;
+  let c = 0;
+  if (!(top && top.x <= r.x && top.x + top.w > r.x)) c |= CORNER_TL;
+  if (!(top && top.x < r.x + r.w && top.x + top.w >= r.x + r.w)) c |= CORNER_TR;
+  if (!(bot && bot.x <= r.x && bot.x + bot.w > r.x)) c |= CORNER_BL;
+  if (!(bot && bot.x < r.x + r.w && bot.x + bot.w >= r.x + r.w)) c |= CORNER_BR;
+  return c;
+}
 export const KIND_CAPSULE = 3;
 export const KIND_ELLIPSE = 4;
 export const KIND_COLOR = 5;
@@ -148,9 +176,11 @@ export class GpuTextPass {
     this.quad([x, y, w, h], [0, 0, 0, 0], color, [KIND_RECT, 0, 0, 0]);
   }
 
-  /** Rounded rectangle — code spans, chips, block backgrounds. */
-  roundedRect(x: number, y: number, w: number, h: number, radius: number, color: Rgba): void {
-    this.quad([x, y, w, h], [0, 0, 0, 0], color, [KIND_ROUNDED, radius, 0, 0]);
+  /** Rounded rectangle — code spans, chips, block backgrounds. `corners`
+   *  masks which corners round (CORNER_* bits, default all). */
+  roundedRect(x: number, y: number, w: number, h: number, radius: number, color: Rgba,
+    corners = CORNERS_ALL): void {
+    this.quad([x, y, w, h], [0, 0, 0, 0], color, [KIND_ROUNDED, radius, corners, 0]);
   }
 
   /** Capsule segment from (x0,y0) to (x1,y1), radius r — pen strokes, lines,

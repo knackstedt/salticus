@@ -20,6 +20,9 @@ import { hex } from "../text/color";
 const PANEL_W = 560;
 const ROW_H = 40;
 const MAX_ROWS = 8;
+/** Caret on-fraction of each 1s blink cycle — update() marks frames on the
+ *  same transition render() draws, or an OFF window can go unpresented. */
+const BLINK_DUTY = 0.53;
 
 interface PaletteRow {
   kind: "page" | "command";
@@ -46,7 +49,7 @@ export class PaletteSurface implements ScreenUiCompositor {
   /** Engine damage-gate mark — refreshed rows/rect while closed must still
    *  repaint the frame the palette appears on. */
   private framePending = true;
-  private blinkPhase = -1;
+  private blinkOn = true;
 
   constructor(private ctx: RendererModuleContext, sharedCache?: RunCache) {
     const device = ctx.getDevice();
@@ -169,9 +172,9 @@ export class PaletteSurface implements ScreenUiCompositor {
     const rdt = this.lastTickMs > 0 ? Math.min(0.5, (nowMs - this.lastTickMs) / 1000) : dt;
     this.lastTickMs = nowMs;
     this.blinkT += rdt;
-    const phase = Math.floor(this.blinkT * 2);
-    if (phase !== this.blinkPhase) {
-      this.blinkPhase = phase;
+    const on = this.blinkT % 1 < BLINK_DUTY;
+    if (on !== this.blinkOn) {
+      this.blinkOn = on;
       if (this.wantsBlink()) this.ctx.requestFrame();
     }
   }
@@ -233,7 +236,7 @@ export class PaletteSurface implements ScreenUiCompositor {
     const shown = this.query || "Search or jump to…";
     const qColor = this.query ? hex(t.text) : hex(t.textFaint);
     this.text(px + 18, py + 17, "inter:400:normal", 15, shown, qColor);
-    if (this.blinkT % 1 < 0.53) {
+    if (this.blinkT % 1 < BLINK_DUTY) {
       const tw = this.measure("inter:400:normal", 15, this.query);
       p.rect(Math.round(px + 18 + tw + 2), py + 16, 1.5, 18, hex(t.accent));
     }

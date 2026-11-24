@@ -79,7 +79,7 @@ export interface SelRect {
 // text at ≈1.5em leading.
 const LINE_SPACING = 1.25;   // × (ascent + descent)
 const CODE_SPACING = 1.38;
-const BLOCK_GAP = 10;        // px between blocks
+const BLOCK_GAP = 4;         // px between blocks — writer-tight, not double-spaced
 const H_GAP = 8;             // extra gap around headings
 export const INDENT = 26;           // list/quote indent
 
@@ -361,7 +361,7 @@ export class DocLayouter {
   selectionRects(layout: DocLayout, a: DocPos, b: DocPos): SelRect[] {
     const out: SelRect[] = [];
     if (docOrder(a, b) === 0) return out;
-    layout.lines.forEach(line => {
+    layout.lines.forEach((line, li) => {
       if (line.block < a.block || line.block > b.block) return;
       // Clamp the selection ends to THIS line's range — unclamped offsets on
       // wrapped blocks fell outside the line and produced phantom rects.
@@ -375,8 +375,13 @@ export class DocLayouter {
       const last = line.segments[line.segments.length - 1];
       const rtl = !!last &&
         (last.run.clusterOffsets[last.end] ?? 0) < (last.run.clusterOffsets[last.start] ?? 0);
-      const y = line.y + line.height * 0.08;
-      const h = line.height * 0.84;
+      // Full line height — adjacent selected lines butt together so the
+      // highlight reads as one continuous band, not per-line pills. When
+      // the break is selected too, stretch across the inter-line gap
+      // (wrap pitch, block gap) to the next line's top.
+      const next = through ? layout.lines[li + 1] : undefined;
+      const y = line.y;
+      const h = next ? next.y - y : line.height;
       if (hi <= lo) {
         // Only the break is on this line (bare \n, block boundary, empty
         // line) — still paint a stub or the selected break is invisible.

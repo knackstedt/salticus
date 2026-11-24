@@ -16,7 +16,7 @@
 // ============================================================================
 
 import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engine/module/renderer-module";
-import { GpuTextPass, type Rgba } from "../text/gpu-text";
+import { GpuTextPass, fragmentCorners, type Rgba } from "../text/gpu-text";
 import { TextAtlas } from "../text/atlas";
 import { RunCache } from "../text/run-cache";
 import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment } from "./layout";
@@ -47,6 +47,9 @@ const CARET_LERP = 22;
 const FLASH_DUR = 0.45;     // block highlight after a markdown/slash transform
 const CHECK_DUR = 0.28;     // todo checkbox pop
 const POP_DUR = 0.13;       // slash menu / toolbar rise-in
+/** Caret on-fraction of each 1s blink cycle — tick() marks frames on the
+ *  same transition render() draws, or an OFF window can go unpresented. */
+const BLINK_DUTY = 0.53;
 
 export interface EditorRect { x: number; y: number; w: number; h: number }
 
@@ -178,7 +181,7 @@ export class EditorSurface implements ScreenUiCompositor {
   private time = 0;
   private lastTickMs = 0;
   private textInputActive = false;
-  private blinkPhase = -1;
+  private blinkOn = true;
   private lastAnim = false;
   /** Focused state captured when the OS window blurs — restored on refocus. */
   private winBlurWasFocused = false;
@@ -1816,9 +1819,9 @@ export class EditorSurface implements ScreenUiCompositor {
     if (Math.abs(this.scrollTarget - this.scrollY) < 0.1) this.scrollY = this.scrollTarget;
     if (Math.abs(this.scrollTarget - this.scrollY) > 0.5) this.scrollActiveT = this.time;
     this.blinkT += rdt;
-    const phase = Math.floor(this.blinkT * 2);
-    if (phase !== this.blinkPhase) {
-      this.blinkPhase = phase;
+    const on = this.blinkT % 1 < BLINK_DUTY;
+    if (on !== this.blinkOn) {
+      this.blinkOn = on;
       if (this.wantsBlink()) this.ctx.requestFrame();
     }
 
@@ -1977,9 +1980,13 @@ export class EditorSurface implements ScreenUiCompositor {
       const [a, b] = docCompare(this.anchor, this.caret) <= 0
         ? [this.anchor, this.caret] : [this.caret, this.anchor];
       const rects = this.layouter.selectionRects(this.layout, a, b);
-      for (const r of rects) {
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i]!;
+        // fragmentCorners squares off corners an abutting fragment covers —
+        // translucent fills can't overlap, so seams share an edge instead
+        // of bridging (a bridge double-blends into a darker stripe).
         p.roundedRect(ox + r.x, oy + r.y, Math.max(2, r.w), r.h,
-          Math.min(4.5, r.h * 0.22), t.selection);
+          Math.min(4.5, r.h * 0.22), t.selection, fragmentCorners(rects, i));
       }
     }
 
@@ -2026,7 +2033,7 @@ export class EditorSurface implements ScreenUiCompositor {
     }
 
     // Caret — blink: 0.53s on / 0.47s off.
-    if (this.focused && !store.getState().paletteOpen && this.blinkT % 1.0 < 0.53) {
+    if (this.focused && !store.getState().paletteOpen && this.blinkT % 1 < BLINK_DUTY) {
       p.roundedRect(ox + this.caretShownX - 1, oy + this.caretShownY, 2, this.caretH, 1, t.caret);
     }
 

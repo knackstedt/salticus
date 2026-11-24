@@ -4,7 +4,8 @@
 // One pipeline, three quad kinds selected by aux.x:
 //   0 — text coverage quad  (samples atlas .a, tinted by color)
 //   1 — solid rect          (selection, caret, lines)
-//   2 — rounded rect        (p0 = corner radius in px) — SDF, AA'd
+//   2 — rounded rect        (p0 = corner radius in px, p1 = corner mask
+//                            1=TL 2=TR 4=BR 8=BL) — SDF, AA'd
 //
 //   3 — capsule segment      (dst = x0,y0,x1,y1 endpoints; aux.y = radius)
 //   4 — ellipse              (dst = bounding box)
@@ -124,7 +125,17 @@ fn fs(in : VsOut) -> @location(0) vec4f {
 
   if (kind == 2) {
     let half = d.dst.zw * 0.5;
-    let sdf = sdRoundBox(in.local - half, half, d.aux.y);
+    let p = in.local - half;
+    // Per-corner radius: aux.z masks which corners round (1=TL 2=TR 4=BR
+    // 8=BL) so abutting translucent fills can square off a shared edge —
+    // overlapping quads double-blend, bridged seams show as darker bands.
+    let m = u32(d.aux.z + 0.5);
+    let corner = select(
+      select(8u, 4u, p.x > 0.0),   // bottom half: BL, BR
+      select(1u, 2u, p.x > 0.0),   // top half: TL, TR
+      p.y < 0.0);
+    let r = select(0.0, d.aux.y, (m & corner) != 0u);
+    let sdf = sdRoundBox(p, half, r);
     let aa = clamp(0.5 - sdf, 0.0, 1.0);
     let a = d.color.a * aa;
     return vec4f(d.color.rgb * a, a);

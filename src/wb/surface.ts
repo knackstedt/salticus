@@ -90,6 +90,9 @@ const LINK_ICON_W = 18;
 const CLOSED_KINDS: WbItemKind[] = ["rect", "diamond", "ellipse", "sticky"];
 const LINEAR_KINDS: WbItemKind[] = ["line", "arrow"];
 const GRID_SIZES = [10, 14, 22, 32, 48, 72, 110, 160];
+/** Caret on-fraction of each 1s blink cycle — update() marks frames on the
+ *  same transition render() draws, or an OFF window can go unpresented. */
+const BLINK_DUTY = 0.55;
 
 // ── drafts / edits ───────────────────────────────────────────────────────────
 
@@ -187,7 +190,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   /** Engine damage-gate mark for mutations that don't ride a store/input
    *  wake — set in dirty() and the setters below. */
   private framePending = true;
-  private blinkPhase = -1;
+  private blinkOn = true;
   private lastAnim = false;
 
   /** Defaults applied to newly drawn items (updated by the props panel). */
@@ -2564,9 +2567,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.lastTickMs = nowMs;
     this.time += rdt;
     this.blinkT += rdt;
-    const phase = Math.floor(this.blinkT * 2);
-    if (phase !== this.blinkPhase) {
-      this.blinkPhase = phase;
+    const on = this.blinkT % 1 < BLINK_DUTY;
+    if (on !== this.blinkOn) {
+      this.blinkOn = on;
       if (this.wantsBlink()) this.ctx.requestFrame();
     }
   }
@@ -2638,7 +2641,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       if (f.x > vx1 || f.x + f.w < vx0 || f.y > vy1 || f.y + f.h < vy0) return;
       pt.drawItem(it, this.wb.items, {
         edit: this.editing?.itemId === it.id && this.editing.field !== "link"
-          ? { field: this.editing.field, caret: this.editing.caret, anchor: this.editing.anchor, blinkOn: this.blinkT % 1 < 0.55 }
+          ? { field: this.editing.field, caret: this.editing.caret, anchor: this.editing.anchor, blinkOn: this.blinkT % 1 < BLINK_DUTY }
           : undefined,
       });
     });
@@ -3474,7 +3477,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       }
       this.pt(tx, y + 9, fs, str, hex(t.text), pt);
     }
-    if (this.blinkT % 1 < 0.55) {
+    if (this.blinkT % 1 < BLINK_DUTY) {
       const cx = tx + pt.advance(faceFor("inter"), fs, str.slice(0, ed.caret));
       p.rect(cx, y + 7, 1.5, 16, ac);
     }

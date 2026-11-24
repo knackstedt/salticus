@@ -7,7 +7,7 @@
 // emission, dashed polylines, clipped hatching, and convex scanline fills.
 // ============================================================================
 
-import type { GpuTextPass, Rgba } from "../text/gpu-text";
+import { fragmentCorners, type GpuTextPass, type Rgba } from "../text/gpu-text";
 import type { RunCache } from "../text/run-cache";
 import { hex, withAlpha } from "../text/color";
 import { FALLBACK_FACES } from "../text/fonts";
@@ -882,6 +882,8 @@ export class WbPainter {
     // Selection highlight.
     if (edit.anchor !== edit.caret) {
       const lo = Math.min(edit.anchor, edit.caret), hi = Math.max(edit.anchor, edit.caret);
+      const sel = hex(this.t.selSoft);
+      const rects: { x: number; y: number; w: number; h: number }[] = [];
       for (let i = 0; i < lay.lines.length; i++) {
         const l = lay.lines[i]!;
         const s = Math.max(lo, l.start), e = Math.min(hi, l.end + (i < lay.lines.length - 1 ? 1 : 0));
@@ -889,9 +891,15 @@ export class WbPainter {
         const x0 = baseX(l) + xInLine(l, Math.min(s, l.end), this.measure);
         const x1 = baseX(l) + xInLine(l, Math.min(e, l.end), this.measure) + (e > l.end ? 6 : 0);
         const [sx, sy] = this.s(x0, startWY + l.y);
-        const sh = l.h * z;
-        p.roundedRect(sx, sy, Math.max(2, (x1 - x0) * z), sh,
-          Math.min(4.5, sh * 0.22), hex(this.t.selSoft));
+        rects.push({ x: sx, y: sy, w: Math.max(2, (x1 - x0) * z), h: l.h * z });
+      }
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i]!;
+        // fragmentCorners squares off corners an abutting fragment covers —
+        // translucent fills can't overlap, so seams share an edge instead
+        // of bridging (a bridge double-blends into a darker stripe).
+        p.roundedRect(r.x, r.y, r.w, r.h,
+          Math.min(4.5, r.h * 0.22), sel, fragmentCorners(rects, i));
       }
     }
     if (!edit.blinkOn) return;

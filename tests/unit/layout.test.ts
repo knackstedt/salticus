@@ -57,23 +57,25 @@ const blkLayout = () => lay([
 describe("selectionRects — line breaks", () => {
   test("a selection covering only the \n paints a stub at line end", () => {
     const r = layouter.selectionRects(nlLayout(), { block: 0, offset: 3 }, { block: 0, offset: 4 });
-    expect(r).toEqual([{ x: 3 * ADV, y: 20 * 0.08, w: WIDTH - 3 * ADV, h: 20 * 0.84, eol: true }]);
+    expect(r).toEqual([{ x: 3 * ADV, y: 0, w: WIDTH - 3 * ADV, h: 20, eol: true }]);
   });
 
   test("selection ending at EOL does NOT cover the \n", () => {
     const r = layouter.selectionRects(nlLayout(), { block: 0, offset: 0 }, { block: 0, offset: 3 });
-    expect(r).toEqual([{ x: 0, y: 20 * 0.08, w: 3 * ADV, h: 20 * 0.84, eol: false }]);
+    expect(r).toEqual([{ x: 0, y: 0, w: 3 * ADV, h: 20, eol: false }]);
   });
 
   test("mid-line into the next line fills to the column edge", () => {
     const r = layouter.selectionRects(nlLayout(), { block: 0, offset: 1 }, { block: 0, offset: 5 });
-    expect(r[0]).toEqual({ x: ADV, y: 20 * 0.08, w: WIDTH - ADV, h: 20 * 0.84, eol: false });
-    expect(r[1]).toEqual({ x: 0, y: 20 + 20 * 0.08, w: ADV, h: 20 * 0.84, eol: false });
+    expect(r[0]).toEqual({ x: ADV, y: 0, w: WIDTH - ADV, h: 20, eol: false });
+    expect(r[1]).toEqual({ x: 0, y: 20, w: ADV, h: 20, eol: false });
   });
 
   test("a selection spanning only a block boundary stubs the earlier line", () => {
     const r = layouter.selectionRects(blkLayout(), { block: 0, offset: 3 }, { block: 1, offset: 0 });
-    expect(r).toEqual([{ x: 3 * ADV, y: 20 * 0.08, w: WIDTH - 3 * ADV, h: 20 * 0.84, eol: true }]);
+    // Through-selection stretches the stub across the 10px block gap to the
+    // next line's top (y=30) so contiguous selection paints unbroken.
+    expect(r).toEqual([{ x: 3 * ADV, y: 0, w: WIDTH - 3 * ADV, h: 30, eol: true }]);
   });
 
   test("selection ending at a later block's start paints nothing there", () => {
@@ -92,7 +94,7 @@ describe("selectionRects — line breaks", () => {
     ]);
     const r = layouter.selectionRects(l, { block: 0, offset: 0 }, { block: 0, offset: 4 });
     expect(r.length).toBe(3);
-    expect(r[1]).toEqual({ x: 0, y: 20 + 20 * 0.08, w: WIDTH, h: 20 * 0.84, eol: true });
+    expect(r[1]).toEqual({ x: 0, y: 20, w: WIDTH, h: 20, eol: true });
   });
 
   test("wrapped continuation fills the first line to the edge", () => {
@@ -102,13 +104,13 @@ describe("selectionRects — line breaks", () => {
       line(20, 0, 3, 6, [seg(0, "def", 3)]),
     ]);
     const r = layouter.selectionRects(l, { block: 0, offset: 1 }, { block: 0, offset: 4 });
-    expect(r[0]).toEqual({ x: ADV, y: 20 * 0.08, w: WIDTH - ADV, h: 20 * 0.84, eol: false });
-    expect(r[1]).toEqual({ x: 0, y: 20 + 20 * 0.08, w: ADV, h: 20 * 0.84, eol: false });
+    expect(r[0]).toEqual({ x: ADV, y: 0, w: WIDTH - ADV, h: 20, eol: false });
+    expect(r[1]).toEqual({ x: 0, y: 20, w: ADV, h: 20, eol: false });
   });
 
   test("a later same-block selection leaves the earlier line unpainted", () => {
     const r = layouter.selectionRects(nlLayout(), { block: 0, offset: 4 }, { block: 0, offset: 6 });
-    expect(r).toEqual([{ x: 0, y: 20 + 20 * 0.08, w: 2 * ADV, h: 20 * 0.84, eol: false }]);
+    expect(r).toEqual([{ x: 0, y: 20, w: 2 * ADV, h: 20, eol: false }]);
   });
 
   test("RTL line fills toward the left edge", () => {
@@ -120,7 +122,7 @@ describe("selectionRects — line breaks", () => {
     const r = layouter.selectionRects(l, { block: 0, offset: 1 }, { block: 0, offset: 3 });
     // Glyph coverage runs [0, ADV] (logical offset 1 = one glyph in from the
     // right edge); the break fill continues left to x=0.
-    expect(r[0]).toEqual({ x: 0, y: 20 * 0.08, w: ADV, h: 20 * 0.84, eol: false });
+    expect(r[0]).toEqual({ x: 0, y: 0, w: ADV, h: 20, eol: false });
   });
 
   test("RTL \n-terminated line maps its end to the left edge", () => {
@@ -130,6 +132,6 @@ describe("selectionRects — line breaks", () => {
     ]);
     const r = layouter.selectionRects(l, { block: 0, offset: 2 }, { block: 0, offset: 3 });
     // Bare \n selection on an RTL line: stub sits left of the run's edge.
-    expect(r).toEqual([{ x: 0, y: 20 * 0.08, w: 10, h: 20 * 0.84, eol: true }]);
+    expect(r).toEqual([{ x: 0, y: 0, w: 10, h: 20, eol: true }]);
   });
 });
