@@ -26,9 +26,10 @@ import { htmlToMarkdown } from "./htmlmd";
 import { History } from "./history";
 import { matchBlockShortcut, matchInlineShortcut, inlineMarkerLen, stripBlockPrefix, styleRange } from "./markdown";
 import { darkSyntax, lightSyntax } from "./highlight";
-import { wikiLinkAt } from "./links";
+import { docLinkAt, type DocLink } from "./links";
 import { store } from "../app/store";
-import { openPageByTitle } from "../app/actions";
+import { openPageByTitle, pinTab, renamePage } from "../app/actions";
+import { downdraft } from "@downdraft/engine/app/main";
 import { clipboardGetRich, clipboardSet } from "../app/clipboard";
 import { createLogger } from "@downdraft/engine/util/logger";
 
@@ -38,6 +39,12 @@ const PAD_X = 56;
 const PAD_TOP = 28;
 /** Height of the fixed page-title header above the scrolling doc. */
 const TITLE_H = 44;
+/** Sentinel block index — a caret/anchor with this block sits in the page
+ *  title (the strip above the body), not a doc block. The title/body seam
+ *  never holds a selection: crossing moves collapse the anchor. */
+const TITLE_BLOCK = -1;
+const TITLE_FACE = "inter:600:normal";
+const TITLE_PX = 24;
 /** Breathing room below the last block in the scroll range. */
 const PAD_BOTTOM = 48;
 const SCROLL_LERP = 14;   // /s — exponential smoothing rate
@@ -117,8 +124,8 @@ interface CtxMenuState {
   subRect: { x: number; y: number; w: number; h: number } | null;
   /** Doc position where the menu was invoked — target for block ops. */
   pos: DocPos;
-  /** Wiki-link target under the cursor when the menu opened on one. */
-  linkTarget?: string;
+  /** Link under the cursor when the menu opened on one (wiki or URL). */
+  link?: DocLink;
   x: number;
   y: number;
   t0: number;
@@ -165,6 +172,12 @@ export class EditorSurface implements ScreenUiCompositor {
   private blinkT = 0;
   private goalX: number | null = null;
   private dragging = false;
+  /** Drag granularity set by multi-click — word after a double-click, block
+   *  after a triple+. Plain drags stay char-granular. */
+  private dragMode: "char" | "word" | "block" = "char";
+  /** The unit the multi-click grabbed — its far edge becomes the anchor when
+   *  the drag reverses across it. */
+  private dragRange: [DocPos, DocPos] | null = null;
   /** Last pointer position while drag-selecting — drives edge auto-scroll. */
   private dragX = 0;
   private dragY = 0;
@@ -387,6 +400,15 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!this.focused) return;
     this.focused = false;
     this.history.barrier();
+    // Mid-edit the title keeps raw whitespace so caret offsets stay honest —
+    // normalize once focus leaves (matches sidebar rename semantics).
+    const t = this.titleText();
+    const tt = t.trim();
+    if (tt !== t) {
+      this.commitTitle(tt);
+      if (this.caret.block === TITLE_BLOCK) this.caret = { ...this.caret, offset: Math.min(this.caret.offset, tt.length) };
+      if (this.anchor?.block === TITLE_BLOCK) this.anchor = { ...this.anchor, offset: Math.min(this.anchor.offset, tt.length) };
+    }
     this.slash = null;
     this.toolbar = null;
     this.ctxMenu = null;
@@ -464,6 +486,14 @@ export class EditorSurface implements ScreenUiCompositor {
         this.focused = true;
         this.slash = null;
         this.toolbar = null;
+        if (this.inTitleBand(e.clientY)) {
+          // No context menu on the title — just plant the caret.
+          this.caret = { block: TITLE_BLOCK, offset: this.titleOffsetAtX(e.clientX - this.rect.x - PAD_X) };
+          this.anchor = null;
+          this.dragging = false;
+          this.blinkT = 0;
+          return;
+        }
         const pos = this.posAtSurface(e.clientX, e.clientY);
         const sel = this.selRange();
         const insideSel = sel !== null && docCompare(sel[0], pos) <= 0 && docCompare(pos, sel[1]) <= 0;
@@ -499,6 +529,32 @@ export class EditorSurface implements ScreenUiCompositor {
         return;
       }
 
+      // Page-title strip — editable in place. Multi-click selects a word /
+      // the whole title; drags stay char-granular.
+      if (this.inTitleBand(e.clientY)) {
+        const off = this.titleOffsetAtX(e.clientX - this.rect.x - PAD_X);
+        this.pending = null;
+        const near = Math.abs(e.clientX - this.clickPX) < 8 && Math.abs(e.clientY - this.clickPY) < 8;
+        this.clickN = near && this.time - this.clickT < 0.5 ? this.clickN + 1 : 1;
+        this.clickT = this.time;
+        this.clickPX = e.clientX;
+        this.clickPY = e.clientY;
+        if (!e.shiftKey) this.anchor = null;
+        else if (this.anchor === null && this.caret.block === TITLE_BLOCK) this.anchor = { ...this.caret };
+        else if (this.anchor !== null && this.anchor.block !== TITLE_BLOCK) this.anchor = null;
+        this.caret = { block: TITLE_BLOCK, offset: off };
+        this.blinkT = 0;
+        this.goalX = null;
+        this.dragMode = "char";
+        this.dragRange = null;
+        if (!e.shiftKey && this.clickN === 2) this.titleSelectWordAt(off);
+        else if (!e.shiftKey && this.clickN >= 3) this.titleSelectAll();
+        this.dragX = e.clientX;
+        this.dragY = e.clientY;
+        this.dragging = true;
+        return;
+      }
+
       // Todo checkbox hit?
       const pos = this.posAtSurface(e.clientX, e.clientY);
       if (this.tryToggleTodo(e.clientX, e.clientY)) {
@@ -506,13 +562,14 @@ export class EditorSurface implements ScreenUiCompositor {
         return;
       }
 
-      // Wiki-link click — follow `[[Title]]` instead of placing a caret.
-      // Clicking the bracket-adjacent edge still plants the caret normally.
+      // Link click — follow `[[Title]]`/URL instead of placing a caret when
+      // the click qualifies (plain click, or Ctrl/Cmd+click under the
+      // linkCtrlClick setting). Clicking the edge still plants the caret.
       const link = this.linkAtPos(pos);
-      if (link) {
+      if (link && (store.getState().linkCtrlClick ? (e.ctrlKey || e.metaKey) : true)) {
         this.focused = true;
         this.dragging = false;
-        openPageByTitle(link.target);
+        this.followLink(link);
         return;
       }
       this.dragX = e.clientX;
@@ -528,11 +585,18 @@ export class EditorSurface implements ScreenUiCompositor {
         this.pending = null;
         if (this.clickN === 2) this.selectWordAt(pos);
         else this.selectBlockAt(pos);
-        this.dragging = false;
+        // Keep dragging — the selection extends at the grabbed unit's
+        // granularity (word for double-click, block for triple+).
+        const sel = this.selRange();
+        this.dragMode = this.clickN === 2 ? "word" : "block";
+        this.dragRange = sel ? [{ ...sel[0] }, { ...sel[1] }] : null;
+        this.dragging = true;
         this.blinkT = 0;
         return;
       }
 
+      this.dragMode = "char";
+      this.dragRange = null;
       this.dragging = true;
       this.pending = null;
       if (e.shiftKey && this.anchor === null) this.anchor = { ...this.caret };
@@ -542,6 +606,8 @@ export class EditorSurface implements ScreenUiCompositor {
         this.caret = pos;
         this.anchor = null;
       }
+      // A shift-click can't extend a title selection across the seam.
+      if (this.anchor !== null && this.anchor.block === TITLE_BLOCK) this.anchor = null;
       this.blinkT = 0;
       this.goalX = null;
     }, 50));
@@ -589,8 +655,7 @@ export class EditorSurface implements ScreenUiCompositor {
       ctrl.stopPropagation();
       this.dragX = e.clientX;
       this.dragY = e.clientY;
-      if (this.anchor === null) this.anchor = { ...this.caret };
-      this.caret = this.posAtSurface(e.clientX, e.clientY);
+      this.extendDragTo(e.clientX, e.clientY);
     }, 50));
 
     this.unsubs.push(bus.onPointerUp((_e, ctrl) => {
@@ -617,6 +682,8 @@ export class EditorSurface implements ScreenUiCompositor {
       }
       if (this.dragging) ctrl.stopPropagation();
       this.dragging = false;
+      this.dragMode = "char";
+      this.dragRange = null;
       // Show the format toolbar whenever a selection settles — after a drag
       // or a double/triple-click word/block selection.
       if (this.anchor !== null && docCompare(this.anchor, this.caret) !== 0) {
@@ -665,7 +732,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (dy < line.y || dy >= line.y + line.height) continue;
       const b = this.doc.blocks[line.block];
       if (b?.kind === "todo" && line.blockFirst) {
-        this.history.push(this.doc.blocks, this.caret, this.anchor, "toggle");
+        this.history.push(this.doc.blocks, this.caret, this.anchor, "toggle", this.titleText());
         b.checked = !b.checked;
         this.anchor = null;
         if (this.animationsOn) this.todoAnim = { block: b.id, checked: b.checked, t0: this.time };
@@ -691,21 +758,40 @@ export class EditorSurface implements ScreenUiCompositor {
     this.scrollTarget = clamp(ratio * this.maxScroll(), 0, this.maxScroll());
   }
 
-  /** Double-click: select the word under the caret position. */
-  private selectWordAt(pos: DocPos): void {
-    const b = this.blockOf(pos);
-    if (!b) return;
-    const t = blockText(b);
+  /** Contiguous run of the char class at `offset` — word chars, whitespace,
+   *  or punctuation — without crossing into neighbors. */
+  private wordBounds(t: string, offset: number): [number, number] {
     const n = t.length;
-    if (n === 0) { this.caret = { block: pos.block, offset: 0 }; this.anchor = null; return; }
-    // Select the contiguous run of the clicked char's class — word chars,
-    // whitespace, or punctuation — without crossing into neighbors.
+    if (n === 0) return [0, 0];
     const clsOf = (c: string) => (/\w/.test(c) ? 1 : /\s/.test(c) ? 0 : 2);
-    const at = n === 0 ? 0 : Math.min(clamp(pos.offset, 0, n), n - 1);
+    const at = Math.min(clamp(offset, 0, n), n - 1);
     const cls = clsOf(t[at]!);
     let lo = at, hi = at + 1;
     for (; lo > 0 && clsOf(t[lo - 1]!) === cls; lo--) {}
     for (; hi < n && clsOf(t[hi]!) === cls; hi++) {}
+    return [lo, hi];
+  }
+
+  /** Word-class range at `pos` as doc positions (for word-granular drags). */
+  private wordRangeAt(pos: DocPos): [DocPos, DocPos] {
+    const b = this.blockOf(pos);
+    const [lo, hi] = b ? this.wordBounds(blockText(b), pos.offset) : [0, 0];
+    return [{ block: pos.block, offset: lo }, { block: pos.block, offset: hi }];
+  }
+
+  /** Whole-block range at `pos` as doc positions (for block-granular drags). */
+  private blockRangeAt(pos: DocPos): [DocPos, DocPos] {
+    const b = this.blockOf(pos);
+    return [{ block: pos.block, offset: 0 },
+      { block: pos.block, offset: b ? blockText(b).length : 0 }];
+  }
+
+  /** Double-click: select the word under the caret position. */
+  private selectWordAt(pos: DocPos): void {
+    const b = this.blockOf(pos);
+    if (!b) return;
+    if (blockText(b).length === 0) { this.caret = { block: pos.block, offset: 0 }; this.anchor = null; return; }
+    const [lo, hi] = this.wordBounds(blockText(b), pos.offset);
     this.anchor = { block: pos.block, offset: lo };
     this.caret = { block: pos.block, offset: hi };
   }
@@ -716,6 +802,40 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!b) return;
     this.anchor = { block: pos.block, offset: 0 };
     this.caret = { block: pos.block, offset: blockText(b).length };
+  }
+
+  /** Extend the drag selection to a surface-space point. Char drags track
+   *  the caret position directly; word/block drags snap both ends to unit
+   *  boundaries — reversing across the grabbed unit flips the anchor to its
+   *  far edge, and returning inside it restores the original selection. */
+  private extendDragTo(sx: number, sy: number): void {
+    // A drag that started in the title stays in the title — selections
+    // never span the title/body seam.
+    if (this.caret.block === TITLE_BLOCK) {
+      if (this.anchor === null) this.anchor = { ...this.caret };
+      this.caret = { block: TITLE_BLOCK, offset: this.titleOffsetAtX(sx - this.rect.x - PAD_X) };
+      return;
+    }
+    const pos = this.posAtSurface(sx, sy);
+    if (this.dragMode !== "char" && this.dragRange) {
+      const [lo, hi] = this.dragRange;
+      if (docCompare(pos, lo) >= 0 && docCompare(pos, hi) <= 0) {
+        this.anchor = { ...lo };
+        this.caret = { ...hi };
+        return;
+      }
+      const [ulo, uhi] = this.dragMode === "word" ? this.wordRangeAt(pos) : this.blockRangeAt(pos);
+      if (docCompare(pos, lo) < 0) {
+        this.anchor = { ...hi };
+        this.caret = ulo;
+      } else {
+        this.anchor = { ...lo };
+        this.caret = uhi;
+      }
+      return;
+    }
+    if (this.anchor === null) this.anchor = { ...this.caret };
+    this.caret = pos;
   }
 
   // ── Context menu + block drag ────────────────────────────────────────────
@@ -765,11 +885,26 @@ export class EditorSurface implements ScreenUiCompositor {
     return (prev.y + prev.height + lbs[idx]!.y) / 2;
   }
 
-  /** Wiki-link under a doc position, if any (never inside codeblocks). */
-  private linkAtPos(pos: DocPos): { target: string } | null {
+  /** Link under a doc position, if any — never inside codeblocks, nor inside
+   *  an inline-code span (those ranges don't draw link styling either). */
+  private linkAtPos(pos: DocPos): DocLink | null {
     const b = this.doc.blocks[pos.block];
     if (!b || b.kind === "codeblock") return null;
-    return wikiLinkAt(blockText(b), pos.offset);
+    const link = docLinkAt(blockText(b), pos.offset);
+    if (!link) return null;
+    let off = 0;
+    for (const s of b.spans) {
+      const e = off + s.text.length;
+      if (pos.offset > off && pos.offset <= e) return s.style.code ? null : link;
+      off = e;
+    }
+    return link;
+  }
+
+  /** Follow a link: wiki targets open a doc page, URLs hand off to the OS. */
+  private followLink(link: DocLink): void {
+    if (link.kind === "url") { downdraft.openExternal(link.target); return; }
+    openPageByTitle(link.target);
   }
 
   private openCtxMenu(x: number, y: number, pos: DocPos, mode: "text" | "block"): void {
@@ -804,7 +939,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const r = rows[i]!;
       if (!("sep" in r) && !r.disabled) { index = i; break; }
     }
-    this.ctxMenu = { rows, index, rect: null, subOpen: false, subIndex: 0, subRect: null, pos, linkTarget: link?.target, x, y, t0: this.time };
+    this.ctxMenu = { rows, index, rect: null, subOpen: false, subIndex: 0, subRect: null, pos, link: link ?? undefined, x, y, t0: this.time };
     this.slash = null;
     this.toolbar = null;
   }
@@ -850,7 +985,10 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!m) return;
     const target = clamp(m.pos.block, 0, Math.max(0, this.doc.blocks.length - 1));
     switch (id) {
-      case "openLink": if (m.linkTarget) openPageByTitle(m.linkTarget, { pin: true }); return;
+      case "openLink": if (m.link) {
+        if (m.link.kind === "url") this.followLink(m.link);
+        else openPageByTitle(m.link.target, { pin: true });
+      } return;
       case "cut": this.copy(true); return;
       case "copy": this.copy(false); return;
       case "paste": this.paste(); return;
@@ -947,7 +1085,7 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private mutate(kind: string): void {
-    this.history.push(this.doc.blocks, this.caret, this.anchor, kind);
+    this.history.push(this.doc.blocks, this.caret, this.anchor, kind, this.titleText());
   }
 
   private inserted(): void {
@@ -969,12 +1107,311 @@ export class EditorSurface implements ScreenUiCompositor {
     });
   }
 
+  // ── Page title ──────────────────────────────────────────────────────────
+  // The title is a single-line plain-text field living in PageMeta (not a
+  // doc block). Caret/anchor with block === TITLE_BLOCK address utf16
+  // offsets into it; edits commit through renamePage → store → autosave.
+
+  /** The active page's title as stored (untrimmed — mid-edit whitespace
+   *  must round-trip or caret offsets drift). */
+  private titleText(): string {
+    const s = store.getState();
+    const p = s.activePageId ? s.pages[s.activePageId] : null;
+    return p?.title ?? "";
+  }
+
+  private commitTitle(text: string): void {
+    const s = store.getState();
+    if (s.activePageId && s.pages[s.activePageId]) renamePage(s.activePageId, text);
+  }
+
+  /** After a title mutation: repaint, restart the blink, pin a previewed
+   *  page into the tab strip (same rule as body edits). */
+  private titleMutated(): void {
+    this.blinkT = 0;
+    const id = store.getState().activePageId;
+    if (id) pinTab(id);
+    this.ctx.requestFrame();
+  }
+
+  /** Bottom edge of the fixed title strip — matches the render scissor. */
+  private titleBandBottom(): number {
+    return this.rect.y + PAD_TOP + TITLE_H - 12;
+  }
+
+  private inTitleBand(sy: number): boolean {
+    return sy >= this.rect.y && sy < this.titleBandBottom();
+  }
+
+  private titleRun() {
+    const text = this.titleText();
+    return text ? this.cache.getRun(TITLE_FACE, TITLE_PX, text) : null;
+  }
+
+  /** Doc-column x of a title offset (same cluster-delta math as the body
+   *  layouter — RTL runs descend, so distance is measured off the run low). */
+  private titleXAt(offset: number): number {
+    const n = this.titleText().length;
+    const run = this.titleRun();
+    if (!run || n === 0) return 0;
+    const lo = Math.min(run.clusterOffsets[0] ?? 0, run.clusterOffsets[n] ?? 0);
+    const i = clamp(offset, 0, n);
+    return (run.clusterOffsets[i] ?? lo) - lo;
+  }
+
+  /** Title offset nearest a doc-column x (hit test for clicks/drags). */
+  private titleOffsetAtX(px: number): number {
+    const n = this.titleText().length;
+    const run = this.titleRun();
+    if (!run || n === 0) return 0;
+    const lo = Math.min(run.clusterOffsets[0] ?? 0, run.clusterOffsets[n] ?? 0);
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i <= n; i++) {
+      const d = Math.abs(px - ((run.clusterOffsets[i] ?? lo) - lo));
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    return best;
+  }
+
+  /** Selections can't span the title/body seam — after a caret move that
+   *  crossed it, an anchor stranded on the far side collapses. */
+  private seamBarrier(): void {
+    if (this.anchor !== null &&
+      (this.anchor.block === TITLE_BLOCK) !== (this.caret.block === TITLE_BLOCK)) {
+      this.anchor = null;
+      this.toolbar = null;
+    }
+  }
+
+  private insertTitleText(text: string, kind = "type"): void {
+    if (!text) return;
+    const s = store.getState();
+    if (!s.activePageId || !s.pages[s.activePageId]) return;
+    this.mutate(kind);
+    if (this.anchor !== null) this.titleDeleteSelection(false);
+    const t = this.titleText();
+    const o = clamp(this.caret.offset, 0, t.length);
+    this.commitTitle(t.slice(0, o) + text + t.slice(o));
+    this.caret = { block: TITLE_BLOCK, offset: o + text.length };
+    this.titleMutated();
+  }
+
+  private titleDeleteSelection(mutate = true): void {
+    if (this.anchor === null || this.anchor.block !== TITLE_BLOCK) { this.anchor = null; return; }
+    const lo = Math.min(this.anchor.offset, this.caret.offset);
+    const hi = Math.max(this.anchor.offset, this.caret.offset);
+    if (lo === hi) { this.anchor = null; return; }
+    if (mutate) this.mutate("delete");
+    const t = this.titleText();
+    this.commitTitle(t.slice(0, lo) + t.slice(hi));
+    this.caret = { block: TITLE_BLOCK, offset: lo };
+    this.anchor = null;
+    this.titleMutated();
+  }
+
+  private titleBackspace(): void {
+    if (this.anchor !== null) { this.titleDeleteSelection(); return; }
+    const t = this.titleText();
+    const o = clamp(this.caret.offset, 0, t.length);
+    if (o === 0) return; // nothing above the title
+    this.mutate("delete");
+    const n = o >= 2 && isLowSurrogate(t.charCodeAt(o - 1)) && isHighSurrogate(t.charCodeAt(o - 2)) ? 2 : 1;
+    this.commitTitle(t.slice(0, o - n) + t.slice(o));
+    this.caret = { block: TITLE_BLOCK, offset: o - n };
+    this.titleMutated();
+  }
+
+  private titleForwardDelete(): void {
+    if (this.anchor !== null) { this.titleDeleteSelection(); return; }
+    const t = this.titleText();
+    const o = clamp(this.caret.offset, 0, t.length);
+    if (o >= t.length) return; // forward-delete never pulls body text up
+    this.mutate("delete");
+    const n = o + 1 < t.length && isHighSurrogate(t.charCodeAt(o)) && isLowSurrogate(t.charCodeAt(o + 1)) ? 2 : 1;
+    this.commitTitle(t.slice(0, o) + t.slice(o + n));
+    this.titleMutated();
+  }
+
+  /** Word-boundary offset within the title (mirrors wordBack/wordForward). */
+  private titleWordOffset(dir: -1 | 1): number {
+    const t = this.titleText();
+    let i = clamp(this.caret.offset, 0, t.length);
+    if (dir < 0) {
+      while (i > 0 && /\s/.test(t[i - 1]!)) i--;
+      if (i > 0) {
+        const cls = (c: string) => /\w/.test(c);
+        const c = cls(t[i - 1]!);
+        while (i > 0 && !/\s/.test(t[i - 1]!) && cls(t[i - 1]!) === c) i--;
+      }
+      return i;
+    }
+    if (i < t.length) {
+      const cls = (c: string) => /\w/.test(c);
+      const c = cls(t[i]!);
+      while (i < t.length && !/\s/.test(t[i]!) && cls(t[i]!) === c) i++;
+    }
+    while (i < t.length && /\s/.test(t[i]!)) i++;
+    return i;
+  }
+
+  private titleBackspaceWord(): void {
+    if (this.anchor !== null) { this.titleDeleteSelection(); return; }
+    const start = this.titleWordOffset(-1);
+    if (start === this.caret.offset) return;
+    this.mutate("delete");
+    const t = this.titleText();
+    this.commitTitle(t.slice(0, start) + t.slice(this.caret.offset));
+    this.caret = { block: TITLE_BLOCK, offset: start };
+    this.titleMutated();
+  }
+
+  private titleDeleteWordForward(): void {
+    if (this.anchor !== null) { this.titleDeleteSelection(); return; }
+    const end = this.titleWordOffset(1);
+    if (end === this.caret.offset) return;
+    this.mutate("delete");
+    const t = this.titleText();
+    this.commitTitle(t.slice(0, this.caret.offset) + t.slice(end));
+    this.titleMutated();
+  }
+
+  private titleMoveCaret(dir: -1 | 1, shift: boolean): void {
+    this.extendSelection(shift);
+    const t = this.titleText();
+    let o = this.caret.offset + dir;
+    if (o > t.length) {
+      // Right at the title's end descends into the body.
+      this.caret = { block: 0, offset: 0 };
+      this.seamBarrier();
+      this.goalX = null;
+      this.blinkT = 0;
+      return;
+    }
+    o = Math.max(0, o);
+    if (o > 0 && o < t.length && isLowSurrogate(t.charCodeAt(o)) && isHighSurrogate(t.charCodeAt(o - 1))) o += dir;
+    this.caret = { block: TITLE_BLOCK, offset: o };
+    this.goalX = null;
+    this.blinkT = 0;
+  }
+
+  private titleMoveBoundary(dir: -1 | 1, shift: boolean): void {
+    this.extendSelection(shift);
+    this.caret = { block: TITLE_BLOCK, offset: dir < 0 ? 0 : this.titleText().length };
+    this.blinkT = 0;
+  }
+
+  private titleMoveWord(dir: -1 | 1, shift: boolean): void {
+    this.extendSelection(shift);
+    this.caret = { block: TITLE_BLOCK, offset: this.titleWordOffset(dir) };
+    this.goalX = null;
+    this.blinkT = 0;
+  }
+
+  private titleSelectAll(): void {
+    this.anchor = { block: TITLE_BLOCK, offset: 0 };
+    this.caret = { block: TITLE_BLOCK, offset: this.titleText().length };
+  }
+
+  /** Double-click in the title — same char-class run as the body editor. */
+  private titleSelectWordAt(off: number): void {
+    const n = this.titleText().length;
+    if (n === 0) { this.caret = { block: TITLE_BLOCK, offset: 0 }; this.anchor = null; return; }
+    const [lo, hi] = this.wordBounds(this.titleText(), off);
+    this.anchor = { block: TITLE_BLOCK, offset: lo };
+    this.caret = { block: TITLE_BLOCK, offset: hi };
+  }
+
+  private titleCopy(cut: boolean): void {
+    if (this.anchor === null || this.anchor.block !== TITLE_BLOCK) return;
+    const lo = Math.min(this.anchor.offset, this.caret.offset);
+    const hi = Math.max(this.anchor.offset, this.caret.offset);
+    if (lo === hi) return;
+    clipboardSet(this.titleText().slice(lo, hi));
+    // Title text isn't block content — a stale internal clipboard must not
+    // restore structure when it's pasted into the body.
+    this.internalClip = null;
+    if (cut) this.titleDeleteSelection();
+  }
+
+  private titlePaste(): void {
+    const clip = clipboardGetRich();
+    // oxlint-disable-next-line no-control-regex — intentional: strips control chars
+    const text = clip.text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+    if (!text) return;
+    // Titles are single-line — line breaks collapse to spaces.
+    this.insertTitleText(text.replace(/\n+/g, " "), "paste");
+  }
+
+  /** Caret out of the title onto the body's first block (Enter/Tab/↓). */
+  private focusDocStart(): void {
+    this.anchor = null;
+    this.slash = null;
+    this.caret = { block: 0, offset: 0 };
+    this.goalX = null;
+    this.blinkT = 0;
+  }
+
+  /** Key handling while the caret is in the page title — a single-line
+   *  plain-text field: no block ops, no slash menu, no inline formatting. */
+  private handleTitleKey(e: KeyboardEvent): boolean {
+    const k = e.key;
+    if (e.ctrlKey || e.metaKey) {
+      if (k === "Backspace") { this.titleBackspaceWord(); return true; }
+      if (k === "Delete") { this.titleDeleteWordForward(); return true; }
+      if (k === "ArrowLeft") { this.titleMoveWord(-1, e.shiftKey); return true; }
+      if (k === "ArrowRight") { this.titleMoveWord(1, e.shiftKey); return true; }
+      if (k === "Home") { this.moveDocBoundary(-1, e.shiftKey); return true; }
+      if (k === "End") { this.moveDocBoundary(1, e.shiftKey); return true; }
+      switch ((k ?? "").toLowerCase()) {
+        case "a": this.titleSelectAll(); return true;
+        case "c": this.titleCopy(false); return true;
+        case "x": this.titleCopy(true); return true;
+        case "v": this.titlePaste(); return true;
+        case "z": if (e.shiftKey) this.redo(); else this.undo(); return true;
+        case "y": this.redo(); return true;
+        default: return false;
+      }
+    }
+    switch (k) {
+      case "Backspace": this.titleBackspace(); return true;
+      case "Delete": this.titleForwardDelete(); return true;
+      case "Enter": case "Tab": this.focusDocStart(); return true;
+      case "Escape": this.anchor = null; this.toolbar = null; this.pending = null; return true;
+      case "ArrowLeft":
+        if (e.altKey) this.titleMoveWord(-1, e.shiftKey); else this.titleMoveCaret(-1, e.shiftKey);
+        return true;
+      case "ArrowRight":
+        if (e.altKey) this.titleMoveWord(1, e.shiftKey); else this.titleMoveCaret(1, e.shiftKey);
+        return true;
+      case "ArrowUp": return true; // nothing above the title
+      case "ArrowDown": this.moveLine(1, e.shiftKey); return true;
+      case "Home": this.titleMoveBoundary(-1, e.shiftKey); return true;
+      case "End": this.titleMoveBoundary(1, e.shiftKey); return true;
+      case "PageUp": return true;
+      case "PageDown": this.pageMove(1, e.shiftKey); return true;
+      default:
+        // See handleKey — keydown chars only serve synthetic events.
+        if (k && k.length === 1 && !this.textInputActive) {
+          this.insertTitleText(k);
+          return true;
+        }
+        return false;
+    }
+  }
+
   private insertText(text: string): void {
     // Normalize CR-style line breaks (IME commits, winit textinput) and drop
     // other control chars that would rasterize as tofu. Includes the C1 range
     // (U+0080–U+009F) — never printable, always a paste/encoding accident.
     // oxlint-disable-next-line no-control-regex — intentional: strips control chars
     const clean = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+    if (this.caret.block === TITLE_BLOCK) {
+      // Titles are single-line — line breaks collapse to spaces.
+      const flat = clean.replace(/\n+/g, " ");
+      if (flat) this.insertTitleText(flat);
+      return;
+    }
     for (let ti = 0; ti < clean.length; ti++) {
       this.insertChar(clean[ti]!);
     }
@@ -1146,6 +1583,11 @@ export class EditorSurface implements ScreenUiCompositor {
         this.doc.blocks.splice(this.caret.block, 1);
       } else if (b && b.kind !== "paragraph") {
         b.kind = "paragraph"; // backspace at start unstyles the block
+      } else {
+        // Backspace at the body's start ascends into the title (the block
+        // itself is untouched — Notion parity).
+        this.caret = { block: TITLE_BLOCK, offset: this.titleText().length };
+        this.slash = null;
       }
     }
     this.inserted();
@@ -1327,7 +1769,7 @@ export class EditorSurface implements ScreenUiCompositor {
   // ── Format toolbar ────────────────────────────────────────────────────────
 
   private showToolbar(): void {
-    if (!this.layout || this.anchor === null) { this.toolbar = null; return; }
+    if (!this.layout || this.anchor === null || this.caret.block === TITLE_BLOCK) { this.toolbar = null; return; }
     const [a, b] = docCompare(this.anchor, this.caret) <= 0
       ? [this.anchor, this.caret] : [this.caret, this.anchor];
     const rects = this.layouter.selectionRects(this.layout, a, b);
@@ -1487,6 +1929,7 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private paste(plain = false): void {
+    if (this.caret.block === TITLE_BLOCK) { this.titlePaste(); return; }
     const clip = clipboardGetRich();
     // oxlint-disable-next-line no-control-regex — intentional: strips control chars
     const text = clip.text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
@@ -1560,11 +2003,12 @@ export class EditorSurface implements ScreenUiCompositor {
   // ── Undo/redo ─────────────────────────────────────────────────────────────
 
   private undo(): void {
-    const s = this.history.undo(this.doc.blocks, this.caret, this.anchor);
+    const s = this.history.undo(this.doc.blocks, this.caret, this.anchor, this.titleText());
     if (!s) return;
     this.doc.blocks = s.blocks;
     this.caret = s.caret;
     this.anchor = s.anchor;
+    if (s.title !== this.titleText()) this.commitTitle(s.title);
     this.slash = null;
     this.toolbar = null;
     this.pending = null;
@@ -1572,11 +2016,12 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private redo(): void {
-    const s = this.history.redo(this.doc.blocks, this.caret, this.anchor);
+    const s = this.history.redo(this.doc.blocks, this.caret, this.anchor, this.titleText());
     if (!s) return;
     this.doc.blocks = s.blocks;
     this.caret = s.caret;
     this.anchor = s.anchor;
+    if (s.title !== this.titleText()) this.commitTitle(s.title);
     this.pending = null;
     this.inserted();
   }
@@ -1614,6 +2059,7 @@ export class EditorSurface implements ScreenUiCompositor {
       }
       return true; // swallow everything else while the menu is up
     }
+    if (this.caret.block === TITLE_BLOCK) return this.handleTitleKey(e);
     if (this.slash) {
       if (k === "Escape") { this.slash = null; return true; }
       if (k === "ArrowDown") { this.slash.index = (this.slash.index + 1) % this.slash.items.length; return true; }
@@ -1716,6 +2162,15 @@ export class EditorSurface implements ScreenUiCompositor {
 
   private moveCaret(dir: -1 | 1, shift: boolean): void {
     this.extendSelection(shift);
+    // Left at the body's start ascends into the title.
+    if (dir < 0 && this.caret.block === 0 && this.caret.offset === 0) {
+      this.caret = { block: TITLE_BLOCK, offset: this.titleText().length };
+      this.slash = null;
+      this.seamBarrier();
+      this.goalX = null;
+      this.blinkT = 0;
+      return;
+    }
     const b = this.blockOf(this.caret);
     const len = b ? blockText(b).length : 0;
     let { block, offset } = this.caret;
@@ -1740,9 +2195,32 @@ export class EditorSurface implements ScreenUiCompositor {
 
   private moveLine(dir: -1 | 1, shift: boolean): void {
     if (!this.layout) return;
+    if (this.caret.block === TITLE_BLOCK) {
+      if (dir < 0) return; // nothing above the title
+      this.extendSelection(shift);
+      const gx = this.goalX ?? this.titleXAt(this.caret.offset);
+      const first = this.layout.lines[0];
+      this.caret = first
+        ? { block: first.block, offset: this.layouter.offsetNearX(first, gx) }
+        : { block: 0, offset: 0 };
+      this.seamBarrier();
+      this.goalX = gx;
+      this.blinkT = 0;
+      return;
+    }
     this.extendSelection(shift);
     const li = this.layouter.lineIndexOf(this.layout, this.caret);
     if (li < 0) return;
+    // Up off the body's first line lands in the title, keeping goal-x.
+    if (dir < 0 && li === 0) {
+      const cr = this.layouter.caretRect(this.layout, this.caret);
+      const gx = this.goalX ?? cr.x;
+      this.caret = { block: TITLE_BLOCK, offset: this.titleOffsetAtX(gx) };
+      this.seamBarrier();
+      this.goalX = gx;
+      this.blinkT = 0;
+      return;
+    }
     const target = this.layout.lines[clamp(li + dir, 0, this.layout.lines.length - 1)]!;
     const cr = this.layouter.caretRect(this.layout, this.caret);
     const gx = this.goalX ?? cr.x;
@@ -1769,15 +2247,17 @@ export class EditorSurface implements ScreenUiCompositor {
     this.blinkT = 0;
   }
 
-  /** Ctrl+Home / Ctrl+End — jump to the document boundary. */
+  /** Ctrl+Home / Ctrl+End — jump to the document boundary (the title is the
+   *  document's first line, so Ctrl+Home lands at its start). */
   private moveDocBoundary(dir: -1 | 1, shift: boolean): void {
     this.extendSelection(shift);
     if (dir < 0) {
-      this.caret = { block: 0, offset: 0 };
+      this.caret = { block: TITLE_BLOCK, offset: 0 };
     } else {
       const last = this.doc.blocks.length - 1;
       this.caret = { block: Math.max(0, last), offset: last >= 0 ? blockText(this.doc.blocks[last]!).length : 0 };
     }
+    this.seamBarrier();
     this.goalX = null;
     this.blinkT = 0;
   }
@@ -1786,9 +2266,18 @@ export class EditorSurface implements ScreenUiCompositor {
   private pageMove(dir: -1 | 1, shift: boolean): void {
     if (!this.layout) return;
     this.extendSelection(shift);
+    const pageH = Math.max(80, this.rect.h - PAD_TOP - TITLE_H - 24);
+    if (this.caret.block === TITLE_BLOCK) {
+      if (dir < 0) return; // nothing above the title
+      const gx = this.goalX ?? this.titleXAt(this.caret.offset);
+      this.caret = this.layouter.posAt(this.layout, gx, pageH);
+      this.seamBarrier();
+      this.goalX = gx;
+      this.blinkT = 0;
+      return;
+    }
     const cr = this.layouter.caretRect(this.layout, this.caret);
     const gx = this.goalX ?? cr.x;
-    const pageH = Math.max(80, this.rect.h - PAD_TOP - TITLE_H - 24);
     const dy = cr.y + dir * pageH;
     this.caret = this.layouter.posAt(this.layout, gx, dy);
     this.goalX = gx;
@@ -1830,7 +2319,9 @@ export class EditorSurface implements ScreenUiCompositor {
 
     // Drag auto-scroll near the top/bottom viewport edges (text-select and
     // block-drag alike — block drags re-derive the insertion slot instead).
-    if (this.dragging || this.blockDrag) {
+    // A title-strip drag stays out: the title is fixed above the scissor,
+    // and holding the button there would scroll the body away for nothing.
+    if ((this.dragging && this.caret.block !== TITLE_BLOCK) || this.blockDrag) {
       const top = this.rect.y + PAD_TOP + TITLE_H;
       const bot = this.rect.y + this.rect.h - 8;
       let v = 0;
@@ -1843,8 +2334,7 @@ export class EditorSurface implements ScreenUiCompositor {
           this.blockDrag.insert = this.blockInsertIndex(this.docY(this.dragY));
           this.blockDrag.moved = true;
         } else {
-          if (this.anchor === null) this.anchor = { ...this.caret };
-          this.caret = this.posAtSurface(this.dragX, this.dragY);
+          this.extendDragTo(this.dragX, this.dragY);
         }
       }
     }
@@ -1857,7 +2347,10 @@ export class EditorSurface implements ScreenUiCompositor {
     }
 
     if (this.layout) {
-      const r = this.layouter.caretRect(this.layout, this.caret);
+      // The title caret is measured off the title run, not the doc layout.
+      const r = this.caret.block === TITLE_BLOCK
+        ? { x: this.titleXAt(this.caret.offset), y: this.caretY, h: this.caretH }
+        : this.layouter.caretRect(this.layout, this.caret);
       this.caretX = r.x; this.caretY = r.y; this.caretH = r.h;
       const snap = this.caretShownX === 0 && this.caretShownY === 0;
       const k = Math.min(1, dt * CARET_LERP);
@@ -1873,6 +2366,8 @@ export class EditorSurface implements ScreenUiCompositor {
       const ck = `${this.caret.block}:${this.caret.offset}`;
       if (ck !== this.lastCaretKey) {
         this.lastCaretKey = ck;
+        // The title strip is fixed and always in view — no scroll adjust.
+        if (this.caret.block === TITLE_BLOCK) return;
         const cy = this.caretY + PAD_TOP + TITLE_H;
         const vis = this.rect.h - PAD_TOP;
         if (cy - this.scrollY > vis) this.scrollTarget = cy - vis + 8;
@@ -1975,8 +2470,9 @@ export class EditorSurface implements ScreenUiCompositor {
     }
 
     // Selection — under the text. Anchor may trail the caret (backwards
-    // selection) — normalize the ends before asking the layouter.
-    if (this.anchor !== null) {
+    // selection) — normalize the ends before asking the layouter. A title
+    // selection paints separately inside drawTitle (never spans the seam).
+    if (this.anchor !== null && this.anchor.block !== TITLE_BLOCK && this.caret.block !== TITLE_BLOCK) {
       const [a, b] = docCompare(this.anchor, this.caret) <= 0
         ? [this.anchor, this.caret] : [this.caret, this.anchor];
       const rects = this.layouter.selectionRects(this.layout, a, b);
@@ -2032,8 +2528,10 @@ export class EditorSurface implements ScreenUiCompositor {
       }
     }
 
-    // Caret — blink: 0.53s on / 0.47s off.
-    if (this.focused && !store.getState().paletteOpen && this.blinkT % 1 < BLINK_DUTY) {
+    // Caret — blink: 0.53s on / 0.47s off. The title caret draws in
+    // drawTitle (it's outside the body scissor).
+    if (this.focused && this.caret.block !== TITLE_BLOCK &&
+      !store.getState().paletteOpen && this.blinkT % 1 < BLINK_DUTY) {
       p.roundedRect(ox + this.caretShownX - 1, oy + this.caretShownY, 2, this.caretH, 1, t.caret);
     }
 
@@ -2101,24 +2599,35 @@ export class EditorSurface implements ScreenUiCompositor {
       [t.text[0], t.text[1], t.text[2], 0.4 * a]);
   }
 
-  private pageTitle(): string {
-    const s = store.getState();
-    const p = s.activePageId ? s.pages[s.activePageId] : null;
-    return (p?.title || "").trim();
-  }
-
-  /** Fixed page title above the document column (Notion/AppFlowy style). */
+  /** Fixed page title above the document column (Notion/AppFlowy style).
+   *  Editable in place — draws its own selection + caret (unclipped, above
+   *  the body scissor). */
   private drawTitle(p: GpuTextPass, t: EditorTheme): void {
-    const title = this.pageTitle();
+    const title = this.titleText();
     const shown = title || "Untitled";
-    const chunk = this.cache.getChunk("inter:600:normal", 24, shown);
-    const run = this.cache.getRun("inter:600:normal", 24, shown);
-    if (!chunk) return;
-    const baseline = this.rect.y + PAD_TOP - 8 + (run?.ascent ?? 19);
+    const chunk = this.cache.getChunk(TITLE_FACE, TITLE_PX, shown);
+    const run = this.cache.getRun(TITLE_FACE, TITLE_PX, shown);
+    const ascent = run?.ascent ?? 19;
+    const textTop = this.rect.y + PAD_TOP - 8;
+    const baseline = textTop + ascent;
     const color = title ? t.text : t.textMuted;
-    if (chunk.region) {
+    if (chunk?.region) {
       p.text(Math.round(this.rect.x + PAD_X), Math.round(baseline - chunk.baselineInBitmap),
         chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, color);
+    }
+
+    if (this.caret.block !== TITLE_BLOCK || !this.focused) return;
+    const ox = this.rect.x + PAD_X;
+    const h = ascent + (run?.descent ?? 5) + 4;
+    const y = textTop - 2;
+    // Title selection (title-local — the seam never holds a mixed one).
+    if (this.anchor?.block === TITLE_BLOCK && this.anchor.offset !== this.caret.offset) {
+      const xa = this.titleXAt(this.anchor.offset);
+      const xc = this.titleXAt(this.caret.offset);
+      p.roundedRect(ox + Math.min(xa, xc), y, Math.max(2, Math.abs(xc - xa)), h, 3, t.selection);
+    }
+    if (!store.getState().paletteOpen && this.blinkT % 1 < BLINK_DUTY) {
+      p.roundedRect(ox + this.caretShownX - 1, y, 2, h, 1, t.caret);
     }
   }
 

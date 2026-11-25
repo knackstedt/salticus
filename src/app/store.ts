@@ -54,6 +54,8 @@ export interface AppState {
   theme: ThemeName;
   /** Cosmetic editor animations (typewriter pop, flashes, pop-ins). */
   editorAnimations: boolean;
+  /** Require Ctrl/Cmd+click to open links — off = a plain click opens them. */
+  linkCtrlClick: boolean;
   /** Show the active page's ancestor breadcrumb in the topbar. */
   showBreadcrumb: boolean;
   saveIndicator: SaveIndicator;
@@ -98,6 +100,7 @@ export const store = createStore<AppState>(() => ({
   dpr: 1,
   theme: "dark",
   editorAnimations: true,
+  linkCtrlClick: false,
   showBreadcrumb: true,
   saveIndicator: "saved",
   docVersion: 0,

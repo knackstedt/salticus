@@ -87,6 +87,10 @@ function settingsView(s: AppState): string {
         <div class="sc-dim" style="font-size:12px;flex:1">Animations</div>
         <div class="sc-btn" data-action="toggle-animations" data-active="${s.editorAnimations}">${s.editorAnimations ? "On" : "Off"}</div>
       </div>
+      <div class="sc-row" style="gap:6px;padding-top:6px">
+        <div class="sc-dim" style="font-size:12px;flex:1">Open links on Ctrl+click</div>
+        <div class="sc-btn" data-action="toggle-link-ctrl" data-active="${s.linkCtrlClick}">${s.linkCtrlClick ? "On" : "Off"}</div>
+      </div>
       <div class="sc-faint" style="font-size:11px;padding:14px 0 6px">Topbar</div>
       <div class="sc-row" style="gap:6px">
         <div class="sc-dim" style="font-size:12px;flex:1">Breadcrumb</div>

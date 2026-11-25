@@ -46,6 +46,16 @@
   marks only (no block marker). `markdownToItems` is the paste gate —
   returns null when the parse equals verbatim prose. Tests:
   `tests/unit/clipmd.test.ts` (`bun test`).
+- `src/editor/links.ts` derives clickable ranges from raw block text —
+  `[[wiki]]` links and autodetected URLs (https?://, www.domain.tld). No
+  model state: `docLinks`/`docLinkAt` feed layout styling and click
+  hit-tests; URLs open via `downdraft.openExternal`, wiki targets via
+  `openPageByTitle`. Plain click follows by default; the `linkCtrlClick`
+  store setting (Settings → "Open links on Ctrl+click") requires
+  Ctrl/Cmd+click instead. Link interiors only — boundary offsets stay
+  caret positions, and ranges inside inline-code spans/codeblocks are
+  inert. Double/triple-click drags extend the selection word/block-
+  granular via `dragMode`+`dragRange` in surface.ts (`extendDragTo`).
 - The native clipboard (arboard) only reaches the X11 selection; on
   Wayland sessions without X11↔Wayland bridging, copies in Wayland apps
   are invisible to it. `src/app/clipboard.ts` mirrors writes to both

@@ -76,20 +76,19 @@ export function newBlockId(): string {
 
 /** Remove `count` utf16 units of text starting at `off` from a block's spans. */
 export function spliceSpans(b: { spans: Span[] }, off: number, count: number): void {
+  const end = off + count;
   let pos = 0;
-  let remaining = count;
   const out: Span[] = [];
   for (const sp of b.spans) {
     const s0 = pos;
     const s1 = pos + sp.text.length;
-    if (remaining <= 0 || off >= s1 || off + remaining <= s0) {
+    if (s1 <= off || s0 >= end) {
       out.push(sp);
     } else {
       const keepStart = Math.max(0, off - s0);
-      const delEnd = Math.min(sp.text.length, off + remaining - s0);
+      const delEnd = Math.min(sp.text.length, end - s0);
       const text = sp.text.slice(0, keepStart) + sp.text.slice(delEnd);
       if (text) out.push({ text, style: sp.style });
-      remaining -= delEnd - keepStart;
     }
     pos = s1;
   }

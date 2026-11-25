@@ -238,6 +238,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     const cur = [
       s.pages, s.rootOrder, s.activePageId, s.openTabs, s.theme, s.saveIndicator,
       s.sidebarView, s.thumbVersion, s.editorAnimations, s.renamingId, s.showBreadcrumb,
+      s.linkCtrlClick,
     ];
     if (prevChrome && cur.every((v, i) => v === prevChrome![i])) return;
     prevChrome = cur;
@@ -292,6 +293,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   ui.onAction("toggle-theme", () => store.setState((s) => ({ theme: s.theme === "dark" ? "light" : "dark" })));
   ui.onAction("toggle-animations", () => store.setState((s) => ({ editorAnimations: !s.editorAnimations })));
   ui.onAction("toggle-breadcrumb", () => store.setState((s) => ({ showBreadcrumb: !s.showBreadcrumb })));
+  ui.onAction("toggle-link-ctrl", () => store.setState((s) => ({ linkCtrlClick: !s.linkCtrlClick })));
 
   // ── Context-menu item actions (ctx-*) — every one dismisses the menu. ──
   ui.onAction("ctx-dismiss", () => closeCtxMenu());

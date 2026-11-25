@@ -14,7 +14,7 @@ import type { Rgba } from "../text/gpu-text";
 import { FALLBACK_FACES, faceKey } from "../text/fonts";
 import { blockBaseStyle, blockText, type Block, type Doc, type DocPos, type SpanStyle, type TextStyle } from "./model";
 import { highlightLine, type SyntaxPalette } from "./highlight";
-import { wikiLinks } from "./links";
+import { docLinks } from "./links";
 
 export interface LaidSegment {
   /** Pen x of this slice within the line (doc space). */
@@ -299,9 +299,10 @@ export class DocLayouter {
       });
       off += text.length;
     };
-    // Wiki-links re-style the `[[Title]]` range — derived from raw text like
-    // syntax highlight, so no model state is involved (see editor/links.ts).
-    const links = block.kind === "codeblock" ? [] : wikiLinks(blockText(block));
+    // Links re-style their range — `[[Title]]` wiki-links and autodetected
+    // URLs alike. Derived from raw text like syntax highlight, so no model
+    // state is involved (see editor/links.ts).
+    const links = block.kind === "codeblock" ? [] : docLinks(blockText(block));
     let spanStart = 0;
     block.spans.forEach(span => {
       const style = resolveStyle(block, span.style, theme);
