@@ -19,7 +19,7 @@ import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engin
 import { GpuTextPass, fragmentCorners, type Rgba } from "../text/gpu-text";
 import { TextAtlas } from "../text/atlas";
 import { RunCache } from "../text/run-cache";
-import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment } from "./layout";
+import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment, type LineBias } from "./layout";
 import { docCompare, blockText, newBlockId, spliceSpans, takeSpansFrom, wordBackInDoc, wordEndOffset, wordForwardInDoc, wordStartOffset, type Block, type BlockKind, type Doc, type DocPos, type SpanStyle, type TextStyle } from "./model";
 import { itemToBlock, markdownToItems, mergeBlocksAtCaret, parseMarkdownBlocks, serializeBlocks, serializeFragment } from "./clipmd";
 import { htmlToMarkdown } from "./htmlmd";
@@ -171,6 +171,8 @@ export class EditorSurface implements ScreenUiCompositor {
   private caretShownY = 0;
   private blinkT = 0;
   private goalX: number | null = null;
+  /** Visual-line ownership when the caret sits exactly on a soft-wrap seam. */
+  private caretBias: LineBias = "prev";
   private dragging = false;
   /** Drag granularity set by multi-click — word after a double-click, block
    *  after a triple+. Plain drags stay char-granular. */
@@ -312,6 +314,8 @@ export class EditorSurface implements ScreenUiCompositor {
     // A doc always has ≥1 block so the caret has somewhere to land.
     this.doc = doc.blocks.length ? doc : { blocks: [{ id: newBlockId(), kind: "paragraph", spans: [] }] };
     this.caret = { block: 0, offset: 0 };
+    this.caretBias = "prev";
+    this.goalX = null;
     this.anchor = null;
     this.history.clear();
     this.slash = null;
@@ -326,7 +330,7 @@ export class EditorSurface implements ScreenUiCompositor {
     // New document opens scrolled to the top.
     this.scrollY = 0;
     this.scrollTarget = 0;
-    this.lastCaretKey = "0:0";
+    this.lastCaretKey = "0:0:prev";
     this.dirty = true;
   }
 
@@ -422,7 +426,9 @@ export class EditorSurface implements ScreenUiCompositor {
     this.focused = true;
     const last = this.doc.blocks.length - 1;
     this.caret = { block: last, offset: blockText(this.doc.blocks[last]!).length };
-    this.lastCaretKey = `${this.caret.block}:${this.caret.offset}`;
+    this.caretBias = "prev";
+    this.goalX = null;
+    this.lastCaretKey = `${this.caret.block}:${this.caret.offset}:prev`;
     this.anchor = null;
     this.blinkT = 0;
   }
@@ -494,11 +500,13 @@ export class EditorSurface implements ScreenUiCompositor {
           this.blinkT = 0;
           return;
         }
-        const pos = this.posAtSurface(e.clientX, e.clientY);
+        const hit = this.hitAtSurface(e.clientX, e.clientY);
+        const pos = hit.pos;
         const sel = this.selRange();
         const insideSel = sel !== null && docCompare(sel[0], pos) <= 0 && docCompare(pos, sel[1]) <= 0;
         if (!insideSel) {
           this.caret = pos;
+          this.caretBias = hit.bias;
           this.anchor = null;
         }
         this.dragging = false;
@@ -556,7 +564,8 @@ export class EditorSurface implements ScreenUiCompositor {
       }
 
       // Todo checkbox hit?
-      const pos = this.posAtSurface(e.clientX, e.clientY);
+      const hit = this.hitAtSurface(e.clientX, e.clientY);
+      const pos = hit.pos;
       if (this.tryToggleTodo(e.clientX, e.clientY)) {
         this.dragging = false;
         return;
@@ -585,6 +594,7 @@ export class EditorSurface implements ScreenUiCompositor {
         this.pending = null;
         if (this.clickN === 2) this.selectWordAt(pos);
         else this.selectBlockAt(pos);
+        this.caretBias = "prev";
         // Keep dragging — the selection extends at the grabbed unit's
         // granularity (word for double-click, block for triple+).
         const sel = this.selRange();
@@ -606,6 +616,7 @@ export class EditorSurface implements ScreenUiCompositor {
         this.caret = pos;
         this.anchor = null;
       }
+      this.caretBias = hit.bias;
       // A shift-click can't extend a title selection across the seam.
       if (this.anchor !== null && this.anchor.block === TITLE_BLOCK) this.anchor = null;
       this.blinkT = 0;
@@ -717,10 +728,10 @@ export class EditorSurface implements ScreenUiCompositor {
     return sy - this.rect.y + this.scrollY - PAD_TOP - TITLE_H;
   }
 
-  private posAtSurface(sx: number, sy: number): DocPos {
-    if (!this.layout) return { block: 0, offset: 0 };
+  private hitAtSurface(sx: number, sy: number): { pos: DocPos; bias: LineBias } {
+    if (!this.layout) return { pos: { block: 0, offset: 0 }, bias: "prev" };
     const dx = sx - this.rect.x - PAD_X;
-    return this.layouter.posAt(this.layout, dx, this.docY(sy));
+    return this.layouter.posAtWithBias(this.layout, dx, this.docY(sy));
   }
 
   private tryToggleTodo(sx: number, sy: number): boolean {
@@ -816,26 +827,31 @@ export class EditorSurface implements ScreenUiCompositor {
       this.caret = { block: TITLE_BLOCK, offset: this.titleOffsetAtX(sx - this.rect.x - PAD_X) };
       return;
     }
-    const pos = this.posAtSurface(sx, sy);
+    const hit = this.hitAtSurface(sx, sy);
+    const pos = hit.pos;
     if (this.dragMode !== "char" && this.dragRange) {
       const [lo, hi] = this.dragRange;
       if (docCompare(pos, lo) >= 0 && docCompare(pos, hi) <= 0) {
         this.anchor = { ...lo };
         this.caret = { ...hi };
+        this.caretBias = "prev";
         return;
       }
       const [ulo, uhi] = this.dragMode === "word" ? this.wordRangeAt(pos) : this.blockRangeAt(pos);
       if (docCompare(pos, lo) < 0) {
         this.anchor = { ...hi };
         this.caret = ulo;
+        this.caretBias = "next";
       } else {
         this.anchor = { ...lo };
         this.caret = uhi;
+        this.caretBias = "prev";
       }
       return;
     }
     if (this.anchor === null) this.anchor = { ...this.caret };
     this.caret = pos;
+    this.caretBias = hit.bias;
   }
 
   // ── Context menu + block drag ────────────────────────────────────────────
@@ -1090,6 +1106,8 @@ export class EditorSurface implements ScreenUiCompositor {
 
   private inserted(): void {
     this.renumberLists();
+    this.goalX = null;
+    this.caretBias = "prev";
     this.dirty = true;
     this.blinkT = 0;
     this.onChange?.();
@@ -1590,6 +1608,7 @@ export class EditorSurface implements ScreenUiCompositor {
   private moveWord(dir: -1 | 1, shift: boolean): void {
     this.extendSelection(shift);
     this.caret = dir < 0 ? this.wordBack(this.caret) : this.wordForward(this.caret);
+    this.caretBias = dir < 0 ? "next" : "prev";
     this.goalX = null;
     this.blinkT = 0;
   }
@@ -2153,8 +2172,13 @@ export class EditorSurface implements ScreenUiCompositor {
       offset += dir;
     }
     this.caret = { block, offset: Math.max(0, offset) };
+    this.caretBias = dir < 0 ? "next" : "prev";
     this.goalX = null;
     this.blinkT = 0;
+  }
+
+  private biasAtLineEdge(line: LaidLine, pos: DocPos): LineBias {
+    return pos.offset === line.blockStart ? "next" : "prev";
   }
 
   private moveLine(dir: -1 | 1, shift: boolean): void {
@@ -2164,31 +2188,36 @@ export class EditorSurface implements ScreenUiCompositor {
       this.extendSelection(shift);
       const gx = this.goalX ?? this.titleXAt(this.caret.offset);
       const first = this.layout.lines[0];
+      const off = first ? this.layouter.offsetNearX(first, gx) : 0;
       this.caret = first
-        ? { block: first.block, offset: this.layouter.offsetNearX(first, gx) }
+        ? { block: first.block, offset: off }
         : { block: 0, offset: 0 };
+      this.caretBias = first ? this.biasAtLineEdge(first, this.caret) : "prev";
       this.seamBarrier();
       this.goalX = gx;
       this.blinkT = 0;
       return;
     }
     this.extendSelection(shift);
-    const li = this.layouter.lineIndexOf(this.layout, this.caret);
+    const li = this.layouter.lineIndexOf(this.layout, this.caret, this.caretBias);
     if (li < 0) return;
     // Up off the body's first line lands in the title, keeping goal-x.
     if (dir < 0 && li === 0) {
-      const cr = this.layouter.caretRect(this.layout, this.caret);
+      const cr = this.layouter.caretRect(this.layout, this.caret, this.caretBias);
       const gx = this.goalX ?? cr.x;
       this.caret = { block: TITLE_BLOCK, offset: this.titleOffsetAtX(gx) };
+      this.caretBias = "prev";
       this.seamBarrier();
       this.goalX = gx;
       this.blinkT = 0;
       return;
     }
     const target = this.layout.lines[clamp(li + dir, 0, this.layout.lines.length - 1)]!;
-    const cr = this.layouter.caretRect(this.layout, this.caret);
+    const cr = this.layouter.caretRect(this.layout, this.caret, this.caretBias);
     const gx = this.goalX ?? cr.x;
-    this.caret = { block: target.block, offset: this.layouter.offsetNearX(target, gx) };
+    const off = this.layouter.offsetNearX(target, gx);
+    this.caret = { block: target.block, offset: off };
+    this.caretBias = this.biasAtLineEdge(target, this.caret);
     this.goalX = gx;
     this.blinkT = 0;
   }
@@ -2196,18 +2225,22 @@ export class EditorSurface implements ScreenUiCompositor {
   private moveHome(shift: boolean): void {
     if (!this.layout) return;
     this.extendSelection(shift);
-    const li = this.layouter.lineIndexOf(this.layout, this.caret);
+    const li = this.layouter.lineIndexOf(this.layout, this.caret, this.caretBias);
     const line = this.layout.lines[Math.max(0, li)]!;
     this.caret = { block: line.block, offset: line.blockStart };
+    this.caretBias = "next";
+    this.goalX = null;
     this.blinkT = 0;
   }
 
   private moveEnd(shift: boolean): void {
     if (!this.layout) return;
     this.extendSelection(shift);
-    const li = this.layouter.lineIndexOf(this.layout, this.caret);
+    const li = this.layouter.lineIndexOf(this.layout, this.caret, this.caretBias);
     const line = this.layout.lines[Math.max(0, li)]!;
     this.caret = { block: line.block, offset: line.blockEnd };
+    this.caretBias = "prev";
+    this.goalX = null;
     this.blinkT = 0;
   }
 
@@ -2222,6 +2255,7 @@ export class EditorSurface implements ScreenUiCompositor {
       this.caret = { block: Math.max(0, last), offset: last >= 0 ? blockText(this.doc.blocks[last]!).length : 0 };
     }
     this.seamBarrier();
+    this.caretBias = "prev";
     this.goalX = null;
     this.blinkT = 0;
   }
@@ -2234,16 +2268,20 @@ export class EditorSurface implements ScreenUiCompositor {
     if (this.caret.block === TITLE_BLOCK) {
       if (dir < 0) return; // nothing above the title
       const gx = this.goalX ?? this.titleXAt(this.caret.offset);
-      this.caret = this.layouter.posAt(this.layout, gx, pageH);
+      const hit = this.layouter.posAtWithBias(this.layout, gx, pageH);
+      this.caret = hit.pos;
+      this.caretBias = hit.bias;
       this.seamBarrier();
       this.goalX = gx;
       this.blinkT = 0;
       return;
     }
-    const cr = this.layouter.caretRect(this.layout, this.caret);
+    const cr = this.layouter.caretRect(this.layout, this.caret, this.caretBias);
     const gx = this.goalX ?? cr.x;
     const dy = cr.y + dir * pageH;
-    this.caret = this.layouter.posAt(this.layout, gx, dy);
+    const hit = this.layouter.posAtWithBias(this.layout, gx, dy);
+    this.caret = hit.pos;
+    this.caretBias = hit.bias;
     this.goalX = gx;
     this.blinkT = 0;
   }
@@ -2314,7 +2352,7 @@ export class EditorSurface implements ScreenUiCompositor {
       // The title caret is measured off the title run, not the doc layout.
       const r = this.caret.block === TITLE_BLOCK
         ? { x: this.titleXAt(this.caret.offset), y: this.caretY, h: this.caretH }
-        : this.layouter.caretRect(this.layout, this.caret);
+        : this.layouter.caretRect(this.layout, this.caret, this.caretBias);
       this.caretX = r.x; this.caretY = r.y; this.caretH = r.h;
       const snap = this.caretShownX === 0 && this.caretShownY === 0;
       const k = Math.min(1, dt * CARET_LERP);
@@ -2327,7 +2365,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (snap) { this.caretShownX = this.caretX; this.caretShownY = this.caretY; }
       // Keep the caret in view — but only after it actually moves, so opening
       // a doc (caret placed at end) doesn't yank the scroll position.
-      const ck = `${this.caret.block}:${this.caret.offset}`;
+      const ck = `${this.caret.block}:${this.caret.offset}:${this.caretBias}`;
       if (ck !== this.lastCaretKey) {
         this.lastCaretKey = ck;
         // The title strip is fixed and always in view — no scroll adjust.

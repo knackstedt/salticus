@@ -16,6 +16,11 @@ import { blockBaseStyle, blockText, type Block, type Doc, type DocPos, type Span
 import { highlightLine, type SyntaxPalette } from "./highlight";
 import { docLinks } from "./links";
 
+/** Which visual line owns a caret at a soft-wrap boundary: the previous
+ *  line's end or the next line's start. Hard newlines consume a character,
+ *  so this only matters where adjacent laid lines share the same offset. */
+export type LineBias = "prev" | "next";
+
 export interface LaidSegment {
   /** Pen x of this slice within the line (doc space). */
   x: number;
@@ -352,8 +357,8 @@ export class DocLayouter {
   // ── Position ↔ geometry ──────────────────────────────────────────────────
 
   /** Caret rect for a document position (doc space). */
-  caretRect(layout: DocLayout, pos: DocPos): { x: number; y: number; h: number } {
-    const line = this.lineForPos(layout, pos);
+  caretRect(layout: DocLayout, pos: DocPos, bias: LineBias = "prev"): { x: number; y: number; h: number } {
+    const line = this.lineForPos(layout, pos, bias);
     if (!line) return { x: 0, y: 0, h: 20 };
     return { x: this.xForPos(line, pos), y: line.y + line.height * 0.12, h: line.height * 0.76 };
   }
@@ -403,7 +408,7 @@ export class DocLayouter {
     return out;
   }
 
-  private lineForPos(layout: DocLayout, pos: DocPos): LaidLine | null {
+  private lineForPos(layout: DocLayout, pos: DocPos, bias: LineBias = "prev"): LaidLine | null {
     // Binary search: lines are ordered by (block, blockStart). Find the first
     // line that is not entirely before pos — it either contains pos or sits
     // just past the block's last line (in which case we take the previous).
@@ -416,12 +421,22 @@ export class DocLayouter {
       const before = l.block < pos.block || (l.block === pos.block && l.blockEnd < pos.offset);
       if (before) lo = mid + 1; else hi = mid;
     }
+    let li = -1;
     if (lo < lines.length && lines[lo]!.block === pos.block && pos.offset >= lines[lo]!.blockStart) {
-      return lines[lo]!;
+      li = lo;
+    } else if (lo > 0 && lines[lo - 1]!.block === pos.block) {
+      // pos fell between the block's lines or past them — use its last line.
+      li = lo - 1;
     }
-    // pos fell between the block's lines or past them — use its last line.
-    if (lo > 0 && lines[lo - 1]!.block === pos.block) return lines[lo - 1]!;
-    return null;
+    if (li < 0) return null;
+    // A soft wrap owns no character, so the offsets at the end of one visual
+    // line and the start of the next are the same document position. The
+    // caret's line bias decides which side of the seam it draws on.
+    if (bias === "next" && lines[li]!.blockEnd === pos.offset) {
+      const n = lines[li + 1];
+      if (n && n.block === pos.block && n.blockStart === pos.offset) return n;
+    }
+    return lines[li]!;
   }
 
   private xForPos(line: LaidLine, pos: DocPos): number {
@@ -447,10 +462,11 @@ export class DocLayouter {
     return line.indent;
   }
 
-  /** Hit test: doc position nearest to a point (doc space). */
-  posAt(layout: DocLayout, px: number, py: number): DocPos {
+  /** Hit test: doc position nearest to a point (doc space), plus the visual
+   *  line side when that position is a soft-wrap boundary. */
+  posAtWithBias(layout: DocLayout, px: number, py: number): { pos: DocPos; bias: LineBias } {
     const lines = layout.lines;
-    if (lines.length === 0) return { block: 0, offset: 0 };
+    if (lines.length === 0) return { pos: { block: 0, offset: 0 }, bias: "prev" };
     // Binary search for the first line whose bottom edge is below py.
     let lo = 0;
     let hi = lines.length - 1;
@@ -460,7 +476,8 @@ export class DocLayouter {
     }
     const line = lines[lo]!;
     const segs = line.segments;
-    if (segs.length === 0) return { block: line.block, offset: line.blockStart };
+    const edgeBias = (offset: number): LineBias => offset === line.blockStart ? "next" : "prev";
+    if (segs.length === 0) return { pos: { block: line.block, offset: line.blockStart }, bias: edgeBias(line.blockStart) };
     for (let si = 0; si < segs.length; si++) {
       const s = segs[si]!;
       const sLo = Math.min(s.run.clusterOffsets[s.start] ?? 0, s.run.clusterOffsets[s.end] ?? 0);
@@ -474,11 +491,18 @@ export class DocLayouter {
           const d = Math.abs(px - x);
           if (d < bestDist) { bestDist = d; best = i; }
         }
-        return { block: line.block, offset: s.blockOffset + (best - s.start) };
+        const offset = s.blockOffset + (best - s.start);
+        return { pos: { block: line.block, offset }, bias: edgeBias(offset) };
       }
     }
     const last = segs[segs.length - 1]!;
-    return { block: line.block, offset: last.blockOffset + (last.end - last.start) };
+    const offset = last.blockOffset + (last.end - last.start);
+    return { pos: { block: line.block, offset }, bias: edgeBias(offset) };
+  }
+
+  /** Hit test: doc position nearest to a point (doc space). */
+  posAt(layout: DocLayout, px: number, py: number): DocPos {
+    return this.posAtWithBias(layout, px, py).pos;
   }
 
   /** X position at line boundaries for vertical caret motion: the offset on
@@ -500,10 +524,16 @@ export class DocLayouter {
   }
 
   /** Line index containing pos (or -1). */
-  lineIndexOf(layout: DocLayout, pos: DocPos): number {
+  lineIndexOf(layout: DocLayout, pos: DocPos, bias: LineBias = "prev"): number {
     for (let i = 0; i < layout.lines.length; i++) {
       const l = layout.lines[i]!;
-      if (l.block === pos.block && pos.offset >= l.blockStart && pos.offset <= l.blockEnd) return i;
+      if (l.block === pos.block && pos.offset >= l.blockStart && pos.offset <= l.blockEnd) {
+        if (bias === "next" && pos.offset === l.blockEnd) {
+          const n = layout.lines[i + 1];
+          if (n && n.block === pos.block && n.blockStart === pos.offset) return i + 1;
+        }
+        return i;
+      }
     }
     for (let i = layout.lines.length - 1; i >= 0; i--) {
       if (layout.lines[i]!.block === pos.block) return i;

@@ -135,3 +135,54 @@ describe("selectionRects — line breaks", () => {
     expect(r).toEqual([{ x: 0, y: 0, w: 10, h: 20, eol: true }]);
   });
 });
+
+describe("soft-wrap caret affinity", () => {
+  // "abcdef" soft-wrapped after "abc": offset 3 is both line 0's end and
+  // line 1's start because the wrap consumes no character.
+  const wrapLayout = () => lay([
+    line(0, 0, 0, 3, [seg(0, "abc", 0)]),
+    line(20, 0, 3, 6, [seg(0, "def", 3)]),
+    line(40, 0, 6, 9, [seg(0, "ghi", 6)]),
+  ]);
+
+  test("lineIndexOf uses the caret's visual side of the seam", () => {
+    const l = wrapLayout();
+    const pos = { block: 0, offset: 3 };
+    expect(layouter.lineIndexOf(l, pos, "prev")).toBe(0);
+    expect(layouter.lineIndexOf(l, pos, "next")).toBe(1);
+    // A hard newline consumes its offset, so there is no shared seam.
+    const hard = nlLayout();
+    expect(layouter.lineIndexOf(hard, pos, "next")).toBe(0);
+  });
+
+  test("caretRect draws the seam position on the owned line", () => {
+    const l = wrapLayout();
+    const pos = { block: 0, offset: 3 };
+    const prev = layouter.caretRect(l, pos, "prev");
+    const next = layouter.caretRect(l, pos, "next");
+    expect(prev.x).toBeCloseTo(3 * ADV);
+    expect(next.x).toBeCloseTo(0);
+    expect(next.y - prev.y).toBeCloseTo(20);
+  });
+
+  test("hit tests report the side of the line they hit", () => {
+    const l = wrapLayout();
+    expect(layouter.posAtWithBias(l, 999, 5)).toEqual({
+      pos: { block: 0, offset: 3 }, bias: "prev",
+    });
+    expect(layouter.posAtWithBias(l, 0, 25)).toEqual({
+      pos: { block: 0, offset: 3 }, bias: "next",
+    });
+  });
+
+  test("vertical movement can advance past a seam it already owns", () => {
+    const l = wrapLayout();
+    // The caret logically sits at offset 3 but visually owns line 1's start.
+    // Down must therefore index from line 1, not line 0, or it lands back on
+    // offset 3 forever.
+    const li = layouter.lineIndexOf(l, { block: 0, offset: 3 }, "next");
+    expect(li).toBe(1);
+    const target = l.lines[li + 1]!;
+    expect(layouter.offsetNearX(target, 0)).toBe(6);
+  });
+});
