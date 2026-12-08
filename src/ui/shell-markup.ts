@@ -5,7 +5,89 @@
 // ============================================================================
 
 import { type AppState, type PageMeta } from "../app/store";
+import { FtRasterizer } from "../text/ft";
 import { icon } from "./icons";
+
+let titleFontPath: string | null = null;
+let fitter: FtRasterizer | null = null;
+let fitterHandle = 0n;
+let fitterFailed = false;
+const fitCache = new Map<string, string>();
+
+export function configureTitleFit(fontPath: string): void {
+  if (titleFontPath === fontPath) return;
+  titleFontPath = fontPath;
+  fitterHandle = 0n;
+  fitterFailed = false;
+  fitCache.clear();
+}
+
+export function disposeTitleFit(): void {
+  fitter?.dispose();
+  fitter = null;
+  fitterHandle = 0n;
+  fitterFailed = false;
+  fitCache.clear();
+}
+
+function fallbackWidth(text: string, sizePx: number): number {
+  let w = 0;
+  const chars = Array.from(text);
+  for (let i = 0; i < chars.length; i++) {
+    const cp = chars[i]!.codePointAt(0)!;
+    w += cp < 0x80 ? (cp === 0x20 ? 0.28 : /^[iltfj.,'`]$/i.test(chars[i]!) ? 0.32 : 0.54)
+      : cp > 0xffff ? 1.0 : 0.72;
+  }
+  return w * sizePx;
+}
+
+function titleWidth(text: string, sizePx: number): number {
+  if (!text) return 0;
+  if (!fitterFailed && titleFontPath) {
+    let w = -1;
+    try {
+      if (!fitter) fitter = new FtRasterizer();
+      if (fitter.available) {
+        if (!fitterHandle) fitterHandle = fitter.face(titleFontPath);
+        if (fitterHandle) w = fitter.measure(fitterHandle, text, sizePx);
+      }
+    } catch {
+      w = -1;
+    }
+    if (w >= 0) return w;
+    fitterFailed = true;
+  }
+  return fallbackWidth(text, sizePx);
+}
+
+export function fitTextToWidth(text: string, maxWidth: number, measure: (text: string) => number): string {
+  if (!text || maxWidth <= 0) return "";
+  if (measure(text) <= maxWidth) return text;
+  const ellipsis = "…";
+  if (measure(ellipsis) > maxWidth) return "";
+  const budget = maxWidth - measure(ellipsis);
+  const parts = Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (s) => s.segment);
+  let candidate = "";
+  let best = "";
+  for (let i = 0; i < parts.length; i++) {
+    candidate += parts[i]!;
+    if (measure(candidate) > budget) break;
+    best = candidate;
+  }
+  best = best.replace(/\s+$/u, "");
+  return (best || "") + ellipsis;
+}
+
+function fitTitle(title: string, maxWidth: number): string {
+  const width = Math.max(0, Math.floor(maxWidth));
+  const key = `${width}\x00${title}`;
+  const hit = fitCache.get(key);
+  if (hit !== undefined) return hit;
+  const out = fitTextToWidth(title, width, (t) => titleWidth(t, 13));
+  if (fitCache.size > 512) fitCache.clear();
+  fitCache.set(key, out);
+  return out;
+}
 
 function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -40,9 +122,11 @@ function pageItem(s: AppState, p: PageMeta, depth: number, inTree = false): stri
   const renaming = inTree && s.renamingId === p.id;
   const add = renaming ? "" : `<span class="fav add" data-action="new-subpage" data-id="${esc(p.id)}" title="New sub-page">${icon("plus", 11)}</span>`;
   const fav = renaming ? "" : `<span class="fav${p.favorite ? " on" : ""}" data-action="fav-page" data-id="${esc(p.id)}">${icon("star", 11)}</span>`;
+  const rawTitle = p.title || "Untitled";
+  const labelWidth = s.sidebarWidth - 114 - depth * 14;
   const label = renaming
     ? `<input class="sc-input" data-rename-input="1" value="${esc(s.renamingDraft)}" style="flex:1;min-width:0;padding:2px 6px;font-size:12.5px"/>`
-    : `<span class="lb">${esc(p.title) || "Untitled"}</span>`;
+    : `<span class="lb" title="${esc(rawTitle)}">${esc(fitTitle(rawTitle, labelWidth))}</span>`;
   return `
     <div class="sc-item"${active} data-action="open-page" data-id="${esc(p.id)}" data-menu="page" style="padding-left:${pad}px">
       ${twist}
@@ -58,7 +142,7 @@ function trashView(s: AppState): string {
     ? trashed.map((p) => `
       <div class="sc-item" data-menu="trash" data-id="${esc(p.id)}" style="padding-left:10px">
         <span class="ic">${typeIcon(p)}</span>
-        <span class="lb">${esc(p.title) || "Untitled"}</span>
+        <span class="lb" title="${esc(p.title) || "Untitled"}">${esc(fitTitle(p.title || "Untitled", s.sidebarWidth - 105))}</span>
         <span class="fav" data-action="restore-page" data-id="${esc(p.id)}" title="Restore">${icon("undo", 11)}</span>
         <span class="fav" data-action="destroy-page" data-id="${esc(p.id)}" title="Delete forever">${icon("close", 10)}</span>
       </div>`).join("")

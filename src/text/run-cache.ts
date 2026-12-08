@@ -63,6 +63,13 @@ export interface ChunkBitmap {
   color?: boolean;
 }
 
+export interface InkBounds {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export class RunCache {
   private ft = new FtRasterizer();
   private shaper = new TextShaper();
@@ -78,6 +85,7 @@ export class RunCache {
   private baselines = new Map<string, number>();
   private runs = new Map<string, RunShape>();
   private chunks = new Map<string, ChunkBitmap>();
+  private inks = new Map<string, InkBounds | null>();
   private missCache = new Map<string, [number, number][]>();
   private lru = new Map<string, number>();
   private tick = 0;
@@ -356,6 +364,40 @@ export class RunCache {
     return chunk;
   }
 
+  getInkBounds(face: string, sizePx: number, text: string): InkBounds | null {
+    if (!text || !this.faces.has(face) || !this.ready) return null;
+    const size = Math.max(1, Math.round(sizePx));
+    const ck = `i|${face}@${size}\x00${text}`;
+    const hit = this.inks.get(ck);
+    if (hit !== undefined) {
+      this.touch(ck);
+      return hit;
+    }
+    const rs = this.faces.get(face)!.rasterScale ?? 1;
+    let bmp = this.ft.render(this.ftHandle(face), text, size * rs);
+    if (bmp && rs > 1) bmp = downscaleBitmap(bmp, rs);
+    let ink: InkBounds | null = null;
+    if (bmp) {
+      let minX = bmp.width;
+      let minY = bmp.height;
+      let maxX = -1;
+      let maxY = -1;
+      for (let y = 0; y < bmp.height; y++) {
+        for (let x = 0; x < bmp.width; x++) {
+          if (bmp.data[(y * bmp.width + x) * 4 + 3]! === 0) continue;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+      if (maxX >= 0) ink = { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+    }
+    this.inks.set(ck, ink);
+    this.touch(ck);
+    return ink;
+  }
+
   /** Parsed CBDT tables for `face` — null when the font has no color bitmap
    *  strike. */
   private cbdtFor(face: string): CbdtFont | null {
@@ -430,6 +472,7 @@ export class RunCache {
       const k = entries[i]![0];
       this.runs.delete(k);
       this.chunks.delete(k);
+      this.inks.delete(k);
       this.missCache.delete(k);
       this.lru.delete(k);
     }
@@ -442,6 +485,7 @@ export class RunCache {
   dispose(): void {
     this.runs.clear();
     this.chunks.clear();
+    this.inks.clear();
     this.missCache.clear();
     this.baselines.clear();
     this.lru.clear();

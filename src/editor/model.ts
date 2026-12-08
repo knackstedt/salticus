@@ -64,6 +64,55 @@ export function blockText(b: Block): string {
   return s;
 }
 
+const wordChar = (c: string) => /\w/.test(c);
+
+/** Scan backward to a word start: skip whitespace, then same-class chars. */
+export function wordStartOffset(text: string, offset: number): number {
+  let i = Math.max(0, Math.min(text.length, offset));
+  while (i > 0 && /\s/.test(text[i - 1]!)) i--;
+  if (i > 0) {
+    const c = wordChar(text[i - 1]!);
+    while (i > 0 && !/\s/.test(text[i - 1]!) && wordChar(text[i - 1]!) === c) i--;
+  }
+  return i;
+}
+
+/** Scan forward to a word end: skip whitespace, then same-class chars.
+ *  Trailing whitespace after the word is deliberately left outside the
+ *  range — it belongs to the next scan, not this word. */
+export function wordEndOffset(text: string, offset: number): number {
+  let i = Math.max(0, Math.min(text.length, offset));
+  while (i < text.length && /\s/.test(text[i]!)) i++;
+  if (i < text.length) {
+    const c = wordChar(text[i]!);
+    while (i < text.length && !/\s/.test(text[i]!) && wordChar(text[i]!) === c) i++;
+  }
+  return i;
+}
+
+export function wordBackInDoc(blocks: Block[], pos: DocPos): DocPos {
+  let { block, offset } = pos;
+  while (block >= 0) {
+    const i = wordStartOffset(blockText(blocks[block]!), offset);
+    if (i !== offset || block === 0) return { block, offset: i };
+    block--;
+    offset = blockText(blocks[block]!).length;
+  }
+  return { block: 0, offset: 0 };
+}
+
+export function wordForwardInDoc(blocks: Block[], pos: DocPos): DocPos {
+  let { block, offset } = pos;
+  while (block < blocks.length) {
+    const i = wordEndOffset(blockText(blocks[block]!), offset);
+    if (i !== offset || block === blocks.length - 1) return { block, offset: i };
+    block++;
+    offset = 0;
+  }
+  const last = blocks.length - 1;
+  return { block: last, offset: blockText(blocks[last]!).length };
+}
+
 export function docCompare(a: DocPos, b: DocPos): number {
   if (a.block !== b.block) return a.block - b.block;
   return a.offset - b.offset;

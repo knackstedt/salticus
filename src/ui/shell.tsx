@@ -19,7 +19,7 @@ import { serveThumbs, setThumbUi } from "../app/thumbnails";
 import { clipboardSet } from "../app/clipboard";
 import { chromeCss, tokens, type ThemeTokens } from "../app/theme";
 import { iconBytes } from "./icons";
-import { ctxMenuMarkup, sidebarMarkup, topbarMarkup, type CtxMenuKind } from "./shell-markup";
+import { configureTitleFit, ctxMenuMarkup, disposeTitleFit, sidebarMarkup, topbarMarkup, type CtxMenuKind } from "./shell-markup";
 
 const log = createLogger();
 
@@ -75,6 +75,7 @@ function pageCss(t: ThemeTokens, fontFaces: string): string {
 }
 
 export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
+  configureTitleFit(join(fontDir(), "Inter-Regular.ttf"));
   const s0 = store.getState();
   const W = ctx.surface.width;
   const H = ctx.surface.height;
@@ -245,6 +246,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     rerender();
   });
   ui.onDispose(unsub);
+  ui.onDispose(disposeTitleFit);
 
   ui.onResize((w, h, dpr) => {
     // onResize reports CSS px — panel rects/contentRect are buffer px.

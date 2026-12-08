@@ -93,7 +93,7 @@ body { background: transparent; color: ${t.text}; font-family: 'Inter'; font-siz
 .sc-item:hover { background: ${t.bgHover}; color: ${t.text}; }
 .sc-item[data-active="true"] { background: ${t.bgActive}; color: ${t.text}; }
 .sc-item .ic { width: 18px; text-align: center; flex: none; }
-.sc-item .lb { flex: 1; overflow: hidden; }
+.sc-item .lb { display: block; flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sc-item .tw { width: 14px; flex: none; display: flex; align-items: center;
   justify-content: center; color: ${t.textFaint}; border-radius: 3px; }
 .sc-item .tw:hover { background: ${t.bgActive}; color: ${t.text}; }

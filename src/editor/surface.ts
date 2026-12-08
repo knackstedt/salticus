@@ -20,7 +20,7 @@ import { GpuTextPass, fragmentCorners, type Rgba } from "../text/gpu-text";
 import { TextAtlas } from "../text/atlas";
 import { RunCache } from "../text/run-cache";
 import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment } from "./layout";
-import { docCompare, blockText, newBlockId, spliceSpans, takeSpansFrom, type Block, type BlockKind, type Doc, type DocPos, type SpanStyle, type TextStyle } from "./model";
+import { docCompare, blockText, newBlockId, spliceSpans, takeSpansFrom, wordBackInDoc, wordEndOffset, wordForwardInDoc, wordStartOffset, type Block, type BlockKind, type Doc, type DocPos, type SpanStyle, type TextStyle } from "./model";
 import { itemToBlock, markdownToItems, mergeBlocksAtCaret, parseMarkdownBlocks, serializeBlocks, serializeFragment } from "./clipmd";
 import { htmlToMarkdown } from "./htmlmd";
 import { History } from "./history";
@@ -1236,23 +1236,8 @@ export class EditorSurface implements ScreenUiCompositor {
   /** Word-boundary offset within the title (mirrors wordBack/wordForward). */
   private titleWordOffset(dir: -1 | 1): number {
     const t = this.titleText();
-    let i = clamp(this.caret.offset, 0, t.length);
-    if (dir < 0) {
-      while (i > 0 && /\s/.test(t[i - 1]!)) i--;
-      if (i > 0) {
-        const cls = (c: string) => /\w/.test(c);
-        const c = cls(t[i - 1]!);
-        while (i > 0 && !/\s/.test(t[i - 1]!) && cls(t[i - 1]!) === c) i--;
-      }
-      return i;
-    }
-    if (i < t.length) {
-      const cls = (c: string) => /\w/.test(c);
-      const c = cls(t[i]!);
-      while (i < t.length && !/\s/.test(t[i]!) && cls(t[i]!) === c) i++;
-    }
-    while (i < t.length && /\s/.test(t[i]!)) i++;
-    return i;
+    const i = clamp(this.caret.offset, 0, t.length);
+    return dir < 0 ? wordStartOffset(t, i) : wordEndOffset(t, i);
   }
 
   private titleBackspaceWord(): void {
@@ -1595,32 +1580,11 @@ export class EditorSurface implements ScreenUiCompositor {
 
   /** Word-boundary scan helpers — skip whitespace, then same-class chars. */
   private wordBack(pos: DocPos): DocPos {
-    let { block, offset } = pos;
-    while (block >= 0) {
-      const t = blockText(this.doc.blocks[block]!);
-      let i = offset;
-      while (i > 0 && /\s/.test(t[i - 1]!)) i--;
-      const cls = (c: string) => /\w/.test(c);
-      if (i > 0) { const c = cls(t[i - 1]!); while (i > 0 && !/\s/.test(t[i - 1]!) && cls(t[i - 1]!) === c) i--; }
-      if (i !== offset || block === 0) return { block, offset: i };
-      block--; offset = blockText(this.doc.blocks[block]!).length;
-    }
-    return { block: 0, offset: 0 };
+    return wordBackInDoc(this.doc.blocks, pos);
   }
 
   private wordForward(pos: DocPos): DocPos {
-    let { block, offset } = pos;
-    while (block < this.doc.blocks.length) {
-      const t = blockText(this.doc.blocks[block]!);
-      let i = offset;
-      const cls = (c: string) => /\w/.test(c);
-      if (i < t.length) { const c = cls(t[i]!); while (i < t.length && !/\s/.test(t[i]!) && cls(t[i]!) === c) i++; }
-      while (i < t.length && /\s/.test(t[i]!)) i++;
-      if (i !== offset || block === this.doc.blocks.length - 1) return { block, offset: i };
-      block++; offset = 0;
-    }
-    const last = this.doc.blocks.length - 1;
-    return { block: last, offset: blockText(this.doc.blocks[last]!).length };
+    return wordForwardInDoc(this.doc.blocks, pos);
   }
 
   private moveWord(dir: -1 | 1, shift: boolean): void {
@@ -2511,7 +2475,13 @@ export class EditorSurface implements ScreenUiCompositor {
           p.rect(ox, ly + line.height / 2 - 0.5, this.rect.w - PAD_X * 2, 1, t.divider);
           break;
         case "bullet":
-          if (line.blockFirst) p.roundedRect(ox + INDENT - 17, line.baseline + oy - 3, 6, 6, 3, t.bulletColor);
+          if (line.blockFirst) {
+            let asc = 0;
+            line.segments.forEach(s => { asc = Math.max(asc, s.run.ascent); });
+            // Center on mid-x-height (same fraction as the strikethrough)
+            // — centering on the baseline leaves the dot visibly low.
+            p.roundedRect(ox + INDENT - 17, Math.round(line.baseline + oy - asc * 0.32 - 3), 6, 6, 3, t.bulletColor);
+          }
           break;
         case "number":
           this.drawMarker(line.block, line, ox, oy, p);
@@ -2657,12 +2627,15 @@ export class EditorSurface implements ScreenUiCompositor {
     }
   }
 
-  private drawCheckbox(block: Block, line: { y: number; height: number; baseline: number; blockFirst: boolean },
+  private drawCheckbox(block: Block, line: LaidLine,
     ox: number, oy: number, p: GpuTextPass, t: EditorTheme): void {
     if (!line.blockFirst) return;
     const s = 14;
     const x = ox + INDENT - 22;
-    const y = oy + line.baseline - s / 2 - 2;
+    let asc = 0;
+    line.segments.forEach(seg => { asc = Math.max(asc, seg.run.ascent); });
+    // Box top at ~cap height: center on mid-x-height, not the baseline.
+    const y = oy + line.baseline - asc * 0.32 - s / 2;
     // Fresh toggle → pop the box + scale the check in.
     const anim = this.animationsOn && this.todoAnim && this.todoAnim.block === block.id
       ? clamp01((this.time - this.todoAnim.t0) / CHECK_DUR) : 1;
@@ -2786,8 +2759,24 @@ export class EditorSurface implements ScreenUiCompositor {
       const style = btn.id === "bold" ? "inter:700:normal" : btn.id === "italic" ? "inter:400:italic" : "inter:400:normal";
       const label = this.cache.getChunk(style, 13, btn.label);
       if (label?.region) {
-        p.text(x + (btn.w - label.w) / 2, r.y + dy + (r.h - label.h) / 2 + 1, label.w, label.h,
+        const ink = this.cache.getInkBounds(style, 13, btn.label);
+        const iw = ink?.w ?? label.w;
+        const ih = ink?.h ?? label.h;
+        const ix = ink?.x ?? 0;
+        const iy = ink?.y ?? 0;
+        const tx = x + (btn.w - iw) / 2 - ix;
+        const ty = r.y + dy + (r.h - ih) / 2 - iy;
+        p.text(tx, ty, label.w, label.h,
           { region: label.region, atlasSize: this.atlas.size }, fade(t.toolbarText));
+        if (btn.id === "underline" || btn.id === "strike") {
+          const gx = tx + ix;
+          const gy = ty + iy;
+          const ly = btn.id === "underline"
+            ? gy + ih + 1
+            : gy + ih / 2 - 0.5;
+          const overhang = btn.id === "strike" ? 1 : 0.5;
+          p.rect(gx - overhang, ly, iw + overhang * 2, 1, fade(t.toolbarText));
+        }
       }
       x += btn.w;
     }

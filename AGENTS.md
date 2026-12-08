@@ -131,6 +131,9 @@ engine's capped `dt`.
   `WB_FACES` in sync with `FACE_FILES`.
 - `src/text/color.ts` — memoized `hex`/`withAlpha`; surfaces call these
   per-frame, don't add per-file copies.
+- The pinned Blitz rev clips `white-space: nowrap` text but does not paint
+  CSS `text-overflow` ellipses — chrome labels that need one are fitted in
+  `src/ui/shell-markup.ts` (`fitTitle`, measured against Inter via ft_shim).
 - `src/text/cbdt.ts` — NotoColorEmoji CBDT/CBLC parser (format-17 records:
   metrics 5B + dataSize 4B + PNG).
 - `src/text/image-decode.ts` — FFI wrapper for `image_shim_decode`.
