@@ -47,7 +47,7 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
             num: b.num,
             checked: b.checked,
             text: b.spans.map((s) => s.text).join(""),
-            spans: b.spans.map((s) => ({ t: s.text, w: s.style.weight, i: s.style.italic, u: s.style.underline, s: s.style.strikethrough, c: s.style.code })),
+            spans: b.spans.map((s) => ({ t: s.text, w: s.style.weight, i: s.style.italic, u: s.style.underline, s: s.style.strikethrough, c: s.style.code, color: s.style.color, highlight: s.style.highlight })),
           })),
           cache: surf.runCache.stats,
           segs: surf.layoutDebug().map(s => ({ line: s.line, x: Math.round(s.x), face: s.face, text: s.text })),

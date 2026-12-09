@@ -569,6 +569,7 @@ function resolveStyle(block: Block, s: SpanStyle, theme: EditorTheme): TextStyle
     italic: s.italic ?? false,
     sizePx: s.sizePx ?? base.sizePx,
     color: s.code || isCode ? (s.color ?? theme.codeText) : (s.color ?? theme.text),
+    highlight: s.highlight,
     code: s.code,
     underline: s.underline,
     strikethrough: s.strikethrough,

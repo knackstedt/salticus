@@ -31,6 +31,10 @@
 - MCP discovery: `~/.downdraft/port/<pid>` + `<pid>.token`. Other
   DownDraft projects leave stale/alien entries — probe `app_state` to
   confirm an instance is salticus before driving it.
+- `app_state.contentRect`/window dimensions are buffer px, while
+  editor-surface geometry is logical px (`rect / dpr`). `dispatch_click`
+  expects buffer px — author script coordinates in logical px and multiply
+  by `dpr` at dispatch time.
 
 ## Conventions
 

@@ -97,6 +97,32 @@ const TOOLBAR_BTNS: ToolbarBtn[] = [
   { id: "underline", label: "U", w: 30 },
   { id: "strike", label: "S", w: 30 },
   { id: "code", label: "</>", w: 36 },
+  { id: "color", label: "A", w: 30 },
+  { id: "highlight", label: "A", w: 30 },
+];
+
+type ToolbarTone = "color" | "highlight";
+
+const TEXT_COLORS: Rgba[] = [
+  [0.93, 0.38, 0.42, 1],
+  [0.94, 0.55, 0.18, 1],
+  [0.78, 0.58, 0.08, 1],
+  [0.25, 0.66, 0.40, 1],
+  [0.25, 0.56, 0.94, 1],
+  [0.57, 0.43, 0.91, 1],
+  [0.88, 0.39, 0.62, 1],
+  [0.55, 0.55, 0.55, 1],
+];
+
+const HIGHLIGHT_COLORS: Rgba[] = [
+  [0.98, 0.80, 0.18, 0.42],
+  [0.98, 0.58, 0.20, 0.36],
+  [0.94, 0.36, 0.40, 0.32],
+  [0.88, 0.39, 0.62, 0.32],
+  [0.57, 0.43, 0.91, 0.32],
+  [0.25, 0.56, 0.94, 0.32],
+  [0.25, 0.66, 0.40, 0.32],
+  [0.55, 0.55, 0.55, 0.26],
 ];
 
 interface ToolbarState {
@@ -107,6 +133,11 @@ interface ToolbarState {
    *  when the selection keeps growing (keyboard shift-selection). */
   forA: DocPos;
   forB: DocPos;
+}
+
+function rgbaSame(a: Rgba | undefined, b: Rgba | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 }
 
 // ── Context menu / block actions ─────────────────────────────────────────────
@@ -153,6 +184,9 @@ export class EditorSurface implements ScreenUiCompositor {
   private history = new History();
   private slash: SlashState | null = null;
   private toolbar: ToolbarState | null = null;
+  private toolbarPop: ToolbarTone | null = null;
+  private toolbarPopRect: { x: number; y: number; w: number; h: number } | null = null;
+  private toolbarPopCells: { value: Rgba | undefined; r: { x: number; y: number; w: number; h: number } }[] = [];
   /** View routing — the doc editor only renders/claims input for doc pages. */
   private active = true;
 
@@ -278,7 +312,7 @@ export class EditorSurface implements ScreenUiCompositor {
   setActive(a: boolean): void {
     if (this.active === a) return;
     this.active = a;
-    if (!a) { this.focused = false; this.slash = null; this.toolbar = null; this.ctxMenu = null; this.blockDrag = null; this.hoverBlock = -1; }
+    if (!a) { this.focused = false; this.slash = null; this.hideToolbar(); this.ctxMenu = null; this.blockDrag = null; this.hoverBlock = -1; }
     this.dirty = true; // damage gate: the activation transition needs a frame
   }
 
@@ -319,7 +353,7 @@ export class EditorSurface implements ScreenUiCompositor {
     this.anchor = null;
     this.history.clear();
     this.slash = null;
-    this.toolbar = null;
+    this.hideToolbar();
     this.ctxMenu = null;
     this.blockDrag = null;
     this.hoverBlock = -1;
@@ -414,7 +448,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (this.anchor?.block === TITLE_BLOCK) this.anchor = { ...this.anchor, offset: Math.min(this.anchor.offset, tt.length) };
     }
     this.slash = null;
-    this.toolbar = null;
+    this.hideToolbar();
     this.ctxMenu = null;
     this.ctx.requestFrame();
   }
@@ -474,6 +508,13 @@ export class EditorSurface implements ScreenUiCompositor {
         if (idx >= 0 && idx < this.slash.items.length) this.applySlash(idx);
         return;
       }
+      const tonePop = this.toolbarPop;
+      if (this.toolbar && tonePop && this.toolbarPopRect && inside(e.clientX, e.clientY, this.toolbarPopRect)) {
+        ctrl.stopPropagation();
+        const cell = this.toolbarPopCells.find(c => inside(e.clientX, e.clientY, c.r));
+        if (cell) this.applyTone(tonePop, cell.value);
+        return;
+      }
       if (this.toolbar && inside(e.clientX, e.clientY, this.toolbar.rect)) {
         ctrl.stopPropagation();
         this.toolbarClick(e.clientX);
@@ -482,6 +523,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (!inRect(e.clientX, e.clientY)) {
         if (this.focused) { this.focused = false; this.history.barrier(); }
         this.slash = null;
+        this.toolbarPop = null;
         return;
       }
       ctrl.stopPropagation();
@@ -491,7 +533,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (e.button === 2) {
         this.focused = true;
         this.slash = null;
-        this.toolbar = null;
+        this.hideToolbar();
         if (this.inTitleBand(e.clientY)) {
           // No context menu on the title — just plant the caret.
           this.caret = { block: TITLE_BLOCK, offset: this.titleOffsetAtX(e.clientX - this.rect.x - PAD_X) };
@@ -526,7 +568,7 @@ export class EditorSurface implements ScreenUiCompositor {
 
       this.focused = true;
       this.slash = null;
-      this.toolbar = null;
+      this.hideToolbar();
 
       // Gutter drag grip — starts a block move instead of a caret click.
       if (this.gripRect && inside(e.clientX, e.clientY, this.gripRect) && this.hoverBlock >= 0) {
@@ -708,7 +750,7 @@ export class EditorSurface implements ScreenUiCompositor {
       ctrl.stopPropagation();
       this.scrollTarget = clamp(this.scrollTarget + e.deltaY, 0, this.maxScroll());
       this.scrollActiveT = this.time;
-      this.toolbar = null;
+      this.hideToolbar();
       this.ctxMenu = null;
     }, 50));
 
@@ -957,7 +999,7 @@ export class EditorSurface implements ScreenUiCompositor {
     }
     this.ctxMenu = { rows, index, rect: null, subOpen: false, subIndex: 0, subRect: null, pos, link: link ?? undefined, x, y, t0: this.time };
     this.slash = null;
-    this.toolbar = null;
+    this.hideToolbar();
   }
 
   private menuRowTop(m: CtxMenuState, i: number): number {
@@ -1198,7 +1240,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (this.anchor !== null &&
       (this.anchor.block === TITLE_BLOCK) !== (this.caret.block === TITLE_BLOCK)) {
       this.anchor = null;
-      this.toolbar = null;
+      this.hideToolbar();
     }
   }
 
@@ -1380,7 +1422,7 @@ export class EditorSurface implements ScreenUiCompositor {
       case "Backspace": this.titleBackspace(); return true;
       case "Delete": this.titleForwardDelete(); return true;
       case "Enter": case "Tab": this.focusDocStart(); return true;
-      case "Escape": this.anchor = null; this.toolbar = null; this.pending = null; return true;
+      case "Escape": this.anchor = null; this.hideToolbar(); this.pending = null; return true;
       case "ArrowLeft":
         if (e.altKey) this.titleMoveWord(-1, e.shiftKey); else this.titleMoveCaret(-1, e.shiftKey);
         return true;
@@ -1751,15 +1793,22 @@ export class EditorSurface implements ScreenUiCompositor {
 
   // ── Format toolbar ────────────────────────────────────────────────────────
 
+  private hideToolbar(): void {
+    this.toolbar = null;
+    this.toolbarPop = null;
+    this.toolbarPopRect = null;
+    this.toolbarPopCells = [];
+  }
+
   private showToolbar(): void {
-    if (!this.layout || this.anchor === null || this.caret.block === TITLE_BLOCK) { this.toolbar = null; return; }
+    if (!this.layout || this.anchor === null || this.caret.block === TITLE_BLOCK) { this.hideToolbar(); return; }
     const [a, b] = docCompare(this.anchor, this.caret) <= 0
       ? [this.anchor, this.caret] : [this.caret, this.anchor];
     const rects = this.layouter.selectionRects(this.layout, a, b);
     // A selection covering only invisible content (block boundary, bare \n,
     // divider) paints only eol stubs — nothing for the toolbar to anchor to.
     const top = rects.find(r => !r.eol);
-    if (!top) { this.toolbar = null; return; }
+    if (!top) { this.hideToolbar(); return; }
     const w = TOOLBAR_BTNS.reduce((n, b) => n + b.w, 0) + 12;
     const x = clamp(this.rect.x + PAD_X + top.x, this.rect.x + 4, this.rect.x + this.rect.w - w - 4);
     const y = Math.max(this.rect.y + 4, this.rect.y + PAD_TOP + TITLE_H - this.scrollY + top.y - 38);
@@ -1776,7 +1825,14 @@ export class EditorSurface implements ScreenUiCompositor {
     let x = this.toolbar.rect.x + 6;
     for (const btn of TOOLBAR_BTNS) {
       if (mx >= x && mx < x + btn.w) {
-        this.applyFormat(btn.id);
+        if (btn.id === "color" || btn.id === "highlight") {
+          const next = this.toolbarPop === btn.id ? null : btn.id as ToolbarTone;
+          this.toolbarPop = next;
+          if (!next) { this.toolbarPopRect = null; this.toolbarPopCells = []; }
+        } else {
+          this.toolbarPop = null;
+          this.applyFormat(btn.id);
+        }
         return;
       }
       x += btn.w;
@@ -1852,12 +1908,61 @@ export class EditorSurface implements ScreenUiCompositor {
     this.inserted();
   }
 
+  private applyTone(kind: ToolbarTone, value: Rgba | undefined): void {
+    const sel = this.selRange();
+    if (!sel) return;
+    this.mutate("format");
+    const patch: Partial<TextStyle> = kind === "color" ? { color: value } : { highlight: value };
+    const [a, b] = sel;
+    for (let bi = a.block; bi <= b.block; bi++) {
+      const blk = this.doc.blocks[bi]!;
+      const s = bi === a.block ? a.offset : 0;
+      const e = bi === b.block ? b.offset : blockText(blk).length;
+      if (e > s) styleRange(blk, s, e, patch);
+    }
+    this.toolbarPop = null;
+    this.toolbarPopRect = null;
+    this.toolbarPopCells = [];
+    this.inserted();
+  }
+
+  private selectionTone(kind: ToolbarTone): { value: Rgba | undefined; mixed: boolean } {
+    const none = { value: undefined as Rgba | undefined, mixed: false };
+    const sel = this.selRange();
+    if (!sel) return none;
+    const [a, b] = sel;
+    let value: Rgba | undefined;
+    let seen = false;
+    let mixed = false;
+    for (let bi = a.block; bi <= b.block; bi++) {
+      const blk = this.doc.blocks[bi]!;
+      const s = bi === a.block ? a.offset : 0;
+      const e = bi === b.block ? b.offset : blockText(blk).length;
+      if (e <= s) continue;
+      let pos = 0;
+      for (let si = 0; si < blk.spans.length; si++) {
+        const sp = blk.spans[si]!;
+        const s0 = pos;
+        const s1 = pos + sp.text.length;
+        if (s1 > s && s0 < e) {
+          const v = sp.style[kind];
+          if (!seen) { value = v; seen = true; }
+          else if (!rgbaSame(value, v)) mixed = true;
+        }
+        pos = s1;
+      }
+    }
+    return { value, mixed };
+  }
+
   /** Ctrl+\ — strip every inline mark from the selection (Notion). With a
    *  collapsed caret it just disarms pending typing styles. */
   private clearFormat(): void {
     if (this.anchor === null) { this.pending = null; return; }
-    const patch: Partial<TextStyle> =
-      { weight: undefined, italic: false, underline: false, strikethrough: false, code: false };
+    const patch: Partial<TextStyle> = {
+      weight: undefined, italic: false, underline: false, strikethrough: false,
+      code: false, color: undefined, highlight: undefined,
+    };
     this.mutate("format");
     const a = docCompare(this.anchor, this.caret) <= 0 ? this.anchor : this.caret;
     const b = docCompare(this.anchor, this.caret) <= 0 ? this.caret : this.anchor;
@@ -1993,7 +2098,7 @@ export class EditorSurface implements ScreenUiCompositor {
     this.anchor = s.anchor;
     if (s.title !== this.titleText()) this.commitTitle(s.title);
     this.slash = null;
-    this.toolbar = null;
+    this.hideToolbar();
     this.pending = null;
     this.inserted();
   }
@@ -2041,6 +2146,12 @@ export class EditorSurface implements ScreenUiCompositor {
         return true;
       }
       return true; // swallow everything else while the menu is up
+    }
+    if (this.toolbarPop && k === "Escape") {
+      this.toolbarPop = null;
+      this.toolbarPopRect = null;
+      this.toolbarPopCells = [];
+      return true;
     }
     if (this.caret.block === TITLE_BLOCK) return this.handleTitleKey(e);
     if (this.slash) {
@@ -2097,7 +2208,7 @@ export class EditorSurface implements ScreenUiCompositor {
         if (e.shiftKey) { this.mutate("type"); this.insertRaw("\n"); this.inserted(); }
         else this.splitBlock();
         return true;
-      case "Escape": this.slash = null; this.toolbar = null; this.anchor = null; this.pending = null; return true;
+      case "Escape": this.slash = null; this.hideToolbar(); this.anchor = null; this.pending = null; return true;
       case "ArrowLeft":
         if (e.altKey) this.moveWord(-1, e.shiftKey); else this.moveCaret(-1, e.shiftKey);
         return true;
@@ -2139,7 +2250,7 @@ export class EditorSurface implements ScreenUiCompositor {
       this.showToolbar();
     } else {
       this.anchor = null;
-      this.toolbar = null;
+      this.hideToolbar();
     }
   }
 
@@ -2488,15 +2599,20 @@ export class EditorSurface implements ScreenUiCompositor {
       }
     }
 
-    // Inline code-span backgrounds — under the text.
+    // Inline highlight + code-span backgrounds — under the text.
     for (const line of this.layout.lines) {
       const ly = oy + line.y;
       if (ly + line.height < viewTop || ly > viewBot) continue;
-      if (this.doc.blocks[line.block]!.kind === "codeblock") continue;
+      const isCodeblock = this.doc.blocks[line.block]!.kind === "codeblock";
       for (const seg of line.segments) {
-        if (!seg.style.code) continue;
         const segW = Math.abs((seg.run.clusterOffsets[seg.end] ?? 0) - (seg.run.clusterOffsets[seg.start] ?? 0));
-        p.roundedRect(ox + seg.x - 4, ly + line.height * 0.1, segW + 8, line.height * 0.8, 5, t.codeBg);
+        if (segW <= 0) continue;
+        if (!isCodeblock && seg.style.code) {
+          p.roundedRect(ox + seg.x - 4, ly + line.height * 0.1, segW + 8, line.height * 0.8, 5, t.codeBg);
+        }
+        if (seg.style.highlight) {
+          p.rect(ox + seg.x, ly + line.height * 0.12, segW, line.height * 0.76, seg.style.highlight);
+        }
       }
     }
 
@@ -2567,7 +2683,7 @@ export class EditorSurface implements ScreenUiCompositor {
     const text = seg.runText.slice(seg.start, seg.end);
     if (!text) return;
     const t = this.theme;
-    let color = (seg.style.code && block.kind !== "codeblock" ? t.codeText : seg.style.color) ?? t.text;
+    let color = seg.style.color ?? t.text;
     // Completed todos render dimmed.
     if (block.kind === "todo" && block.checked) color = [color[0], color[1], color[2], color[3] * 0.55];
     const baselineY = oy + line.baseline;
@@ -2758,10 +2874,12 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private renderToolbar(p: GpuTextPass, t: EditorTheme): void {
+    this.toolbarPopRect = null;
+    this.toolbarPopCells = [];
     // Collapsed-with-anchor (shift-arrows/drag back to origin) still counts
     // as no selection — drop a stale toolbar, don't just stop repositioning.
     if (this.anchor === null || docCompare(this.anchor, this.caret) === 0) {
-      this.toolbar = null;
+      this.hideToolbar();
       return;
     }
     // Lazily appear whenever a non-collapsed selection exists — covers
@@ -2769,7 +2887,7 @@ export class EditorSurface implements ScreenUiCompositor {
     // pointer-up showToolbar path. Suppressed while the context menu is up —
     // otherwise it re-pops on the same selection every frame.
     if (!this.ctxMenu && !this.toolbar) this.showToolbar();
-    if (!this.toolbar) return;
+    if (!this.toolbar) { this.toolbarPop = null; return; }
     // Keep the rect glued to the selection while it keeps changing (e.g.
     // holding shift+arrow grows the highlight under a keyboard user's hand).
     const [sa, sb] = docCompare(this.anchor, this.caret) <= 0
@@ -2777,7 +2895,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (docCompare(sa, this.toolbar.forA) !== 0 || docCompare(sb, this.toolbar.forB) !== 0) {
       this.showToolbar();
     }
-    if (!this.toolbar) return;
+    if (!this.toolbar) { this.toolbarPop = null; return; }
     const r = this.toolbar.rect;
     const e = this.animationsOn ? easeOutCubic(clamp01((this.time - this.toolbar.t0) / POP_DUR)) : 1;
     const dy = (1 - e) * 4;
@@ -2788,11 +2906,24 @@ export class EditorSurface implements ScreenUiCompositor {
       p.roundedRect(r.x - 1, r.y + dy - 1, r.w + 2, r.h + 2, 9, fade(t.divider));
     }
     p.roundedRect(r.x, r.y + dy, r.w, r.h, 8, fade(t.toolbarBg));
+    const xs: number[] = [];
     let x = r.x + 6;
-    for (const btn of TOOLBAR_BTNS) {
-      if (this.selectionHas(btn.id)) {
+    for (let bi = 0; bi < TOOLBAR_BTNS.length; bi++) {
+      const btn = TOOLBAR_BTNS[bi]!;
+      xs.push(x);
+      const toneKind = btn.id === "color" || btn.id === "highlight" ? btn.id as ToolbarTone : null;
+      const tone = toneKind ? this.selectionTone(toneKind) : null;
+      const active = this.toolbarPop === btn.id ||
+        (tone ? !tone.mixed && tone.value !== undefined : this.selectionHas(btn.id));
+      if (active) {
         p.roundedRect(x + 1, r.y + dy + 3, btn.w - 2, r.h - 6, 5,
           fade([t.selection[0], t.selection[1], t.selection[2], 0.35]));
+      }
+      if (toneKind === "highlight") {
+        const hi = tone!.mixed
+          ? [t.caret[0], t.caret[1], t.caret[2], 0.32] as Rgba
+          : tone!.value ?? HIGHLIGHT_COLORS[0]!;
+        p.roundedRect(x + 5, r.y + dy + 6, btn.w - 10, r.h - 12, 3, fade(hi));
       }
       const style = btn.id === "bold" ? "inter:700:normal" : btn.id === "italic" ? "inter:400:italic" : "inter:400:normal";
       const label = this.cache.getChunk(style, 13, btn.label);
@@ -2815,9 +2946,63 @@ export class EditorSurface implements ScreenUiCompositor {
           const overhang = btn.id === "strike" ? 1 : 0.5;
           p.rect(gx - overhang, ly, iw + overhang * 2, 1, fade(t.toolbarText));
         }
+        if (toneKind === "color") {
+          const bar = tone!.mixed ? t.caret : tone!.value ?? t.text;
+          p.roundedRect(x + 6, r.y + dy + r.h - 6, btn.w - 12, 2.5, 1.25, fade(bar));
+        }
       }
       x += btn.w;
     }
+
+    const popKind = this.toolbarPop;
+    if (!popKind) return;
+    const popBtn = TOOLBAR_BTNS.findIndex(b => b.id === popKind);
+    const anchorX = xs[popBtn];
+    if (popBtn < 0 || anchorX === undefined) { this.toolbarPop = null; return; }
+    const colors = popKind === "color" ? TEXT_COLORS : HIGHLIGHT_COLORS;
+    const defs: (Rgba | undefined)[] = [undefined, ...colors];
+    const cols = 3;
+    const rows = Math.ceil(defs.length / cols);
+    const cell = 24;
+    const gap = 4;
+    const pad = 6;
+    const pw = pad * 2 + cols * cell + (cols - 1) * gap;
+    const ph = pad * 2 + rows * cell + (rows - 1) * gap;
+    const anchorW = TOOLBAR_BTNS[popBtn]!.w;
+    const px = clamp(anchorX + anchorW / 2 - pw / 2, this.rect.x + 4,
+      Math.max(this.rect.x + 4, this.rect.x + this.rect.w - pw - 4));
+    let py = r.y + dy + r.h + 4;
+    if (py + ph > this.rect.y + this.rect.h - 4) py = r.y + dy - ph - 4;
+    py = clamp(py, this.rect.y + 4,
+      Math.max(this.rect.y + 4, this.rect.y + this.rect.h - ph - 4));
+    this.toolbarPopRect = { x: px, y: py, w: pw, h: ph };
+    if (t.toolbarBg[0] > 0.5) {
+      p.roundedRect(px - 1, py - 1, pw + 2, ph + 2, 9, fade(t.divider));
+    }
+    p.roundedRect(px, py, pw, ph, 8, fade(t.toolbarBg));
+
+    const cur = this.selectionTone(popKind);
+    defs.forEach((value, di) => {
+      const cx = px + pad + (di % cols) * (cell + gap);
+      const cy = py + pad + Math.floor(di / cols) * (cell + gap);
+      const hit = { x: cx, y: cy, w: cell, h: cell };
+      this.toolbarPopCells.push({ value, r: hit });
+      const on = !cur.mixed && rgbaSame(value, cur.value);
+      if (on) {
+        p.roundedRect(cx, cy, cell, cell, 6,
+          fade([t.selection[0], t.selection[1], t.selection[2], 0.35]));
+      }
+      const sx = cx + 3;
+      const sy = cy + 3;
+      const sw = cell - 6;
+      if (value) {
+        p.roundedRect(sx, sy, sw, sw, 5, fade(value));
+      } else {
+        p.roundedRect(sx, sy, sw, sw, 9,
+          fade([t.textMuted[0], t.textMuted[1], t.textMuted[2], 0.14]));
+        p.capsule(sx + 3, sy + sw - 4, sx + sw - 3, sy + 4, 1.1, fade(TEXT_COLORS[0]!));
+      }
+    });
   }
 
   /** Six-dot drag grip in the left gutter for the hovered (or dragged)

@@ -16,6 +16,7 @@ export interface TextStyle {
   sizePx: number;
   /** Absent = theme's default text color (theme-switch safe). */
   color?: Rgba;
+  highlight?: Rgba;
   /** Inline code — renders mono with a rounded bg. */
   code?: boolean;
   underline?: boolean;
