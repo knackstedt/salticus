@@ -104,26 +104,47 @@ const TOOLBAR_BTNS: ToolbarBtn[] = [
 type ToolbarTone = "color" | "highlight";
 
 const TEXT_COLORS: Rgba[] = [
-  [0.93, 0.38, 0.42, 1],
-  [0.94, 0.55, 0.18, 1],
-  [0.78, 0.58, 0.08, 1],
-  [0.25, 0.66, 0.40, 1],
-  [0.25, 0.56, 0.94, 1],
-  [0.57, 0.43, 0.91, 1],
-  [0.88, 0.39, 0.62, 1],
+  // Neutrals — the clear swatch plus these five fill the popover's first row.
+  [0.92, 0.92, 0.92, 1],
+  [0.68, 0.70, 0.76, 1],
   [0.55, 0.55, 0.55, 1],
+  [0.38, 0.40, 0.46, 1],
+  [0.22, 0.23, 0.28, 1],
+  // Red / orange.
+  [0.96, 0.62, 0.64, 1],
+  [0.93, 0.38, 0.42, 1],
+  [0.76, 0.24, 0.30, 1],
+  [0.98, 0.78, 0.48, 1],
+  [0.94, 0.55, 0.18, 1],
+  [0.78, 0.42, 0.12, 1],
+  // Yellow / green.
+  [0.98, 0.88, 0.55, 1],
+  [0.98, 0.80, 0.18, 1],
+  [0.78, 0.58, 0.08, 1],
+  [0.66, 0.90, 0.64, 1],
+  [0.25, 0.66, 0.40, 1],
+  [0.16, 0.48, 0.28, 1],
+  // Teal / blue.
+  [0.55, 0.88, 0.82, 1],
+  [0.30, 0.74, 0.71, 1],
+  [0.15, 0.55, 0.54, 1],
+  [0.62, 0.82, 1.00, 1],
+  [0.25, 0.56, 0.94, 1],
+  [0.21, 0.47, 0.84, 1],
+  // Violet / pink.
+  [0.80, 0.72, 1.00, 1],
+  [0.57, 0.43, 0.91, 1],
+  [0.49, 0.37, 0.84, 1],
+  [0.97, 0.68, 0.82, 1],
+  [0.88, 0.39, 0.62, 1],
+  [0.76, 0.26, 0.48, 1],
 ];
 
-const HIGHLIGHT_COLORS: Rgba[] = [
-  [0.98, 0.80, 0.18, 0.42],
-  [0.98, 0.58, 0.20, 0.36],
-  [0.94, 0.36, 0.40, 0.32],
-  [0.88, 0.39, 0.62, 0.32],
-  [0.57, 0.43, 0.91, 0.32],
-  [0.25, 0.56, 0.94, 0.32],
-  [0.25, 0.66, 0.40, 0.32],
-  [0.55, 0.55, 0.55, 0.26],
-];
+/** Translucent counterparts of the text palette — chromatic swatches keep
+ *  enough alpha to read as a marker over either theme; neutrals stay quieter. */
+const HIGHLIGHT_COLORS: Rgba[] = TEXT_COLORS.map((c, i) => [
+  c[0], c[1], c[2], i < 5 ? 0.24 : 0.32,
+]);
 
 interface ToolbarState {
   rect: { x: number; y: number; w: number; h: number };
@@ -2961,7 +2982,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (popBtn < 0 || anchorX === undefined) { this.toolbarPop = null; return; }
     const colors = popKind === "color" ? TEXT_COLORS : HIGHLIGHT_COLORS;
     const defs: (Rgba | undefined)[] = [undefined, ...colors];
-    const cols = 3;
+    const cols = 6;
     const rows = Math.ceil(defs.length / cols);
     const cell = 24;
     const gap = 4;
