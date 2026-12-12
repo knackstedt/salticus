@@ -60,6 +60,11 @@
   caret positions, and ranges inside inline-code spans/codeblocks are
   inert. Double/triple-click drags extend the selection word/block-
   granular via `dragMode`+`dragRange` in surface.ts (`extendDragTo`).
+- Input-bus priorities run low-to-high and html-ui chrome listens at `-10`.
+  Custom-surface `onPointerUp` handlers that finish a captured drag use
+  `-20`: chrome hit-tests and swallows a release over the sidebar/topbar
+  before priority `50+` handlers, which otherwise leaves text/object drags
+  stuck following the cursor.
 - The native clipboard (arboard) only reaches the X11 selection; on
   Wayland sessions without X11↔Wayland bridging, copies in Wayland apps
   are invisible to it. `src/app/clipboard.ts` mirrors writes to both

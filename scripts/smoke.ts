@@ -76,6 +76,26 @@ await check("type into editor", async () => {
   await shot("doc");
 });
 
+await check("editor drag release over chrome ends selection", async () => {
+  const app = await mcp("app_state");
+  const r = app.contentRect as { x: number; y: number };
+  const d = typeof app.dpr === "number" && app.dpr > 0 ? app.dpr : DPR;
+  const lx = r.x / d, ly = r.y / d;
+  const sx = lx + 150, sy = ly + 86;
+  const chromeX = sx + 100, chromeY = ly / 2;
+  await click(sx, sy, "mousedown");
+  await click(chromeX, sy, "mousemove");
+  await click(chromeX, chromeY, "mousemove");
+  await click(chromeX, chromeY, "mouseup");
+  const settled = await mcp("editor_state");
+  await click(sx - 50, sy, "mousemove");
+  const afterMove = await mcp("editor_state");
+  const stillDragging = JSON.stringify(afterMove.caret) !== JSON.stringify(settled.caret) ||
+    JSON.stringify(afterMove.anchor) !== JSON.stringify(settled.anchor);
+  await click(sx - 50, sy, "mouseup");
+  assert(!stillDragging, "selection kept following the cursor after release over chrome");
+});
+
 await check("undo", async () => {
   await key("z", { ctrlKey: true });
 });

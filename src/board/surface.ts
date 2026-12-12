@@ -346,7 +346,7 @@ export class KanbanSurface implements ScreenUiCompositor {
         dst.cards.splice(Math.min(d.targetIdx, dst.cards.length), 0, d.card);
         this.dirty();
       }
-    }));
+    }, -20));
 
     this.unsubs.push(bus.onWheel((e, ctrl) => {
       e = this.loc(e);

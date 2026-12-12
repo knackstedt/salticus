@@ -1016,7 +1016,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
           break;
         }
       }
-    }));
+    }, -20));
 
     this.unsubs.push(bus.onWheel((e, ctrl) => {
       e = this.loc(e);

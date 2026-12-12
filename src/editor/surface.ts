@@ -763,7 +763,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (this.anchor !== null && docCompare(this.anchor, this.caret) !== 0) {
         this.showToolbar();
       }
-    }, 50));
+    }, -20));
 
     this.unsubs.push(bus.onWheel((e, ctrl) => {
       e = this.loc(e);
