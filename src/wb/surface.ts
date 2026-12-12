@@ -46,6 +46,11 @@ import { wbSvg, wbBounds } from "./svg";
 import { WbImageCache, loadAssetBase64 } from "./assets";
 import { cropRgba, pdfFromRgba } from "./raster";
 import { clipboardGet, clipboardSet } from "../app/clipboard";
+import {
+  INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS, formatBarWidth,
+  renderChoicePopover, renderFormatBar, renderTonePopover,
+  type FormatBarTheme, type FormatButtonSpec,
+} from "../text/format-toolbar";
 import { encodePNG } from "@downdraft/platform-native";
 import { getNativeHost } from "@downdraft/engine";
 import { downdraft } from "@downdraft/engine/app/main";
@@ -84,6 +89,9 @@ const TOOL_TIPS: Record<string, string> = {
 
 const STROKE_WIDTHS = [1.5, 2.5, 4];
 const FONT_SIZES = [15, 20, 28, 38];
+type FmtPopKind = "color" | "highlight" | "font" | "size";
+type FmtValue = number | WbFont | undefined;
+type WbMark = "b" | "i" | "u" | "s" | "m";
 const LINK_EDIT_FS = 13;
 const LINK_EDIT_H = 30;
 const LINK_ICON_W = 18;
@@ -210,9 +218,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   /** In-text format toolbar (over a text selection while editing). */
   private fmtBar: UiRect | null = null;
   private fmtBtns: { id: string; r: UiRect }[] = [];
-  private fmtPopKind: "color" | "font" | "size" | null = null;
-  private fmtPop: { kind: "color" | "font" | "size"; rect: UiRect;
-    cells: { v: number | WbFont | undefined; r: UiRect }[] } | null = null;
+  private fmtPopKind: FmtPopKind | null = null;
+  private fmtPop: { kind: FmtPopKind; rect: UiRect;
+    cells: { v: FmtValue; r: UiRect }[] } | null = null;
   /** Last in-edit copy/cut — repasting its text restores the span styles. */
   private lastTextClip: { text: string; spans: WbSpan[] } | null = null;
   private panelRect: UiRect | null = null;
@@ -499,7 +507,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         const pop = this.fmtPop;
         const cell = pop.cells.find(c => hit(c.r, e.clientX, e.clientY));
         if (cell) {
-          this.applySpanAttr(pop.kind === "color" ? "c" : pop.kind === "font" ? "f" : "px", cell.v);
+          this.applySpanAttr(
+            pop.kind === "color" ? "c" : pop.kind === "highlight" ? "h" : pop.kind === "font" ? "f" : "px",
+            cell.v);
           this.fmtPopKind = null;
         }
         return;
@@ -1586,9 +1596,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     return true;
   }
 
-  /** Toggle a mark (b/i/u/s) on the selection, or arm/disarm it as a pending
+  /** Toggle a mark (b/i/u/s/m) on the selection, or arm/disarm it as a pending
    *  typing style on a collapsed caret. Mixed selections toggle ON first. */
-  private applyMark(k: "b" | "i" | "u" | "s"): void {
+  private applyMark(k: WbMark): void {
     if (!this.spanField()) return;
     const e = this.editing!;
     const it = this.editItem()!;
@@ -1612,9 +1622,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.dirty();
   }
 
-  /** Set an attribute (c/f/px) on the selection — `undefined` clears the
+  /** Set an attribute (c/h/f/px) on the selection — `undefined` clears the
    *  override so the span inherits the item default again. */
-  private applySpanAttr(k: "c" | "f" | "px", v: number | WbFont | undefined): void {
+  private applySpanAttr(k: "c" | "h" | "f" | "px", v: number | WbFont | undefined): void {
     if (!this.spanField()) return;
     const e = this.editing!;
     const it = this.editItem()!;
@@ -1641,7 +1651,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const field = e.field as SpanField;
     const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
     commitSpans(it, field, styleSpans(spansOf(it, field), lo, hi,
-      { b: false, i: false, u: false, s: false, c: undefined, f: undefined, px: undefined }));
+      { b: false, i: false, u: false, s: false, m: false, c: undefined, h: undefined, f: undefined, px: undefined }));
     this.dirty();
   }
 
@@ -1724,7 +1734,11 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private editKey(e: KeyboardEvent): boolean {
     const k = e.key;
     const ed = this.editing!;
-    if (k === "Escape") { this.commitEdit(); return true; }
+    if (k === "Escape") {
+      if (this.fmtPopKind) { this.fmtPopKind = null; this.framePending = true; return true; }
+      this.commitEdit();
+      return true;
+    }
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl) {
       switch (k.toLowerCase()) {
@@ -1756,6 +1770,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         case "b": this.applyMark("b"); return true;
         case "i": this.applyMark("i"); return true;
         case "u": this.applyMark("u"); return true;
+        case "e": this.applyMark("m"); return true;
         case "s": if (e.shiftKey) this.applyMark("s"); return true;
         case "\\": this.clearFormat(); return true;
         case "z": this.commitEdit(); this.undo(); return true;
@@ -2680,7 +2695,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.drawToolbar(pt, t);
       this.drawZoomIsland(pt, t);
       this.drawPropsPanel(pt, t);
-      this.drawFmtBar(pt, t);
+      this.drawFmtBar(t);
       this.drawPalettePop(t);
       this.drawLinkBadges(t);
       if (this.editing?.field === "link") this.drawLinkEditor(pt, t);
@@ -2909,19 +2924,18 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       case "i": this.applyMark("i"); return;
       case "u": this.applyMark("u"); return;
       case "s": this.applyMark("s"); return;
+      case "m": this.applyMark("m"); return;
       case "clear": this.clearFormat(); return;
-      case "color": case "font": case "size":
-        this.fmtPopKind = this.fmtPopKind === id ? null : id;
+      case "color": case "highlight": case "font": case "size":
+        this.fmtPopKind = this.fmtPopKind === id ? null : id as FmtPopKind;
         this.framePending = true;
         return;
     }
   }
 
-  /** Mini toolbar above an in-text selection (doc-editor style): B I U S,
-   *  color/font/size popovers, clear. Only while editing a span field with a
-   *  real (non-collapsed) selection. */
-  private drawFmtBar(pt: WbPainter, t: ReturnType<typeof tokens>): void {
-    const p = this.pass;
+  /** Mini toolbar above an in-text selection — same glyphs, palette grid,
+   *  and marks as the doc editor, plus the diagram's font/size controls. */
+  private drawFmtBar(t: ReturnType<typeof tokens>): void {
     this.fmtBar = null;
     this.fmtBtns = [];
     this.fmtPop = null;
@@ -2942,122 +2956,96 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const sy0 = this.w2sY(startWY + line.y);
     const spans = this.editSpans();
 
-    const BTNS: { id: string; on: boolean }[] = [
-      { id: "b", on: rangeAllHave(spans, lo, hi, s => !!s.b) },
-      { id: "i", on: rangeAllHave(spans, lo, hi, s => !!s.i) },
-      { id: "u", on: rangeAllHave(spans, lo, hi, s => !!s.u) },
-      { id: "s", on: rangeAllHave(spans, lo, hi, s => !!s.s) },
-      { id: "color", on: false },
-      { id: "font", on: false },
-      { id: "size", on: false },
-      { id: "clear", on: false },
+    const curC = rangeAttr(spans, lo, hi, s => s.c);
+    const curH = rangeAttr(spans, lo, hi, s => s.h);
+    const curPx = rangeAttr(spans, lo, hi, s => s.px);
+    const sizeLabel = typeof curPx === "number" ? String(Math.round(curPx))
+      : curPx === "mixed" ? "±" : String(Math.round(wbFontSize(it)));
+    const colorTone = curC === "mixed" ? hex(t.accent)
+      : typeof curC === "number" ? INLINE_TEXT_COLORS[curC % INLINE_TEXT_COLORS.length]!
+        : hex(t.text);
+    const hiTone = curH === "mixed" ? withAlpha(hex(t.accent), 0.32)
+      : typeof curH === "number" ? INLINE_HIGHLIGHT_COLORS[curH % INLINE_HIGHLIGHT_COLORS.length]!
+        : INLINE_HIGHLIGHT_COLORS[0]!;
+
+    const BTNS: FormatButtonSpec[] = [
+      { id: "b", kind: "bold", w: 30, active: rangeAllHave(spans, lo, hi, s => !!s.b) },
+      { id: "i", kind: "italic", w: 28, active: rangeAllHave(spans, lo, hi, s => !!s.i) },
+      { id: "u", kind: "underline", w: 30, active: rangeAllHave(spans, lo, hi, s => !!s.u) },
+      { id: "s", kind: "strike", w: 30, active: rangeAllHave(spans, lo, hi, s => !!s.s) },
+      { id: "m", kind: "code", w: 36, active: rangeAllHave(spans, lo, hi, s => !!s.m) },
+      { id: "color", kind: "color", w: 30, tone: colorTone,
+        active: typeof curC === "number" || this.fmtPopKind === "color" },
+      { id: "highlight", kind: "highlight", w: 30, tone: hiTone,
+        active: typeof curH === "number" || this.fmtPopKind === "highlight" },
+      { id: "font", kind: "font", w: 32, active: this.fmtPopKind === "font" },
+      { id: "size", kind: "size", w: 32, label: sizeLabel, active: this.fmtPopKind === "size" },
+      { id: "clear", kind: "clear", w: 28 },
     ];
-    const bw = 27, bh = 26, pad = 4;
-    const w = pad * 2 + BTNS.length * (bw + 2) - 2;
-    const h = pad * 2 + bh;
+    const w = formatBarWidth(BTNS);
+    const h = 32;
     const x = Math.max(this.rect.x + 6, Math.min(this.rect.x + this.rect.w - w - 6, sx0 - w / 2));
     const y = Math.max(this.rect.y + 54, Math.min(sy0 - h - 10, this.rect.y + this.rect.h - h - 6));
-    this.island(x, y, w, h, t);
-    this.fmtBar = { x, y, w, h };
-
-    const glyph = (r: UiRect, face: string, size: number, str: string, c: Rgba) => {
-      const tw = pt.advance(face, size, str);
-      pt.text(r.x + (r.w - tw) / 2, r.y + (r.h - size) / 2 - 1, face, size, str, c);
-      return tw;
+    const theme: FormatBarTheme = {
+      bg: hex(t.bgElev),
+      border: hex(t.line),
+      text: hex(t.text),
+      muted: hex(t.textDim),
+      activeBg: withAlpha(hex(t.sel), 0.35),
     };
-    let cx = x + pad;
-    BTNS.forEach(b => {
-      const r: UiRect = { x: cx, y: y + pad, w: bw, h: bh };
-      this.fmtBtns.push({ id: b.id, r });
-      const active = b.on || this.fmtPopKind === b.id;
-      if (active) p.roundedRect(r.x, r.y, r.w, r.h, 5, hex(t.accentSoft));
-      const c = hex(active ? t.accentText : t.textDim);
-      switch (b.id) {
-        case "b": glyph(r, "inter:700:normal", 13, "B", c); break;
-        case "i": glyph(r, "inter:400:italic", 13, "I", c); break;
-        case "u": {
-          const tw = glyph(r, "inter:400:normal", 13, "U", c);
-          p.rect(r.x + (r.w - tw) / 2, r.y + 19.5, tw, 1.2, c);
-          break;
-        }
-        case "s": {
-          const tw = glyph(r, "inter:400:normal", 13, "S", c);
-          p.rect(r.x + (r.w - tw) / 2, r.y + 12.5, tw, 1.2, c);
-          break;
-        }
-        case "color": {
-          glyph(r, "inter:700:normal", 12, "A", c);
-          const curC = rangeAttr(spans, lo, hi, s => s.c);
-          const bar = typeof curC === "number" ? STROKE_COLORS[curC % STROKE_COLORS.length]! : hex(t.accent);
-          p.roundedRect(r.x + 4, r.y + r.h - 5, r.w - 8, 2.5, 1.25, bar);
-          break;
-        }
-        case "font": glyph(r, "inter:400:normal", 12, "Aa", c); break;
-        case "size": {
-          const curPx = rangeAttr(spans, lo, hi, s => s.px);
-          const label = typeof curPx === "number" ? String(Math.round(curPx))
-            : curPx === "mixed" ? "±" : String(Math.round(wbFontSize(it)));
-          glyph(r, "inter:500:normal", 10, label, c);
-          break;
-        }
-        case "clear": glyph(r, "inter:400:normal", 14, "×", c); break;
-      }
-      cx += bw + 2;
+    const bar = renderFormatBar({
+      pass: this.pass, cache: this.cache, atlas: this.atlas,
+      x, y, buttons: BTNS, theme, shadow: true,
     });
+    this.fmtBar = bar.rect;
+    this.fmtBtns = bar.buttons;
 
-    // Popover row under the open button.
     if (!this.fmtPopKind) return;
     const kind = this.fmtPopKind;
     const anchor = this.fmtBtns.find(b => b.id === kind)?.r;
     if (!anchor) { this.fmtPopKind = null; return; }
-    const defs: { v: number | WbFont | undefined }[] =
-      kind === "color" ? [undefined, ...BASE_SWATCHES]
-        .map(v => ({ v: v as number | undefined }))
-      : kind === "font" ? [undefined, "hand", "inter", "mono"]
-        .map(v => ({ v: v as WbFont | undefined }))
-      : [undefined, ...FONT_SIZES].map(v => ({ v: v as number | undefined }));
-    const cw = 30, chh = 24, cpad = 4;
-    const pw = cpad * 2 + defs.length * (cw + 2) - 2;
-    const px = Math.max(this.rect.x + 6, Math.min(this.rect.x + this.rect.w - pw - 6, anchor.x + anchor.w / 2 - pw / 2));
-    const py = y + h + 4;
-    const cur = kind === "color" ? rangeAttr(spans, lo, hi, s => s.c)
-      : kind === "font" ? rangeAttr(spans, lo, hi, s => s.f)
-      : rangeAttr(spans, lo, hi, s => s.px);
-    this.island(px, py, pw, cpad * 2 + chh, t);
-    const pop = { kind, rect: { x: px, y: py, w: pw, h: cpad * 2 + chh },
-      cells: [] as { v: number | WbFont | undefined; r: UiRect }[] };
-    this.fmtPop = pop;
-    let bx = px + cpad;
-    defs.forEach(d => {
-      const r: UiRect = { x: bx, y: py + cpad, w: cw, h: chh };
-      pop.cells.push({ v: d.v, r });
-      const on = d.v === cur || (d.v === undefined && cur === undefined);
-      if (on) p.roundedRect(r.x, r.y, r.w, r.h, 5, hex(t.accentSoft));
-      const c = hex(on ? t.accentText : t.textDim);
-      if (kind === "color") {
-        if (d.v === undefined) {
-          // Inherit — "auto" as a crossed swatch.
-          p.roundedRect(r.x + 7, r.y + 5, 16, 14, 7, [1, 1, 1, 0.10]);
-          p.capsule(r.x + 8, r.y + 18, r.x + 22, r.y + 6, 0.9, hex(t.danger));
-        } else {
-          p.roundedRect(r.x + 7, r.y + 5, 16, 14, 7, STROKE_COLORS[d.v as number]!);
-        }
-      } else if (kind === "font") {
-        if (d.v === undefined) {
-          const tw = pt.advance("inter:400:normal", 10, "auto");
-          pt.text(r.x + (r.w - tw) / 2, r.y + 7, "inter:400:normal", 10, "auto", c);
-        } else {
-          const face = faceFor(d.v as string);
-          const tw = pt.advance(face, 12, "Aa");
-          pt.text(r.x + (r.w - tw) / 2, r.y + 6, face, 12, "Aa", c);
-        }
-      } else {
-        const label = d.v === undefined ? "auto" : String(d.v);
-        const tw = pt.advance("inter:400:normal", 9, label);
-        pt.text(r.x + (r.w - tw) / 2, r.y + 8, "inter:400:normal", 9, label, c);
-      }
-      bx += cw + 2;
+
+    if (kind === "color" || kind === "highlight") {
+      const palette = kind === "color" ? INLINE_TEXT_COLORS : INLINE_HIGHLIGHT_COLORS;
+      const cur = kind === "color" ? curC : curH;
+      const pop = renderTonePopover<number>({
+        pass: this.pass,
+        choices: [{ value: undefined }, ...palette.map((color, value) => ({ value, color }))],
+        current: typeof cur === "number" ? cur : undefined,
+        mixed: cur === "mixed",
+        anchorX: anchor.x, anchorW: anchor.w,
+        bar: bar.rect, bounds: this.rect, theme,
+      });
+      this.fmtPop = { kind, rect: pop.rect,
+        cells: pop.cells.map(c => ({ v: c.value, r: c.r })) };
+      return;
+    }
+
+    const cur = kind === "font" ? rangeAttr(spans, lo, hi, s => s.f) : curPx;
+    const choices = kind === "font"
+      ? [
+        { value: undefined as FmtValue, label: "auto", face: "inter:400:normal", size: 9 },
+        ...(["hand", "inter", "mono"] as WbFont[]).map(vf => ({
+          value: vf as FmtValue, label: "Aa", face: faceFor(vf), size: 12,
+        })),
+      ]
+      : [
+        { value: undefined as FmtValue, label: "auto", face: "inter:400:normal", size: 9 },
+        ...FONT_SIZES.map(v => ({
+          value: v as FmtValue, label: String(v), face: "inter:400:normal", size: 9,
+        })),
+      ];
+    const pop = renderChoicePopover<FmtValue>({
+      pass: this.pass, cache: this.cache, atlas: this.atlas,
+      choices,
+      current: cur === "mixed" ? undefined : cur as FmtValue,
+      mixed: cur === "mixed",
+      anchorX: anchor.x, anchorW: anchor.w,
+      bar: bar.rect, bounds: this.rect, theme,
+      cellW: 32, cellH: 24,
     });
+    this.fmtPop = { kind, rect: pop.rect,
+      cells: pop.cells.map(c => ({ v: c.value, r: c.r })) };
   }
 
   // ── export ──────────────────────────────────────────────────────────────────

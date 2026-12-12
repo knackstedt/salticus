@@ -38,7 +38,9 @@ export function stNorm(st: WbSpanStyle | undefined): WbSpanStyle | undefined {
   if (st.i) o.i = true;
   if (st.u) o.u = true;
   if (st.s) o.s = true;
+  if (st.m) o.m = true;
   if (typeof st.c === "number") o.c = st.c;
+  if (typeof st.h === "number") o.h = st.h;
   if (st.f) o.f = st.f;
   if (typeof st.px === "number" && st.px > 0) o.px = st.px;
   return Object.keys(o).length ? o : undefined;
@@ -48,7 +50,7 @@ export function stEq(a: WbSpanStyle | undefined, b: WbSpanStyle | undefined): bo
   const A = stNorm(a), B = stNorm(b);
   if (!A || !B) return A === B;
   return A.b === B.b && A.i === B.i && A.u === B.u && A.s === B.s &&
-    A.c === B.c && A.f === B.f && A.px === B.px;
+    A.m === B.m && A.c === B.c && A.h === B.h && A.f === B.f && A.px === B.px;
 }
 
 /** Drop empty spans and coalesce adjacent spans with equal styles. */
@@ -218,20 +220,25 @@ export interface ResolvedStyle {
   ital: boolean;
   /** Font size, world px. */
   px: number;
-  /** Palette color override (undefined = item stroke color). */
+  /** Inline-text palette color override (undefined = inherit). */
   c?: number;
+  /** Inline-highlight palette override. */
+  h?: number;
   u: boolean;
   s: boolean;
+  /** Inline code chip — forces the mono face. */
+  code: boolean;
   /** Run-cache face key. */
   face: string;
 }
 
 export function resolveStyle(it: WbItem, st: WbSpanStyle | undefined): ResolvedStyle {
-  const font = st?.f ?? it.font ?? (it.kind === "sticky" ? "inter" : "hand");
+  const font = st?.m ? "mono" : st?.f ?? it.font ?? (it.kind === "sticky" ? "inter" : "hand");
   const ital = !!st?.i;
   const weight = st?.b ? 700 : 400;
   const px = Math.max(4, st?.px ?? wbFontSize(it));
-  return { font, weight, ital, px, c: st?.c, u: !!st?.u, s: !!st?.s, face: faceFor(font, weight, ital) };
+  return { font, weight, ital, px, c: st?.c, h: st?.h, u: !!st?.u, s: !!st?.s,
+    code: !!st?.m, face: faceFor(font, weight, ital) };
 }
 
 // ── layout ────────────────────────────────────────────────────────────────────

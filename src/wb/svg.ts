@@ -14,6 +14,7 @@ import {
   type Frame, type MeasureFn,
 } from "./geometry";
 import { STROKE_COLORS, FILL_COLORS, STICKY_COLORS, mdParseLine, mdWrapLine } from "./draw";
+import { INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS } from "../text/format-toolbar";
 import { richLayout, type SpanField } from "./richtext";
 
 const esc = (s: string) =>
@@ -154,21 +155,31 @@ function textLinesSvg(it: WbItem, f: Frame, measure: MeasureFn): string {
   lay.lines.forEach(l => {
     const wx = isBound ? f.x + f.w / 2 - l.w / 2 : f.x + lay.padX;
     const baseline = wy0 + l.y + l.h * 0.71;
+    const backs: string[] = [];
     let inner = "";
     l.segs.forEach(seg => {
       if (!seg.str) return;
       const st = seg.st;
-      const attrs: string[] = [`x="${n(wx + seg.x)}"`];
+      const x = wx + seg.x;
+      if (st?.m) {
+        backs.push(`<rect x="${n(x - 4)}" y="${n(wy0 + l.y + l.h * 0.1)}" width="${n(seg.w + 8)}" height="${n(l.h * 0.8)}" rx="${n(Math.min(5, l.h * 0.2))}" fill="rgba(127,127,127,0.18)"/>`);
+      }
+      if (typeof st?.h === "number") {
+        const hc = INLINE_HIGHLIGHT_COLORS[st.h % INLINE_HIGHLIGHT_COLORS.length]!;
+        backs.push(`<rect x="${n(x)}" y="${n(wy0 + l.y + l.h * 0.12)}" width="${n(seg.w)}" height="${n(l.h * 0.76)}" fill="${css(hc)}"/>`);
+      }
+      const attrs: string[] = [`x="${n(x)}"`];
       if (st?.b) attrs.push('font-weight="700"');
       if (seg.r.ital) attrs.push('font-style="italic"');
       const deco = [st?.u ? "underline" : "", st?.s ? "line-through" : ""].filter(Boolean).join(" ");
       if (deco) attrs.push(`text-decoration="${deco}"`);
-      if (typeof st?.c === "number") attrs.push(`fill="${css(STROKE_COLORS[st.c % STROKE_COLORS.length]!)}"`);
+      if (typeof st?.c === "number") attrs.push(`fill="${css(INLINE_TEXT_COLORS[st.c % INLINE_TEXT_COLORS.length]!)}"`);
       if (st?.px) attrs.push(`font-size="${n(st.px)}"`);
-      if (st?.f) attrs.push(`font-family="${fontFam(st.f)}"`);
+      if (st?.m) attrs.push(`font-family="${fontFam("mono")}"`);
+      else if (st?.f) attrs.push(`font-family="${fontFam(st.f)}"`);
       inner += `<tspan ${attrs.join(" ")}>${esc(seg.str)}</tspan>`;
     });
-    parts.push(`<text y="${n(baseline)}" font-size="${n(fs)}" fill="${col}">${inner || " "}</text>`);
+    parts.push(`${backs.join("")}<text y="${n(baseline)}" font-size="${n(fs)}" fill="${col}">${inner || " "}</text>`);
   });
   return `<g font-family="${fam}">${parts.join("")}</g>`;
 }

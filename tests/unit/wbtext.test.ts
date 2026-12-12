@@ -5,7 +5,7 @@
 
 import { describe, expect, test } from "bun:test";
 import {
-  faceFor, normalizeWbItem, wbFontSize, type WbItem, type WbSpan, type WbSpanStyle,
+  faceFor, normalizeWbContent, normalizeWbItem, wbFontSize, type WbItem, type WbSpan, type WbSpanStyle,
 } from "../../src/wb/model";
 import {
   commitSpans, insertSpans, insertSpansAt, lineAtY, lineBaseX, lineForOff,
@@ -48,6 +48,9 @@ describe("span ops", () => {
     expect(stEq({ b: true }, { b: true, i: false })).toBe(true);
     expect(stEq(undefined, {})).toBe(true);
     expect(stEq({ c: 1 }, { c: 2 })).toBe(false);
+    expect(stNorm({ m: true, h: 4 })).toEqual({ m: true, h: 4 });
+    expect(stEq({ m: true }, { m: true, h: undefined })).toBe(true);
+    expect(stEq({ h: 1 }, { h: 2 })).toBe(false);
   });
 
   test("styleAt picks the left span at boundaries", () => {
@@ -202,6 +205,34 @@ describe("normalizeWbItem spans", () => {
     expect(it.boundSpans).toEqual([S("a", { s: true }), S("b")]);
     expect(normalizeWbItem(JSON.parse(JSON.stringify(it)) as WbItem).boundSpans)
       .toEqual(it.boundSpans);
+  });
+
+  test("v2 span colors migrate to the shared inline palette", () => {
+    const wb = normalizeWbContent({
+      v: 2,
+      cam: { x: 0, y: 0, zoom: 1 },
+      items: [{
+        kind: "text", x: 0, y: 0, w: 10, h: 10, color: 0, fill: -1,
+        text: "ab", spans: [{ text: "a", st: { c: 1, m: true, h: 7 } }, { text: "b", st: { c: 26 } }],
+      }],
+    });
+    expect(wb.v).toBe(3);
+    expect(wb.items[0]!.spans).toEqual([
+      S("a", { c: 6, m: true, h: 7 }),
+      S("b", { c: 28 }),
+    ]);
+  });
+
+  test("v3 span colors are already inline-palette indexes", () => {
+    const wb = normalizeWbContent({
+      v: 3,
+      cam: { x: 0, y: 0, zoom: 1 },
+      items: [{
+        kind: "text", x: 0, y: 0, w: 10, h: 10, color: 0, fill: -1,
+        text: "a", spans: [{ text: "a", st: { c: 1 } }],
+      }],
+    });
+    expect(wb.items[0]!.spans).toEqual([S("a", { c: 1 })]);
   });
 });
 
@@ -393,6 +424,16 @@ describe("style resolution", () => {
     expect(b!.r.face).toBe("inter:400:normal");
     expect(b!.r.px).toBe(28);
     expect(b!.r.c).toBeUndefined();
+  });
+
+  test("inline code forces mono and carries highlight", () => {
+    const it = item("text", { text: "ab", font: "hand" });
+    it.spans = [S("ab", { m: true, h: 12, f: "inter" })];
+    const seg = richLayout(it, "text", M).lines[0]!.segs[0]!;
+    expect(seg.r.code).toBe(true);
+    expect(seg.r.font).toBe("mono");
+    expect(seg.r.face).toBe("jetbrains:400:normal");
+    expect(seg.r.h).toBe(12);
   });
 
   test("hand font italic resolves the Shantell italic face", () => {

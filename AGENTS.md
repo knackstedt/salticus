@@ -65,6 +65,10 @@
   `-20`: chrome hit-tests and swallows a release over the sidebar/topbar
   before priority `50+` handlers, which otherwise leaves text/object drags
   stuck following the cursor.
+- Html-ui `scrollTo` mutations do not emit a followup scroll event; code
+  that caches node rects must adjust/invalidate that cache itself. Wheel
+  scrolling does emit scroll events. Chrome rows/cards that can be dragged
+  need `user-select: none` or the drag gesture selects their label text.
 - The native clipboard (arboard) only reaches the X11 selection; on
   Wayland sessions without X11↔Wayland bridging, copies in Wayland apps
   are invisible to it. `src/app/clipboard.ts` mirrors writes to both

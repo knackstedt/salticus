@@ -232,6 +232,7 @@ await check("whiteboard rich text", async () => {
   await key("ArrowRight", { ctrlKey: true }); // → start of "styled"
   await key("End", { shiftKey: true });       // select "styled"
   await key("i", { ctrlKey: true });
+  await key("e", { ctrlKey: true });           // inline code shares the doc-editor shortcut
   await key("End");                            // collapse at end
   await key("u", { ctrlKey: true });           // pending underline
   await mcp("wb_type_text", { text: " u" });
@@ -244,6 +245,7 @@ await check("whiteboard rich text", async () => {
   const tailU = spans.find(s => s.text === " u");
   assert(allBold, `all bold ${JSON.stringify(spans)}`);
   assert(styledItalic?.st?.i === true, `"styled" italic ${JSON.stringify(spans)}`);
+  assert(styledItalic?.st?.m === true, `"styled" inline-code ${JSON.stringify(spans)}`);
   assert(tailU?.st?.u === true, `pending-underline typed span ${JSON.stringify(spans)}`);
   await key("Escape");
   // Bound text: eraser cleared the board, so draw a fresh rect first.

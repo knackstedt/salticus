@@ -185,6 +185,128 @@ export function toggleExpanded(id: string): void {
   store.setState({ pages: { ...s.pages, [id]: { ...p, expanded: !p.expanded } } });
 }
 
+type State = ReturnType<typeof store.getState>;
+
+function orderedIds(s: State, parentId: string | null): string[] {
+  return parentId === null ? s.rootOrder : (s.pages[parentId]?.children ?? []);
+}
+
+function sameIds(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((id, i) => id === b[i]);
+}
+
+function parentChainIncludes(pages: State["pages"], pageId: string, ancestorId: string): boolean {
+  let cur = pages[pageId]?.parentId ?? null;
+  for (let guard = 0; cur && guard < 512; guard++) {
+    if (cur === ancestorId) return true;
+    cur = pages[cur]?.parentId ?? null;
+  }
+  return false;
+}
+
+export function canReorderPage(id: string, targetId: string): boolean {
+  const s = store.getState();
+  const page = s.pages[id];
+  const target = s.pages[targetId];
+  if (!page || !target || page.deleted || target.deleted || id === targetId) return false;
+  return target.parentId === null || (target.parentId !== id && !parentChainIncludes(s.pages, target.parentId, id));
+}
+
+function movePageToIndex(id: string, parentId: string | null, index: number): boolean {
+  const s = store.getState();
+  const page = s.pages[id];
+  if (!page || page.deleted) return false;
+  if (parentId !== null) {
+    const parent = s.pages[parentId];
+    if (!parent || parent.deleted || parentId === id || parentChainIncludes(s.pages, parentId, id)) return false;
+  }
+  const sourceParentId = page.parentId;
+  const sameList = sourceParentId === parentId;
+  const sourceBefore = orderedIds(s, sourceParentId);
+  const destBefore = sameList ? sourceBefore : orderedIds(s, parentId);
+  const sourceAfter = sourceBefore.filter((x) => x !== id);
+  const destBase = sameList ? sourceAfter : destBefore.filter((x) => x !== id);
+  const at = Math.max(0, Math.min(index, destBase.length));
+  const destAfter = [...destBase];
+  destAfter.splice(at, 0, id);
+  const changed = sameList
+    ? !sameIds(sourceBefore, destAfter)
+    : !sameIds(sourceBefore, sourceAfter) || !sameIds(destBefore, destAfter);
+  if (!changed) return false;
+
+  const pages = { ...s.pages };
+  let rootOrder = s.rootOrder;
+  const writeList = (listParent: string | null, ids: string[]) => {
+    if (listParent === null) rootOrder = [...ids];
+    else {
+      const parent = pages[listParent];
+      if (parent) pages[listParent] = { ...parent, children: [...ids] };
+    }
+  };
+  if (sameList) writeList(sourceParentId, destAfter);
+  else {
+    writeList(sourceParentId, sourceAfter);
+    writeList(parentId, destAfter);
+  }
+  pages[id] = { ...page, parentId, updatedAt: Date.now() };
+  store.setState({ pages, rootOrder });
+  return true;
+}
+
+let reorderUndoTimer: ReturnType<typeof setTimeout> | null = null;
+let reorderUndoToken = 0;
+
+function clearReorderUndo(): void {
+  if (reorderUndoTimer) {
+    clearTimeout(reorderUndoTimer);
+    reorderUndoTimer = null;
+  }
+  if (store.getState().reorderUndo) store.setState({ reorderUndo: null });
+}
+
+function offerReorderUndo(pageId: string, parentId: string | null, index: number): void {
+  if (reorderUndoTimer) clearTimeout(reorderUndoTimer);
+  const token = ++reorderUndoToken;
+  store.setState({ reorderUndo: { token, pageId, parentId, index } });
+  reorderUndoTimer = setTimeout(() => {
+    reorderUndoTimer = null;
+    const undo = store.getState().reorderUndo;
+    if (undo?.token === token) store.setState({ reorderUndo: null });
+  }, 5000);
+  (reorderUndoTimer as unknown as { unref?: () => void }).unref?.();
+}
+
+export function reorderPage(id: string, targetId: string, position: "before" | "after"): boolean {
+  if (!canReorderPage(id, targetId)) return false;
+  const s = store.getState();
+  const page = s.pages[id]!;
+  const target = s.pages[targetId]!;
+  const sourceParentId = page.parentId;
+  const sourceBefore = orderedIds(s, sourceParentId);
+  const sourceIndex = sourceBefore.indexOf(id);
+  if (sourceIndex < 0) return false;
+  const sameList = sourceParentId === target.parentId;
+  const sourceAfter = sourceBefore.filter((x) => x !== id);
+  const destBase = sameList ? sourceAfter : orderedIds(s, target.parentId).filter((x) => x !== id);
+  const targetIndex = destBase.indexOf(targetId);
+  if (targetIndex < 0) return false;
+  const insertIndex = targetIndex + (position === "after" ? 1 : 0);
+  if (!movePageToIndex(id, target.parentId, insertIndex)) return false;
+  offerReorderUndo(id, sourceParentId, sourceIndex);
+  return true;
+}
+
+export function undoPageReorder(): void {
+  const undo = store.getState().reorderUndo;
+  if (!undo) return;
+  if (reorderUndoTimer) {
+    clearTimeout(reorderUndoTimer);
+    reorderUndoTimer = null;
+  }
+  movePageToIndex(undo.pageId, undo.parentId, undo.index);
+  clearReorderUndo();
+}
+
 export function closeTab(id: string): void {
   const s = store.getState();
   const tabs = s.openTabs.filter((t) => t !== id);

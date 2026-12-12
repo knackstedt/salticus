@@ -14,12 +14,12 @@ import type { HtmlUiContext, OsrDomEvent, UiPanelHandle } from "@downdraft/engin
 import type { AppContext } from "@downdraft/engine/app/main";
 import { createLogger } from "@downdraft/engine/util/logger";
 import { store, type PageType } from "../app/store";
-import { activatePage, closeAllTabs, closeOtherTabs, closeTab, createPage, deletePage, destroyPage, duplicatePage, openPage, renamePage, restorePage, toggleExpanded, toggleFavorite } from "../app/actions";
+import { activatePage, canReorderPage, closeAllTabs, closeOtherTabs, closeTab, createPage, deletePage, destroyPage, duplicatePage, openPage, renamePage, reorderPage, restorePage, toggleExpanded, toggleFavorite, undoPageReorder } from "../app/actions";
 import { serveThumbs, setThumbUi } from "../app/thumbnails";
 import { clipboardSet } from "../app/clipboard";
 import { chromeCss, tokens, type ThemeTokens } from "../app/theme";
 import { iconBytes } from "./icons";
-import { configureTitleFit, ctxMenuMarkup, disposeTitleFit, sidebarMarkup, topbarMarkup, type CtxMenuKind } from "./shell-markup";
+import { configureTitleFit, ctxMenuMarkup, disposeTitleFit, sidebarMarkup, topbarMarkup, visibleTreePageIds, type CtxMenuKind } from "./shell-markup";
 
 const log = createLogger();
 
@@ -129,6 +129,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
         w: w - s.sidebarWidth * d, h: h - s.topbarHeight * d,
       },
     });
+    refreshNavRects(false);
   }
 
   // ── Page/tab context menu + inline rename ─────────────────────────────
@@ -156,7 +157,16 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   store.setState({
     uiState: () => {
       const s = store.getState();
-      return { renamingId: s.renamingId, renamingDraft: s.renamingDraft, ctxMenuOpen: menuOpen };
+      return {
+        renamingId: s.renamingId,
+        renamingDraft: s.renamingDraft,
+        ctxMenuOpen: menuOpen,
+        navRows: navRectOrder.map((id) => ({ id, rect: navRects.get(id) ?? null })),
+        navScrollRect,
+        navUndoRect,
+        navDrag: navDrag ? { id: navDrag.id, active: navDrag.active, drop: navDrag.drop } : null,
+        reorderUndo: s.reorderUndo,
+      };
     },
   });
 
@@ -189,6 +199,251 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     renamePage(renamingId, renamingDraft.trim());
   };
 
+  type NavDrop = { targetId: string; position: "before" | "after" };
+  type NavRect = { x: number; y: number; w: number; h: number };
+  interface NavDrag {
+    id: string;
+    startX: number;
+    startY: number;
+    active: boolean;
+    drop: NavDrop | null;
+    rowRect: NavRect | null;
+    grabDX: number;
+    grabDY: number;
+    lastX: number;
+    lastY: number;
+  }
+
+  let navDrag: NavDrag | null = null;
+  let suppressNavClick = false;
+  const navRects = new Map<string, NavRect>();
+  let navRectOrder: string[] = [];
+  let navScrollRect: NavRect | null = null;
+  let navUndoRect: NavRect | null = null;
+  let navScrollTop = 0;
+  let navRectsToken = 0;
+  let navAutoScrollTimer: ReturnType<typeof setInterval> | null = null;
+  let navAutoScrollSpeed = 0;
+  let navRerenderPending = false;
+
+  const navRowSelector = (id: string) => `[data-nav-id="${id}"]`;
+
+  function refreshNavRects(resetScroll = true): void {
+    const token = ++navRectsToken;
+    const expected = visibleTreePageIds(store.getState());
+    void (async () => {
+      const nodes = await sidebar.queryAll("[data-nav-id]");
+      const [rects, scrollRect, undoRect] = await Promise.all([
+        sidebar.getRects(nodes),
+        sidebar.getRect("[data-nav-scroll]"),
+        sidebar.getRect(".sc-undo"),
+      ]);
+      if (token !== navRectsToken) return;
+      navRects.clear();
+      navScrollRect = scrollRect;
+      navUndoRect = undoRect;
+      if (resetScroll) navScrollTop = 0;
+      navRectOrder = nodes.length === expected.length ? expected : [];
+      if (nodes.length === expected.length) {
+        for (let i = 0; i < nodes.length; i++) {
+          const r = rects[i];
+          if (r) navRects.set(expected[i]!, r);
+        }
+      }
+    })().catch(() => {});
+  }
+
+  function navDropAt(x: number, y: number, dragId: string): NavDrop | null {
+    if (navScrollRect) {
+      const r = navScrollRect;
+      if (x < r.x - 2 || x > r.x + r.w + 2 || y < r.y - 2 || y > r.y + r.h + 2) return null;
+    }
+    const rows = navRows();
+    if (!rows.length) return null;
+    let hit: NavDrop | null = null;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (y >= row.r.y - 1 && y <= row.r.y + row.r.h + 1) {
+        hit = { targetId: row.id, position: y < row.r.y + row.r.h / 2 ? "before" : "after" };
+        break;
+      }
+    }
+    if (!hit) {
+      const first = rows[0]!;
+      const last = rows[rows.length - 1]!;
+      if (y < first.r.y && first.r.y - y < 24) hit = { targetId: first.id, position: "before" };
+      else if (y > last.r.y + last.r.h && y - (last.r.y + last.r.h) < 48) hit = { targetId: last.id, position: "after" };
+    }
+    if (!hit || hit.targetId === dragId || !canReorderPage(dragId, hit.targetId)) return null;
+    return hit;
+  }
+
+  function navRows(): Array<{ id: string; r: NavRect }> {
+    return navRectOrder
+      .map((id) => ({ id, r: navRects.get(id) }))
+      .filter((row): row is { id: string; r: NavRect } => !!row.r);
+  }
+
+  function stopNavAutoScroll(): void {
+    navAutoScrollSpeed = 0;
+    if (navAutoScrollTimer) {
+      clearInterval(navAutoScrollTimer);
+      navAutoScrollTimer = null;
+    }
+  }
+
+  function navAutoScrollStep(): void {
+    if (!navDrag?.active || navAutoScrollSpeed === 0 || !navScrollRect) {
+      stopNavAutoScroll();
+      return;
+    }
+    const rows = navRows();
+    if (!rows.length) {
+      stopNavAutoScroll();
+      return;
+    }
+    const first = rows[0]!.r;
+    const last = rows[rows.length - 1]!.r;
+    const contentH = last.y + last.h - first.y;
+    const maxScroll = Math.max(0, contentH - navScrollRect.h);
+    const next = Math.max(0, Math.min(maxScroll, navScrollTop + navAutoScrollSpeed));
+    const dy = next - navScrollTop;
+    if (dy === 0) return;
+    sidebar.scrollTo("[data-nav-scroll]", 0, next, false);
+    navScrollTop = next;
+    navRects.forEach((r) => { r.y -= dy; });
+    setNavDrop(navDropAt(navDrag.lastX, navDrag.lastY, navDrag.id));
+  }
+
+  function updateNavAutoScroll(x: number, y: number): void {
+    navAutoScrollSpeed = 0;
+    if (navScrollRect && navDrag?.active) {
+      const r = navScrollRect;
+      const zone = 28;
+      if (x >= r.x && x <= r.x + r.w) {
+        if (y >= r.y && y < r.y + zone) navAutoScrollSpeed = -Math.max(4, Math.ceil(((r.y + zone - y) / zone) * 10));
+        else if (y <= r.y + r.h && y > r.y + r.h - zone) navAutoScrollSpeed = Math.max(4, Math.ceil(((y - (r.y + r.h - zone)) / zone) * 10));
+      }
+    }
+    if (navAutoScrollSpeed !== 0 && !navAutoScrollTimer) {
+      navAutoScrollTimer = setInterval(navAutoScrollStep, 32);
+      (navAutoScrollTimer as unknown as { unref?: () => void }).unref?.();
+    } else if (navAutoScrollSpeed === 0 && navAutoScrollTimer) {
+      stopNavAutoScroll();
+    }
+  }
+
+  function setNavDrop(drop: NavDrop | null): void {
+    if (!navDrag) return;
+    const prev = navDrag.drop;
+    if (prev?.targetId === drop?.targetId && prev?.position === drop?.position) return;
+    if (prev) sidebar.removeAttr(navRowSelector(prev.targetId), "data-drop");
+    navDrag.drop = drop;
+    if (drop) sidebar.setAttr(navRowSelector(drop.targetId), "data-drop", drop.position);
+  }
+
+  function updateNavSprite(x: number, y: number): void {
+    if (!navDrag?.active || !navDrag.rowRect) return;
+    sidebar.setSprite({
+      src: { ...navDrag.rowRect },
+      at: { x: x - navDrag.grabDX, y: y - navDrag.grabDY },
+      modulate: [1, 1, 1, 0.88],
+    });
+  }
+
+  function activateNavDrag(x: number, y: number): void {
+    const d = navDrag;
+    if (!d || d.active) return;
+    d.active = true;
+    sidebar.setAttr(navRowSelector(d.id), "data-dragging", "true");
+    void sidebar.getRect(navRowSelector(d.id)).then((rect) => {
+      if (!navDrag || navDrag.id !== d.id || !navDrag.active || !rect) return;
+      navDrag.rowRect = rect;
+      navDrag.grabDX = d.startX - rect.x;
+      navDrag.grabDY = d.startY - rect.y;
+      updateNavSprite(x, y);
+    }).catch(() => {});
+  }
+
+  function clearNavDragVisuals(): void {
+    stopNavAutoScroll();
+    if (!navDrag) return;
+    if (navDrag.drop) sidebar.removeAttr(navRowSelector(navDrag.drop.targetId), "data-drop");
+    if (navDrag.active) sidebar.removeAttr(navRowSelector(navDrag.id), "data-dragging");
+    sidebar.setSprite(null);
+  }
+
+  function flushNavRerender(): void {
+    if (!navRerenderPending) return;
+    navRerenderPending = false;
+    rerender();
+  }
+
+  function cancelNavDrag(): void {
+    clearNavDragVisuals();
+    navDrag = null;
+    flushNavRerender();
+  }
+
+  function finishNavDrag(x: number, y: number): void {
+    if (!navDrag) return;
+    const drag = navDrag;
+    const drop = drag.active ? (navDropAt(x, y, drag.id) ?? drag.drop) : null;
+    clearNavDragVisuals();
+    navDrag = null;
+    if (!drag.active) return;
+    suppressNavClick = true;
+    if (drop) reorderPage(drag.id, drop.targetId, drop.position);
+    flushNavRerender();
+  }
+
+  function handleNavEvent(ev: OsrDomEvent): boolean {
+    const s = store.getState();
+    if (ev.t === "scroll" && ev.d?.["nav-scroll"] && typeof ev.st === "number") {
+      const dy = ev.st - navScrollTop;
+      if (dy !== 0) {
+        navRects.forEach((r) => { r.y -= dy; });
+        navScrollTop = ev.st;
+      }
+      return false;
+    }
+    if (ev.t === "mousedown" && ev.b === 0) {
+      suppressNavClick = false;
+      const id = ev.d?.["nav-id"];
+      if (!s.renamingId && s.sidebarView === "pages" && id && ev.d?.action === "open-page" && ev.x !== undefined && ev.y !== undefined) {
+        navDrag = { id, startX: ev.x, startY: ev.y, active: false, drop: null, rowRect: null, grabDX: 0, grabDY: 0, lastX: ev.x, lastY: ev.y };
+      } else if (navDrag) {
+        cancelNavDrag();
+      }
+      return false;
+    }
+    if (!navDrag) return false;
+    if (ev.t === "pointermove" && ev.x !== undefined && ev.y !== undefined) {
+      navDrag.lastX = ev.x;
+      navDrag.lastY = ev.y;
+      if (!navDrag.active) {
+        const dx = ev.x - navDrag.startX;
+        const dy = ev.y - navDrag.startY;
+        if (dx * dx + dy * dy >= 25) activateNavDrag(ev.x, ev.y);
+      }
+      if (navDrag.active) {
+        updateNavSprite(ev.x, ev.y);
+        setNavDrop(navDropAt(ev.x, ev.y, navDrag.id));
+        updateNavAutoScroll(ev.x, ev.y);
+      }
+      return true;
+    }
+    if (ev.t === "mouseup") {
+      finishNavDrag(ev.x ?? navDrag.startX, ev.y ?? navDrag.startY);
+      return true;
+    }
+    if (ev.t === "keydown" && ev.k === "Escape") {
+      cancelNavDrag();
+      return true;
+    }
+    return false;
+  }
+
   const panelEvents = (panel: UiPanelHandle) => (ev: OsrDomEvent) => {
     const s = store.getState();
     if (ev.t === "contextmenu") {
@@ -200,6 +455,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
       }
       return;
     }
+    if (panel === sidebar && handleNavEvent(ev)) return;
     // Pointer activity on chrome drops editor focus — the caret stops
     // blinking while the user interacts with the sidebar/topbar.
     if (ev.t === "mousedown") s.blurEditor?.();
@@ -227,11 +483,16 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   topbar.onEvent(panelEvents(topbar));
 
   function rerender() {
+    if (navDrag) {
+      navRerenderPending = true;
+      return;
+    }
     const s = store.getState();
     const css = pageCss(tokens(s.theme), fontFaces);
     sidebar.setHtml(wrap(css + sidebarMarkup(s), "sidebar"));
     topbar.setHtml(wrap(css + topbarMarkup(s), "topbar"));
     if (s.renamingId) sidebar.focus("[data-rename-input]");
+    refreshNavRects();
   }
 
   // Selective re-render: only when chrome-relevant state changes. The store
@@ -243,7 +504,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     const cur = [
       s.pages, s.rootOrder, s.activePageId, s.openTabs, s.theme, s.saveIndicator,
       s.sidebarView, s.thumbVersion, s.editorAnimations, s.renamingId, s.showBreadcrumb,
-      s.linkCtrlClick,
+      s.linkCtrlClick, s.reorderUndo,
     ];
     if (prevChrome && cur.every((v, i) => v === prevChrome![i])) return;
     prevChrome = cur;
@@ -278,6 +539,10 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     if (d.id) toggleExpanded(d.id);
   });
   ui.onAction("open-page", (d) => {
+    if (suppressNavClick) {
+      suppressNavClick = false;
+      return;
+    }
     // Single click previews — no tab. Double-click (panelEvents) pins.
     if (d.id) activatePage(d.id);
   });
@@ -290,6 +555,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   ui.onAction("fav-page", (d) => {
     if (d.id) toggleFavorite(d.id);
   });
+  ui.onAction("undo-reorder", () => undoPageReorder());
   ui.onAction("restore-page", (d) => {
     if (d.id) restorePage(d.id);
   });
@@ -333,6 +599,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   ui.onAction("ctx-close-all", () => { closeCtxMenu(); closeAllTabs(); });
 
   layout();
+  refreshNavRects();
   return { sidebar, topbar, rerender, layout };
 }
 

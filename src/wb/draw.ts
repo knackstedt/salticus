@@ -10,6 +10,7 @@
 import { fragmentCorners, type GpuTextPass, type Rgba } from "../text/gpu-text";
 import type { RunCache } from "../text/run-cache";
 import { hex, withAlpha } from "../text/color";
+import { INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS } from "../text/format-toolbar";
 import { FALLBACK_FACES } from "../text/fonts";
 import type { TextAtlas, AtlasRegion } from "../text/atlas";
 import type { ThemeTokens } from "../app/theme";
@@ -803,15 +804,31 @@ export class WbPainter {
     if (edit) this.drawCaret(it, lay, edit, startWY, field === "boundText" && it.kind !== "sticky", f);
   }
 
-  /** One laid-out line: styled segs on a shared baseline + underline /
-   *  strikethrough decoration strokes. */
+  /** One laid-out line: styled segs on a shared baseline. Code/highlight
+   *  backing rects paint in a first pass so they always sit under the text. */
   private richLine(l: RichLine, baseW: number, lineTopW: number,
     it: WbItem, color: Rgba): void {
     const z = this.zoom;
     const lineTopS = this.w2sY(lineTopW);
+    const lineH = l.h * z;
+    const itemA = it.opacity ?? 1;
+    l.segs.forEach(seg => {
+      if (!seg.str) return;
+      const x0s = this.w2sX(baseW + seg.x);
+      const w = seg.w * z;
+      if (seg.r.code) {
+        const padX = 4 * z;
+        this.pass.roundedRect(x0s - padX, lineTopS + lineH * 0.1, w + padX * 2, lineH * 0.8,
+          Math.max(1.5, 5 * z), withAlpha(hex(this.t.codeBg), itemA));
+      }
+      if (seg.r.h !== undefined) {
+        const hi = INLINE_HIGHLIGHT_COLORS[seg.r.h % INLINE_HIGHLIGHT_COLORS.length]!;
+        this.pass.rect(x0s, lineTopS + lineH * 0.12, w, lineH * 0.76, withAlpha(hi, itemA));
+      }
+    });
     // Baseline fraction matching the old chunk-top math for uniform lines:
     // bmpTop+0.0875·size then + baselineInBitmap ≈ lineH·0.71.
-    const baselineS = lineTopS + l.h * z * 0.71;
+    const baselineS = lineTopS + lineH * 0.71;
     l.segs.forEach(seg => {
       if (!seg.str) return;
       const sizePx = Math.max(4, seg.r.px * z);
@@ -825,13 +842,15 @@ export class WbPainter {
     });
   }
 
-  /** Per-seg text color — a `c` override pulls the palette swatch; the item
-   *  stroke/fallback color applies otherwise (opacity already folded in for
-   *  bound labels, applied here for free text). */
+  /** Per-seg text color — a `c` override pulls the shared inline-text palette;
+   *  code defaults to theme text like the doc editor, and plain spans inherit
+   *  the item stroke/fallback color. */
   private segColor(seg: RichSeg, it: WbItem, color: Rgba): Rgba {
-    return seg.r.c !== undefined
-      ? withAlpha(STROKE_COLORS[seg.r.c % STROKE_COLORS.length]!, it.opacity ?? 1)
-      : color;
+    if (seg.r.c !== undefined) {
+      return withAlpha(INLINE_TEXT_COLORS[seg.r.c % INLINE_TEXT_COLORS.length]!, it.opacity ?? 1);
+    }
+    if (seg.r.code) return withAlpha(hex(this.t.text), it.opacity ?? 1);
+    return color;
   }
 
   /** Measure a styled face directly (world px) — quantized to the integer

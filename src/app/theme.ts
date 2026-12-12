@@ -89,7 +89,7 @@ body { background: transparent; color: ${t.text}; font-family: 'Inter'; font-siz
 .sc-faint { color: ${t.textFaint}; }
 
 .sc-item { display: flex; align-items: center; gap: 6px; padding: 4px 8px;
-  border-radius: 5px; color: ${t.textDim}; font-size: 13px; position: relative; }
+  border-radius: 5px; color: ${t.textDim}; font-size: 13px; position: relative; user-select: none; }
 .sc-item:hover { background: ${t.bgHover}; color: ${t.text}; }
 .sc-item[data-active="true"] { background: ${t.bgActive}; color: ${t.text}; }
 .sc-item .ic { width: 18px; text-align: center; flex: none; }
@@ -102,6 +102,11 @@ body { background: transparent; color: ${t.text}; font-family: 'Inter'; font-siz
 .sc-item .fav:hover { background: ${t.bgActive}; color: ${t.warn}; }
 .sc-item .fav.add:hover { color: ${t.text}; }
 .sc-item .fav.on { color: ${t.warn}; }
+.sc-item[data-dragging="true"] { opacity: 0.38; }
+.sc-item .drop-line { display: none; position: absolute; left: 5px; right: 5px; height: 2px;
+  border-radius: 1px; background: ${t.accent}; }
+.sc-item[data-drop="before"] .drop-line { display: block; top: -1px; }
+.sc-item[data-drop="after"] .drop-line { display: block; bottom: -1px; }
 .sc-btn[data-active="true"] { background: ${t.bgActive}; color: ${t.text}; }
 
 .sc-section { font-size: 11px; font-weight: 600; color: ${t.textFaint};
@@ -122,9 +127,14 @@ body { background: transparent; color: ${t.text}; font-family: 'Inter'; font-siz
 .sc-tab .x { color: ${t.textFaint}; border-radius: 3px; padding: 0 3px; }
 .sc-tab .x:hover { color: ${t.text}; background: ${t.bgActive}; }
 
-.sc-input { background: ${t.bgHover}; color: ${t.text}; border: 1px solid ${t.line};
+.sc-input { background: ${t.bgHover}; color: ${t.text}; border: 1px solid ${t.line}; user-select: text;
   border-radius: 5px; padding: 5px 9px; font-size: 13px; font-family: 'Inter'; }
 .sc-input:focus { border-color: ${t.accent}; }
+
+.sc-undo { display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 5px 8px; border-radius: 5px; background: ${t.accentSoft}; color: ${t.accentText};
+  font-size: 12px; font-weight: 600; }
+.sc-undo:hover { background: ${t.accent}; color: #fff; }
 
 .sc-divider { height: 1px; background: ${t.lineSoft}; margin: 6px 4px; }
 

@@ -112,6 +112,21 @@ function treeItems(s: AppState, parentId: string | null, depth: number): string 
   return out;
 }
 
+export function visibleTreePageIds(s: AppState): string[] {
+  const out: string[] = [];
+  const walk = (parentId: string | null) => {
+    const ids = parentId === null ? s.rootOrder : (s.pages[parentId]?.children ?? []);
+    for (let i = 0; i < ids.length; i++) {
+      const p = s.pages[ids[i]!];
+      if (!p || p.deleted) continue;
+      out.push(p.id);
+      if (p.children.length > 0 && p.expanded) walk(p.id);
+    }
+  };
+  walk(null);
+  return out;
+}
+
 function pageItem(s: AppState, p: PageMeta, depth: number, inTree = false): string {
   const active = s.activePageId === p.id ? ` data-active="true"` : "";
   const pad = 4 + depth * 14;
@@ -127,8 +142,11 @@ function pageItem(s: AppState, p: PageMeta, depth: number, inTree = false): stri
   const label = renaming
     ? `<input class="sc-input" data-rename-input="1" value="${esc(s.renamingDraft)}" style="flex:1;min-width:0;padding:2px 6px;font-size:12.5px"/>`
     : `<span class="lb" title="${esc(rawTitle)}">${esc(fitTitle(rawTitle, labelWidth))}</span>`;
+  const nav = inTree ? ` data-nav-id="${esc(p.id)}"` : "";
+  const dropLine = inTree ? `<span class="drop-line"></span>` : "";
   return `
-    <div class="sc-item"${active} data-action="open-page" data-id="${esc(p.id)}" data-menu="page" style="padding-left:${pad}px">
+    <div class="sc-item"${active}${nav} data-action="open-page" data-id="${esc(p.id)}" data-menu="page" style="padding-left:${pad}px">
+      ${dropLine}
       ${twist}
       <span class="ic">${typeIcon(p)}</span>
       ${label}
@@ -188,6 +206,9 @@ function settingsView(s: AppState): string {
 }
 
 export function sidebarMarkup(s: AppState): string {
+  const undoHtml = s.reorderUndo
+    ? `<div style="padding:0 8px 6px"><div class="sc-undo" data-action="undo-reorder" title="Undo navigation reorder">${icon("undo", 12)}<span>Undo reorder</span></div></div>`
+    : "";
   const favs = Object.values(s.pages).filter((p) => p.favorite && !p.deleted);
   const favHtml = favs.length > 0
     ? `<div class="sc-section">FAVORITES</div>` + favs.map((p) => pageItem(s, p, 0)).join("")
@@ -204,7 +225,7 @@ export function sidebarMarkup(s: AppState): string {
         <span class="sc-btn" data-action="new-page" data-type="board" title="New board" style="padding:1px 4px">${icon("board", 12)}</span>
         <span class="sc-btn" data-action="new-page" data-type="whiteboard" title="New canvas" style="padding:1px 4px">${icon("canvas", 12)}</span>
       </div>
-      <div class="sc-col" style="gap:1px;padding:0 6px;flex:1;min-height:0;overflow-y:auto">
+      <div class="sc-col" data-nav-scroll="1" style="gap:1px;padding:0 6px;flex:1;min-height:0;overflow-y:auto">
         ${pagesHtml}
       </div>`;
   return `
@@ -218,6 +239,7 @@ export function sidebarMarkup(s: AppState): string {
         <div class="sc-item" data-action="toggle-palette"><span class="ic">${icon("search", 14)}</span><span class="lb">Search</span></div>
       </div>
       ${body}
+      ${undoHtml}
       <div class="sc-divider"></div>
       <div style="padding:0 8px 10px">
         <div class="sc-item"${s.sidebarView === "trash" ? ' data-active="true"' : ""} data-action="sidebar-view" data-view="trash"><span class="ic">${icon("trash", 14)}</span><span class="lb">Trash</span></div>

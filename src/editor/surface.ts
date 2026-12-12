@@ -32,6 +32,10 @@ import { openPageByTitle, pinTab, renamePage } from "../app/actions";
 import { downdraft } from "@downdraft/engine/app/main";
 import { clipboardGetRich, clipboardSet } from "../app/clipboard";
 import { createLogger } from "@downdraft/engine/util/logger";
+import {
+  INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS, formatBarWidth,
+  renderFormatBar, renderTonePopover, type FormatBarTheme, type FormatButtonSpec,
+} from "../text/format-toolbar";
 
 const log = createLogger();
 
@@ -90,61 +94,17 @@ interface SlashState {
 
 // ── Format toolbar ──────────────────────────────────────────────────────────
 
-interface ToolbarBtn { id: string; label: string; w: number }
-const TOOLBAR_BTNS: ToolbarBtn[] = [
-  { id: "bold", label: "B", w: 30 },
-  { id: "italic", label: "I", w: 28 },
-  { id: "underline", label: "U", w: 30 },
-  { id: "strike", label: "S", w: 30 },
-  { id: "code", label: "</>", w: 36 },
-  { id: "color", label: "A", w: 30 },
-  { id: "highlight", label: "A", w: 30 },
+const TOOLBAR_BTNS: FormatButtonSpec[] = [
+  { id: "bold", kind: "bold", w: 30 },
+  { id: "italic", kind: "italic", w: 28 },
+  { id: "underline", kind: "underline", w: 30 },
+  { id: "strike", kind: "strike", w: 30 },
+  { id: "code", kind: "code", w: 36 },
+  { id: "color", kind: "color", w: 30 },
+  { id: "highlight", kind: "highlight", w: 30 },
 ];
 
 type ToolbarTone = "color" | "highlight";
-
-const TEXT_COLORS: Rgba[] = [
-  // Neutrals — the clear swatch plus these five fill the popover's first row.
-  [0.92, 0.92, 0.92, 1],
-  [0.68, 0.70, 0.76, 1],
-  [0.55, 0.55, 0.55, 1],
-  [0.38, 0.40, 0.46, 1],
-  [0.22, 0.23, 0.28, 1],
-  // Red / orange.
-  [0.96, 0.62, 0.64, 1],
-  [0.93, 0.38, 0.42, 1],
-  [0.76, 0.24, 0.30, 1],
-  [0.98, 0.78, 0.48, 1],
-  [0.94, 0.55, 0.18, 1],
-  [0.78, 0.42, 0.12, 1],
-  // Yellow / green.
-  [0.98, 0.88, 0.55, 1],
-  [0.98, 0.80, 0.18, 1],
-  [0.78, 0.58, 0.08, 1],
-  [0.66, 0.90, 0.64, 1],
-  [0.25, 0.66, 0.40, 1],
-  [0.16, 0.48, 0.28, 1],
-  // Teal / blue.
-  [0.55, 0.88, 0.82, 1],
-  [0.30, 0.74, 0.71, 1],
-  [0.15, 0.55, 0.54, 1],
-  [0.62, 0.82, 1.00, 1],
-  [0.25, 0.56, 0.94, 1],
-  [0.21, 0.47, 0.84, 1],
-  // Violet / pink.
-  [0.80, 0.72, 1.00, 1],
-  [0.57, 0.43, 0.91, 1],
-  [0.49, 0.37, 0.84, 1],
-  [0.97, 0.68, 0.82, 1],
-  [0.88, 0.39, 0.62, 1],
-  [0.76, 0.26, 0.48, 1],
-];
-
-/** Translucent counterparts of the text palette — chromatic swatches keep
- *  enough alpha to read as a marker over either theme; neutrals stay quieter. */
-const HIGHLIGHT_COLORS: Rgba[] = TEXT_COLORS.map((c, i) => [
-  c[0], c[1], c[2], i < 5 ? 0.24 : 0.32,
-]);
 
 interface ToolbarState {
   rect: { x: number; y: number; w: number; h: number };
@@ -1830,7 +1790,7 @@ export class EditorSurface implements ScreenUiCompositor {
     // divider) paints only eol stubs — nothing for the toolbar to anchor to.
     const top = rects.find(r => !r.eol);
     if (!top) { this.hideToolbar(); return; }
-    const w = TOOLBAR_BTNS.reduce((n, b) => n + b.w, 0) + 12;
+    const w = formatBarWidth(TOOLBAR_BTNS);
     const x = clamp(this.rect.x + PAD_X + top.x, this.rect.x + 4, this.rect.x + this.rect.w - w - 4);
     const y = Math.max(this.rect.y + 4, this.rect.y + PAD_TOP + TITLE_H - this.scrollY + top.y - 38);
     const prev = this.toolbar;
@@ -2920,110 +2880,54 @@ export class EditorSurface implements ScreenUiCompositor {
     const r = this.toolbar.rect;
     const e = this.animationsOn ? easeOutCubic(clamp01((this.time - this.toolbar.t0) / POP_DUR)) : 1;
     const dy = (1 - e) * 4;
-    const fade = (c: Rgba): Rgba => [c[0], c[1], c[2], c[3] * e];
-    // Light toolbars need a hairline border to read against the page —
-    // draw the border as a 1px-larger rect behind the fill.
-    if (t.toolbarBg[0] > 0.5) {
-      p.roundedRect(r.x - 1, r.y + dy - 1, r.w + 2, r.h + 2, 9, fade(t.divider));
-    }
-    p.roundedRect(r.x, r.y + dy, r.w, r.h, 8, fade(t.toolbarBg));
-    const xs: number[] = [];
-    let x = r.x + 6;
-    for (let bi = 0; bi < TOOLBAR_BTNS.length; bi++) {
-      const btn = TOOLBAR_BTNS[bi]!;
-      xs.push(x);
+
+    const specs = TOOLBAR_BTNS.map(btn => {
       const toneKind = btn.id === "color" || btn.id === "highlight" ? btn.id as ToolbarTone : null;
       const tone = toneKind ? this.selectionTone(toneKind) : null;
       const active = this.toolbarPop === btn.id ||
         (tone ? !tone.mixed && tone.value !== undefined : this.selectionHas(btn.id));
-      if (active) {
-        p.roundedRect(x + 1, r.y + dy + 3, btn.w - 2, r.h - 6, 5,
-          fade([t.selection[0], t.selection[1], t.selection[2], 0.35]));
-      }
-      if (toneKind === "highlight") {
-        const hi = tone!.mixed
-          ? [t.caret[0], t.caret[1], t.caret[2], 0.32] as Rgba
-          : tone!.value ?? HIGHLIGHT_COLORS[0]!;
-        p.roundedRect(x + 5, r.y + dy + 6, btn.w - 10, r.h - 12, 3, fade(hi));
-      }
-      const style = btn.id === "bold" ? "inter:700:normal" : btn.id === "italic" ? "inter:400:italic" : "inter:400:normal";
-      const label = this.cache.getChunk(style, 13, btn.label);
-      if (label?.region) {
-        const ink = this.cache.getInkBounds(style, 13, btn.label);
-        const iw = ink?.w ?? label.w;
-        const ih = ink?.h ?? label.h;
-        const ix = ink?.x ?? 0;
-        const iy = ink?.y ?? 0;
-        const tx = x + (btn.w - iw) / 2 - ix;
-        const ty = r.y + dy + (r.h - ih) / 2 - iy;
-        p.text(tx, ty, label.w, label.h,
-          { region: label.region, atlasSize: this.atlas.size }, fade(t.toolbarText));
-        if (btn.id === "underline" || btn.id === "strike") {
-          const gx = tx + ix;
-          const gy = ty + iy;
-          const ly = btn.id === "underline"
-            ? gy + ih + 1
-            : gy + ih / 2 - 0.5;
-          const overhang = btn.id === "strike" ? 1 : 0.5;
-          p.rect(gx - overhang, ly, iw + overhang * 2, 1, fade(t.toolbarText));
-        }
-        if (toneKind === "color") {
-          const bar = tone!.mixed ? t.caret : tone!.value ?? t.text;
-          p.roundedRect(x + 6, r.y + dy + r.h - 6, btn.w - 12, 2.5, 1.25, fade(bar));
-        }
-      }
-      x += btn.w;
-    }
+      const preview = toneKind === "highlight"
+        ? tone!.mixed ? [t.caret[0], t.caret[1], t.caret[2], 0.32] as Rgba
+          : tone!.value ?? INLINE_HIGHLIGHT_COLORS[0]!
+        : toneKind === "color"
+          ? tone!.mixed ? t.caret : tone!.value ?? t.text
+          : undefined;
+      return { ...btn, active, tone: preview };
+    });
+    const theme: FormatBarTheme = {
+      bg: t.toolbarBg,
+      border: t.divider,
+      text: t.toolbarText,
+      muted: t.textMuted,
+      activeBg: [t.selection[0], t.selection[1], t.selection[2], 0.35],
+    };
+    const bar = renderFormatBar({
+      pass: p, cache: this.cache, atlas: this.atlas,
+      x: r.x, y: r.y + dy, buttons: specs, theme, alpha: e,
+    });
 
     const popKind = this.toolbarPop;
     if (!popKind) return;
     const popBtn = TOOLBAR_BTNS.findIndex(b => b.id === popKind);
-    const anchorX = xs[popBtn];
-    if (popBtn < 0 || anchorX === undefined) { this.toolbarPop = null; return; }
-    const colors = popKind === "color" ? TEXT_COLORS : HIGHLIGHT_COLORS;
-    const defs: (Rgba | undefined)[] = [undefined, ...colors];
-    const cols = 6;
-    const rows = Math.ceil(defs.length / cols);
-    const cell = 24;
-    const gap = 4;
-    const pad = 6;
-    const pw = pad * 2 + cols * cell + (cols - 1) * gap;
-    const ph = pad * 2 + rows * cell + (rows - 1) * gap;
-    const anchorW = TOOLBAR_BTNS[popBtn]!.w;
-    const px = clamp(anchorX + anchorW / 2 - pw / 2, this.rect.x + 4,
-      Math.max(this.rect.x + 4, this.rect.x + this.rect.w - pw - 4));
-    let py = r.y + dy + r.h + 4;
-    if (py + ph > this.rect.y + this.rect.h - 4) py = r.y + dy - ph - 4;
-    py = clamp(py, this.rect.y + 4,
-      Math.max(this.rect.y + 4, this.rect.y + this.rect.h - ph - 4));
-    this.toolbarPopRect = { x: px, y: py, w: pw, h: ph };
-    if (t.toolbarBg[0] > 0.5) {
-      p.roundedRect(px - 1, py - 1, pw + 2, ph + 2, 9, fade(t.divider));
-    }
-    p.roundedRect(px, py, pw, ph, 8, fade(t.toolbarBg));
-
+    const anchor = bar.buttons[popBtn]?.r;
+    if (popBtn < 0 || !anchor) { this.toolbarPop = null; return; }
+    const colors = popKind === "color" ? INLINE_TEXT_COLORS : INLINE_HIGHLIGHT_COLORS;
     const cur = this.selectionTone(popKind);
-    defs.forEach((value, di) => {
-      const cx = px + pad + (di % cols) * (cell + gap);
-      const cy = py + pad + Math.floor(di / cols) * (cell + gap);
-      const hit = { x: cx, y: cy, w: cell, h: cell };
-      this.toolbarPopCells.push({ value, r: hit });
-      const on = !cur.mixed && rgbaSame(value, cur.value);
-      if (on) {
-        p.roundedRect(cx, cy, cell, cell, 6,
-          fade([t.selection[0], t.selection[1], t.selection[2], 0.35]));
-      }
-      const sx = cx + 3;
-      const sy = cy + 3;
-      const sw = cell - 6;
-      if (value) {
-        p.roundedRect(sx, sy, sw, sw, 5, fade(value));
-      } else {
-        p.roundedRect(sx, sy, sw, sw, 9,
-          fade([t.textMuted[0], t.textMuted[1], t.textMuted[2], 0.14]));
-        p.capsule(sx + 3, sy + sw - 4, sx + sw - 3, sy + 4, 1.1, fade(TEXT_COLORS[0]!));
-      }
+    const pop = renderTonePopover<Rgba>({
+      pass: p,
+      choices: [{ value: undefined }, ...colors.map(color => ({ value: color, color }))],
+      current: cur.value,
+      mixed: cur.mixed,
+      equals: rgbaSame,
+      anchorX: anchor.x,
+      anchorW: anchor.w,
+      bar: bar.rect,
+      bounds: this.rect,
+      theme,
+      alpha: e,
     });
+    this.toolbarPopRect = pop.rect;
+    this.toolbarPopCells = pop.cells.map(c => ({ value: c.value, r: c.r }));
   }
 
   /** Six-dot drag grip in the left gutter for the hovered (or dragged)

@@ -36,6 +36,13 @@ export interface ContentRect {
 export type SaveIndicator = "saved" | "saving" | "error";
 export type ThemeName = "dark" | "light";
 
+export interface ReorderUndoState {
+  token: number;
+  pageId: string;
+  parentId: string | null;
+  index: number;
+}
+
 export interface AppState {
   running: boolean;
   /** All pages by id, including soft-deleted (deleted=true → trash). */
@@ -75,6 +82,7 @@ export interface AppState {
   /** Live draft of the sidebar rename input — kept out of the chrome
    *  re-render key so typing doesn't rebuild the input mid-edit. */
   renamingDraft: string;
+  reorderUndo: ReorderUndoState | null;
   /** Per-view runtime handles, installed by view modules. */
   worldState?: () => unknown;
   /** Drop editor focus — chrome panels call this on mousedown so the caret
@@ -112,6 +120,7 @@ export const store = createStore<AppState>(() => ({
   sidebarView: "pages",
   renamingId: null,
   renamingDraft: "",
+  reorderUndo: null,
 }));
 
 export function pageIcon(type: PageType): string {

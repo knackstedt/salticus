@@ -62,8 +62,12 @@ export interface WbSpanStyle {
   u?: boolean;
   /** Strikethrough. */
   s?: boolean;
-  /** Text color — palette index into STROKE_COLORS. */
+  /** Inline code — mono face with a chip background. */
+  m?: boolean;
+  /** Text color — palette index into the shared INLINE_TEXT_COLORS. */
   c?: number;
+  /** Highlight color — palette index into the shared INLINE_HIGHLIGHT_COLORS. */
+  h?: number;
   /** Font family override. */
   f?: WbFont;
   /** Absolute font size override, world px. */
@@ -149,7 +153,8 @@ export interface WbCamera {
 }
 
 export interface WbContent {
-  /** Format version — 2 = frame-relative points + styled items. */
+  /** Format version — 3 = frame-relative points + styled items with
+   *  inline-text-palette span colors. */
   v?: number;
   items: WbItem[];
   cam: WbCamera;
@@ -175,7 +180,7 @@ export function newWbItem(kind: WbItemKind, x: number, y: number, color: number,
 }
 
 export function emptyWhiteboard(): WbContent {
-  return { v: 2, items: [], cam: { x: 0, y: 0, zoom: 1 } };
+  return { v: 3, items: [], cam: { x: 0, y: 0, zoom: 1 } };
 }
 
 const FILL_STYLES: WbFillStyle[] = ["none", "hachure", "cross", "solid"];
@@ -183,8 +188,17 @@ const STROKE_STYLES: WbStrokeStyle[] = ["solid", "dashed", "dotted"];
 const ARROWHEADS: WbArrowhead[] = ["none", "arrow", "triangle", "dot"];
 const FONTS: WbFont[] = ["hand", "inter", "mono"];
 
+/** v2 span colors indexed STROKE_COLORS; v3 indexes the shared inline-text
+ *  palette. This nearest-preset migration keeps old boards close to their
+ *  original hues without preserving a second runtime palette. */
+const LEGACY_SPAN_COLOR_MAP = [
+  0, 6, 9, 15, 21, 24, // original six
+  1, 3, 5, 7, 8, 10, 11, 12, 13, 14, 16,
+  17, 18, 19, 20, 22, 23, 25, 26, 27, 28,
+];
+
 /** Sanitize a persisted span style — drops unknown/invalid keys. */
-function normSpanStyle(raw: unknown): WbSpanStyle | undefined {
+function normSpanStyle(raw: unknown, legacyColors = false): WbSpanStyle | undefined {
   const s = raw as WbSpanStyle | null;
   if (!s || typeof s !== "object") return undefined;
   const o: WbSpanStyle = {};
@@ -192,7 +206,12 @@ function normSpanStyle(raw: unknown): WbSpanStyle | undefined {
   if (s.i) o.i = true;
   if (s.u) o.u = true;
   if (s.s) o.s = true;
-  if (typeof s.c === "number" && isFinite(s.c) && s.c >= 0) o.c = Math.floor(s.c);
+  if (s.m) o.m = true;
+  if (typeof s.c === "number" && isFinite(s.c) && s.c >= 0) {
+    const idx = Math.floor(s.c);
+    o.c = legacyColors ? (LEGACY_SPAN_COLOR_MAP[idx] ?? idx) : idx;
+  }
+  if (typeof s.h === "number" && isFinite(s.h) && s.h >= 0) o.h = Math.floor(s.h);
   if (FONTS.includes(s.f as WbFont)) o.f = s.f;
   if (typeof s.px === "number" && isFinite(s.px) && s.px > 2 && s.px <= 400) o.px = s.px;
   return Object.keys(o).length ? o : undefined;
@@ -201,14 +220,14 @@ function normSpanStyle(raw: unknown): WbSpanStyle | undefined {
 /** Validate a persisted span list against its text field — the spans must
  *  partition the text exactly or the whole list is dropped (the plain string
  *  always wins). Uniformly plain lists collapse to undefined. */
-function normWbSpans(raw: unknown, text: string | undefined): WbSpan[] | undefined {
+function normWbSpans(raw: unknown, text: string | undefined, legacyColors = false): WbSpan[] | undefined {
   if (!Array.isArray(raw) || text === undefined || !raw.length) return undefined;
   const spans: WbSpan[] = [];
   let joined = "";
   for (const r of raw) {
     const sp = r as WbSpan;
     if (!sp || typeof sp.text !== "string" || !sp.text) continue;
-    spans.push({ text: sp.text, st: normSpanStyle(sp.st) });
+    spans.push({ text: sp.text, st: normSpanStyle(sp.st, legacyColors) });
     joined += sp.text;
   }
   if (joined !== text) return undefined;
@@ -218,7 +237,7 @@ function normWbSpans(raw: unknown, text: string | undefined): WbSpan[] | undefin
 /** Normalize an item loaded from disk (or pasted) — fills in fields added
  *  after earlier saves. `legacy` marks v<2 content where stroke points were
  *  stored in absolute world coords (rebased into the local frame here). */
-export function normalizeWbItem(raw: Partial<WbItem> & { kind: WbItemKind }, legacy = false): WbItem {
+export function normalizeWbItem(raw: Partial<WbItem> & { kind: WbItemKind }, legacy = false, legacySpanColors = false): WbItem {
   const it: WbItem = {
     id: raw.id ?? newId("wb"),
     kind: raw.kind,
@@ -251,8 +270,8 @@ export function normalizeWbItem(raw: Partial<WbItem> & { kind: WbItemKind }, leg
     asset: raw.asset,
     link: typeof raw.link === "string" && raw.link ? raw.link : undefined,
   };
-  it.spans = normWbSpans(raw.spans, it.text);
-  it.boundSpans = normWbSpans(raw.boundSpans, it.boundText);
+  it.spans = normWbSpans(raw.spans, it.text, legacySpanColors);
+  it.boundSpans = normWbSpans(raw.boundSpans, it.boundText, legacySpanColors);
   if (raw.points) it.points = raw.points.slice();
   // Legacy saves kept stroke points in absolute world coords. Rebase them
   // into the local frame (x,y = AABB min) so every kind stores frame-relative
@@ -314,10 +333,12 @@ export function normalizeStroke(it: WbItem): void {
 
 export function normalizeWbContent(raw: unknown): WbContent {
   const c = raw as Partial<WbContent> | null;
-  const legacy = (c?.v ?? 1) < 2;
+  const version = c?.v ?? 1;
+  const legacy = version < 2;
+  const legacySpanColors = version < 3;
   return {
-    v: 2,
-    items: (c?.items ?? []).map((i) => normalizeWbItem(i as WbItem, legacy)),
+    v: 3,
+    items: (c?.items ?? []).map((i) => normalizeWbItem(i as WbItem, legacy, legacySpanColors)),
     cam: c?.cam ? { x: c.cam.x ?? 0, y: c.cam.y ?? 0, zoom: c.cam.zoom ?? 1 } : { x: 0, y: 0, zoom: 1 },
     grid: c?.grid ?? true,
     gridSize: typeof c?.gridSize === "number" && c.gridSize >= 4 && c.gridSize <= 512
@@ -340,5 +361,5 @@ export function demoWhiteboard(): WbContent {
   arrow.points = [0, 0, 40, 10];
   const spin = mk("rect", 330, 280, 130, 90, 2, { angle: 0.35, boundText: "rotated" });
   const label = mk("text", 60, 310, 0, 0, 0, { size: 18, font: "hand", text: "select, move, snap — V · drag on empty space pans · ctrl+wheel zooms" });
-  return { v: 2, cam: { x: 0, y: 0, zoom: 1 }, items: [sticky, card, orb, gem, arrow, spin, label] };
+  return { v: 3, cam: { x: 0, y: 0, zoom: 1 }, items: [sticky, card, orb, gem, arrow, spin, label] };
 }
