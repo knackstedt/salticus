@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import type { HtmlUiContext, OsrDomEvent, UiPanelHandle } from "@downdraft/engine/modules/html-ui";
 import type { AppContext } from "@downdraft/engine/app/main";
 import { createLogger } from "@downdraft/engine/util/logger";
-import { store } from "../app/store";
+import { store, type PageType } from "../app/store";
 import { activatePage, closeAllTabs, closeOtherTabs, closeTab, createPage, deletePage, destroyPage, duplicatePage, openPage, renamePage, restorePage, toggleExpanded, toggleFavorite } from "../app/actions";
 import { serveThumbs, setThumbUi } from "../app/thumbnails";
 import { clipboardSet } from "../app/clipboard";
@@ -72,6 +72,10 @@ async function loadUiFonts(ui: HtmlUiContext): Promise<string> {
 
 function pageCss(t: ThemeTokens, fontFaces: string): string {
   return `<style>${fontFaces}${chromeCss(t)}</style>`;
+}
+
+function pageType(v: string | undefined): PageType {
+  return v === "board" || v === "whiteboard" ? v : "doc";
 }
 
 export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
@@ -258,10 +262,17 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
 
   // ── Actions ──────────────────────────────────────────────────────────
   ui.onAction("new-page", (d) => {
-    createPage({ type: (d.type as "doc" | "board" | "whiteboard") || "doc" });
+    createPage({ type: pageType(d.type) });
   });
-  ui.onAction("new-subpage", (d) => {
-    if (d.id) createPage({ type: "doc", parentId: d.id });
+  ui.onAction("new-subpage", (d, ev) => {
+    if (!d.id) return;
+    const s = store.getState();
+    openCtxMenu(
+      d.id,
+      "subpage",
+      sidebar.rect.x / s.dpr + (ev.x ?? 0),
+      sidebar.rect.y / s.dpr + (ev.y ?? 0),
+    );
   });
   ui.onAction("toggle-expand", (d) => {
     if (d.id) toggleExpanded(d.id);
@@ -312,7 +323,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     const p = d.id ? store.getState().pages[d.id] : null;
     if (p) clipboardSet(`[[${p.title || "Untitled"}]]`);
   });
-  ui.onAction("ctx-new-sub", (d) => { closeCtxMenu(); if (d.id) createPage({ type: "doc", parentId: d.id }); });
+  ui.onAction("ctx-new-sub", (d) => { closeCtxMenu(); if (d.id) createPage({ type: pageType(d.type), parentId: d.id }); });
   ui.onAction("ctx-dup", (d) => { closeCtxMenu(); if (d.id) duplicatePage(d.id); });
   ui.onAction("ctx-trash", (d) => { closeCtxMenu(); if (d.id) deletePage(d.id); });
   ui.onAction("ctx-restore", (d) => { closeCtxMenu(); if (d.id) restorePage(d.id); });

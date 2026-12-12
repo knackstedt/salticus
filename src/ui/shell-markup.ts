@@ -264,7 +264,7 @@ export function topbarMarkup(s: AppState): string {
 
 // ── Page/tab context menu ────────────────────────────────────────────────────
 
-export type CtxMenuKind = "page" | "tab" | "trash";
+export type CtxMenuKind = "page" | "tab" | "trash" | "subpage";
 
 const CTX_W = 218;
 const CTX_ROW = 27;
@@ -277,15 +277,20 @@ const CTX_SEP = 9;
 export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x: number, y: number): string {
   const p = s.pages[pageId];
   if (!p) return "";
-  const mi = (action: string, label: string, opts: { danger?: boolean; icon?: string } = {}) =>
-    `<div class="mi"${opts.danger ? ' data-kind="danger"' : ""} data-action="${action}" data-id="${esc(pageId)}">` +
+  const mi = (action: string, label: string, opts: { danger?: boolean; icon?: string; type?: string } = {}) =>
+    `<div class="mi"${opts.danger ? ' data-kind="danger"' : ""} data-action="${action}" data-id="${esc(pageId)}"` +
+    `${opts.type ? ` data-type="${esc(opts.type)}"` : ""}>` +
     `${opts.icon ? `<span style="display:flex">${icon(opts.icon, 12)}</span>` : ""}` +
     `<span class="sc-grow">${esc(label)}</span></div>`;
   const sep = `<div class="sc-divider" style="margin:3px 2px"></div>`;
   let items = "";
   let h = 10;
   const add = (html: string, hh: number) => { items += html; h += hh; };
-  if (kind === "trash") {
+  if (kind === "subpage") {
+    add(mi("ctx-new-sub", "Document", { icon: "doc", type: "doc" }), CTX_ROW);
+    add(mi("ctx-new-sub", "Board", { icon: "board", type: "board" }), CTX_ROW);
+    add(mi("ctx-new-sub", "Canvas", { icon: "canvas", type: "whiteboard" }), CTX_ROW);
+  } else if (kind === "trash") {
     add(mi("ctx-restore", "Restore", { icon: "undo" }), CTX_ROW);
     add(sep, CTX_SEP);
     add(mi("ctx-destroy", "Delete forever", { icon: "close", danger: true }), CTX_ROW);
@@ -300,7 +305,9 @@ export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x:
     add(mi("ctx-rename", "Rename", { icon: "edit" }), CTX_ROW);
     add(mi("ctx-fav", p.favorite ? "Remove from favorites" : "Add to favorites", { icon: "star" }), CTX_ROW);
     add(mi("ctx-copy-link", "Copy link", { icon: "link" }), CTX_ROW);
-    add(mi("ctx-new-sub", "New sub-page", { icon: "plus" }), CTX_ROW);
+    add(mi("ctx-new-sub", "New document sub-page", { icon: "doc", type: "doc" }), CTX_ROW);
+    add(mi("ctx-new-sub", "New board sub-page", { icon: "board", type: "board" }), CTX_ROW);
+    add(mi("ctx-new-sub", "New canvas sub-page", { icon: "canvas", type: "whiteboard" }), CTX_ROW);
     add(mi("ctx-dup", "Duplicate", { icon: "doc" }), CTX_ROW);
     add(sep, CTX_SEP);
     add(mi("ctx-trash", "Move to trash", { icon: "trash", danger: true }), CTX_ROW);
