@@ -10,6 +10,7 @@
 import { $ } from "bun";
 
 const DRAFT = `${process.env.HOME}/.bun/bin/bun`;
+const CONFIG_HOME = process.env.XDG_CONFIG_HOME ?? `${process.env.HOME}/.config`;
 const cwd = `${import.meta.dir}/..`;
 let failures = 0;
 
@@ -219,6 +220,42 @@ await check("whiteboard eraser", async () => {
   assert((st.items as number) === 0, `erased all (items=${st.items})`);
 });
 
+await check("whiteboard text-edit undo stays text-local", async () => {
+  await key("t");
+  await click(600, 560);
+  await click(600, 560);
+  await Bun.sleep(150);
+  await mcp("wb_type_text", { text: "undo me" });
+  let st = await mcp("wb_state");
+  assert(st.editing, "text edit active after typing");
+  assert((st.items as number) === 1, `text item spawned (items=${st.items})`);
+  const textOf = () => {
+    const it = (st.detail as { kind: string; text?: string; spans?: { text: string }[] }[])
+      .find((i) => i.kind === "text");
+    return it ? (it.text ?? (it.spans ?? []).map((s) => s.text).join("")) : undefined;
+  };
+  assert(textOf() === "undo me", `typed text ${JSON.stringify(textOf())}`);
+  await key("z", { ctrlKey: true });
+  st = await mcp("wb_state");
+  assert(st.editing, "undo kept the text edit session active");
+  assert((st.items as number) === 1, `text undo kept the node (items=${st.items})`);
+  assert(textOf() === "", `text undo cleared the typed text ${JSON.stringify(textOf())}`);
+  await key("z", { ctrlKey: true });
+  st = await mcp("wb_state");
+  assert(st.editing && (st.items as number) === 1,
+    "exhausted text undo did not fall through to diagram undo");
+  await key("z", { ctrlKey: true, shiftKey: true });
+  st = await mcp("wb_state");
+  assert(st.editing, "redo kept the text edit session active");
+  assert(textOf() === "undo me", `text redo restored typed text ${JSON.stringify(textOf())}`);
+  await key("Escape");
+  st = await mcp("wb_state");
+  assert(!st.editing && (st.items as number) === 1, "committed edited text node");
+  await key("z", { ctrlKey: true });
+  st = await mcp("wb_state");
+  assert((st.items as number) === 0, `diagram undo removed node after commit (items=${st.items})`);
+});
+
 await check("whiteboard rich text", async () => {
   // Free text: double-click with the text tool, type, format ranges.
   await key("t");
@@ -305,7 +342,7 @@ await check("page thumbnail persisted", async () => {
   // Thumbs capture ~1.2s after a page renders; the doc was active above.
   await mcp("open_page", { id: docId });
   await new Promise((r) => setTimeout(r, 3000));
-  const thumbs = await $`ls ${process.env.HOME}/.config/downdraft-salticus/workspace/thumbs`.quiet().nothrow();
+  const thumbs = await $`ls ${CONFIG_HOME}/downdraft-salticus/workspace/thumbs`.quiet().nothrow();
   assert(thumbs.stdout.toString().includes(`${docId}.png`), `thumb file for ${docId}`);
 });
 
@@ -316,7 +353,7 @@ await check("kanban semibold face registered", async () => {
 });
 
 await check("persistence: doc saved", async () => {
-  const pages = await $`ls ${process.env.HOME}/.config/downdraft-salticus/workspace/pages`.quiet();
+  const pages = await $`ls ${CONFIG_HOME}/downdraft-salticus/workspace/pages`.quiet();
   assert(pages.stdout.toString().includes(docId), "doc page file exists");
 });
 

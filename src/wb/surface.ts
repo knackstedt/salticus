@@ -130,6 +130,14 @@ interface DraftState {
   selBase?: { lo: number; hi: number };
 }
 
+interface WbEditSnap {
+  text: string;
+  spans?: WbSpan[];
+  caret: number;
+  anchor: number;
+  pending: Partial<WbSpanStyle> | null;
+}
+
 interface WbEdit {
   itemId: string;
   field: "text" | "boundText" | "link";
@@ -141,6 +149,11 @@ interface WbEdit {
   /** Armed typing-style overrides (collapsed-caret format toggles). */
   pending: Partial<WbSpanStyle> | null;
   snapshot: WbItem[];
+  undoText: WbEditSnap[];
+  redoText: WbEditSnap[];
+  histKind: string;
+  histTime: number;
+  typePos: number | null;
 }
 
 interface MenuEntry {
@@ -324,7 +337,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       selected: [...this.selected],
       editing: this.editing ? { itemId: this.editing.itemId, field: this.editing.field,
         caret: this.editing.caret, anchor: this.editing.anchor,
-        pending: this.editing.pending ?? null } : null,
+        pending: this.editing.pending ?? null,
+        undoText: this.editing.undoText.length, redoText: this.editing.redoText.length } : null,
       undoDepth: this.undoStack.length,
       redoDepth: this.redoStack.length,
       grid: this.wbGrid,
@@ -358,6 +372,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       theme: tokens(store.getState().theme),
       images: (a) => this.imgCache?.getRegion(a) ?? null,
       w2sX: (x) => this.w2sX(x), w2sY: (y) => this.w2sY(y), zoom: z,
+      pixelScale: this.dpr,
       // Visible world rect (+ the same 40px margin as the item cull) — lets
       // hachure bound its sweep to on-screen lines.
       view: { x: this.wb.cam.x - 40, y: this.wb.cam.y - 40,
@@ -1451,6 +1466,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       itemId: it.id, field, caret, anchor: caret, isNew,
       orig: this.editSigOf(it, field), pending: null,
       snapshot: snapshot ?? this.cloneItems(),
+      undoText: [], redoText: [], histKind: "", histTime: 0, typePos: null,
     };
     this.selected = new Set([it.id]);
     this.blinkT = 0;
@@ -1461,6 +1477,99 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const t = (field === "text" ? it.text : field === "boundText" ? it.boundText : it.link) ?? "";
     const sp = field === "text" ? it.spans : field === "boundText" ? it.boundSpans : undefined;
     return sp && sp.length ? `${t}${JSON.stringify(sp)}` : t;
+  }
+
+  private cloneEditSpans(spans: WbSpan[] | undefined): WbSpan[] | undefined {
+    return spans?.map((s) => ({ text: s.text, st: s.st ? { ...s.st } : undefined }));
+  }
+
+  private editSnapshot(): WbEditSnap | null {
+    const e = this.editing;
+    const it = this.editItem();
+    if (!e || !it) return null;
+    const spans = e.field === "text" ? it.spans : e.field === "boundText" ? it.boundSpans : undefined;
+    return {
+      text: this.editText(),
+      spans: this.cloneEditSpans(spans),
+      caret: e.caret,
+      anchor: e.anchor,
+      pending: e.pending ? { ...e.pending } : null,
+    };
+  }
+
+  private restoreEditSnapshot(s: WbEditSnap): void {
+    const e = this.editing;
+    const it = this.editItem();
+    if (!e || !it) return;
+    const spans = this.cloneEditSpans(s.spans);
+    if (e.field === "text") {
+      it.text = s.text;
+      it.spans = spans;
+    } else if (e.field === "boundText") {
+      it.boundText = s.text;
+      it.boundSpans = spans;
+    } else {
+      it.link = s.text;
+    }
+    e.caret = Math.max(0, Math.min(s.caret, s.text.length));
+    e.anchor = Math.max(0, Math.min(s.anchor, s.text.length));
+    e.pending = s.pending ? { ...s.pending } : null;
+    this.blinkT = 0;
+    this.dirty();
+  }
+
+  private pushEditSnapshot(snap: WbEditSnap, kind: string): void {
+    const e = this.editing;
+    if (!e) return;
+    const now = performance.now();
+    const coalesce = kind === "type" && e.histKind === "type" &&
+      e.typePos === snap.caret && snap.caret === snap.anchor &&
+      now - e.histTime < 900;
+    if (!coalesce) {
+      e.undoText.push(snap);
+      if (e.undoText.length > 200) e.undoText.shift();
+      e.redoText.length = 0;
+    }
+    e.histKind = kind;
+    e.histTime = now;
+    e.typePos = kind === "type" ? e.caret : null;
+  }
+
+  private mutateEdit(kind: string, mutate: () => void): boolean {
+    const e = this.editing;
+    const it = this.editItem();
+    if (!e || !it) return false;
+    const before = this.editSnapshot();
+    if (!before) return false;
+    const beforeSig = this.editSigOf(it, e.field);
+    mutate();
+    if (beforeSig === this.editSigOf(it, e.field)) return false;
+    this.pushEditSnapshot(before, kind);
+    return true;
+  }
+
+  private undoEdit(): void {
+    const e = this.editing;
+    if (!e) return;
+    const s = e.undoText.pop();
+    if (!s) return;
+    const cur = this.editSnapshot();
+    if (cur) e.redoText.push(cur);
+    this.restoreEditSnapshot(s);
+    e.histKind = "";
+    e.typePos = null;
+  }
+
+  private redoEdit(): void {
+    const e = this.editing;
+    if (!e) return;
+    const s = e.redoText.pop();
+    if (!s) return;
+    const cur = this.editSnapshot();
+    if (cur) e.undoText.push(cur);
+    this.restoreEditSnapshot(s);
+    e.histKind = "";
+    e.typePos = null;
   }
 
   /** The link field edits in a floating box under the item rather than inside
@@ -1551,7 +1660,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
   insertEditTextPublic(s: string): void { this.insertEditText(s); }
 
-  private insertEditText(s: string): void {
+  private insertEditText(s: string, kind?: string): void {
     const e = this.editing;
     if (!e) return;
     // oxlint-disable-next-line no-control-regex — textinput delivers control
@@ -1561,39 +1670,53 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     if (e.field === "link") s = s.replace(/\n+/g, "");
     if (!s) return;
     const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
-    if (this.spanField()) {
-      const it = this.editItem()!;
-      const field = e.field as SpanField;
-      let spans = spliceSpans(spansOf(it, field), lo, hi - lo);
-      // Typed text inherits the left neighbor's style, plus any armed
-      // (collapsed-caret) format toggles — like the doc editor's pending.
-      const typing = stNorm({ ...styleAt(spans, lo), ...e.pending });
-      spans = insertSpans(spans, lo, s, typing);
-      commitSpans(it, field, spans);
-    } else {
-      const t = this.editText();
-      this.setEditText(t.slice(0, lo) + s + t.slice(hi));
-    }
-    e.caret = lo + s.length;
-    e.anchor = e.caret;
+    this.mutateEdit(kind ?? (lo === hi ? "type" : "replace"), () => {
+      if (this.spanField()) {
+        const it = this.editItem()!;
+        const field = e.field as SpanField;
+        let spans = spliceSpans(spansOf(it, field), lo, hi - lo);
+        // Typed text inherits the left neighbor's style, plus any armed
+        // (collapsed-caret) format toggles — like the doc editor's pending.
+        const typing = stNorm({ ...styleAt(spans, lo), ...e.pending });
+        spans = insertSpans(spans, lo, s, typing);
+        commitSpans(it, field, spans);
+      } else {
+        const t = this.editText();
+        this.setEditText(t.slice(0, lo) + s + t.slice(hi));
+      }
+      e.caret = lo + s.length;
+      e.anchor = e.caret;
+    });
     this.blinkT = 0;
     this.dirty();
+  }
+
+  private deleteEditRange(off: number, count: number): boolean {
+    const e = this.editing;
+    if (!e) return false;
+    const len = this.editText().length;
+    const at = Math.max(0, Math.min(off, len));
+    const n = Math.max(0, Math.min(count, len - at));
+    if (!n) return false;
+    return this.mutateEdit("delete", () => {
+      if (this.spanField()) {
+        const it = this.editItem()!;
+        const field = e.field as SpanField;
+        commitSpans(it, field, spliceSpans(spansOf(it, field), at, n));
+      } else {
+        const t = this.editText();
+        this.setEditText(t.slice(0, at) + t.slice(at + n));
+      }
+      e.caret = at;
+      e.anchor = at;
+    });
   }
 
   private deleteSel(): boolean {
     const e = this.editing!;
     if (e.caret === e.anchor) return false;
     const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
-    if (this.spanField()) {
-      const it = this.editItem()!;
-      const field = e.field as SpanField;
-      commitSpans(it, field, spliceSpans(spansOf(it, field), lo, hi - lo));
-    } else {
-      const t = this.editText();
-      this.setEditText(t.slice(0, lo) + t.slice(hi));
-    }
-    e.caret = lo; e.anchor = lo;
-    return true;
+    return this.deleteEditRange(lo, hi - lo);
   }
 
   /** Toggle a mark (b/i/u/s/m) on the selection, or arm/disarm it as a pending
@@ -1618,7 +1741,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       return;
     }
     const all = rangeAllHave(spans, lo, hi, has);
-    commitSpans(it, field, styleSpans(spans, lo, hi, { [k]: !all } as Partial<WbSpanStyle>));
+    this.mutateEdit("format", () => {
+      commitSpans(it, field, styleSpans(spans, lo, hi, { [k]: !all } as Partial<WbSpanStyle>));
+    });
     this.dirty();
   }
 
@@ -1637,8 +1762,10 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       return;
     }
     const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
-    commitSpans(it, field, styleSpans(spansOf(it, field), lo, hi,
-      { [k]: v } as Partial<WbSpanStyle>));
+    this.mutateEdit("format", () => {
+      commitSpans(it, field, styleSpans(spansOf(it, field), lo, hi,
+        { [k]: v } as Partial<WbSpanStyle>));
+    });
     this.dirty();
   }
 
@@ -1650,8 +1777,10 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const it = this.editItem()!;
     const field = e.field as SpanField;
     const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
-    commitSpans(it, field, styleSpans(spansOf(it, field), lo, hi,
-      { b: false, i: false, u: false, s: false, m: false, c: undefined, h: undefined, f: undefined, px: undefined }));
+    this.mutateEdit("format", () => {
+      commitSpans(it, field, styleSpans(spansOf(it, field), lo, hi,
+        { b: false, i: false, u: false, s: false, m: false, c: undefined, h: undefined, f: undefined, px: undefined }));
+    });
     this.dirty();
   }
 
@@ -1756,14 +1885,16 @@ export class WhiteboardSurface implements ScreenUiCompositor {
             const it = this.editItem()!;
             const field = ed.field as SpanField;
             const lo = Math.min(ed.caret, ed.anchor), hi = Math.max(ed.caret, ed.anchor);
-            let spans = spliceSpans(spansOf(it, field), lo, hi - lo);
-            spans = insertSpansAt(spans, lo, this.lastTextClip.spans);
-            commitSpans(it, field, spans);
-            ed.caret = lo + t.length; ed.anchor = ed.caret;
+            this.mutateEdit("paste", () => {
+              let spans = spliceSpans(spansOf(it, field), lo, hi - lo);
+              spans = insertSpansAt(spans, lo, this.lastTextClip!.spans);
+              commitSpans(it, field, spans);
+              ed.caret = lo + t.length; ed.anchor = ed.caret;
+            });
             this.blinkT = 0;
             this.dirty();
           } else {
-            this.insertEditText(t);
+            this.insertEditText(t, "paste");
           }
           return true;
         }
@@ -1773,22 +1904,14 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         case "e": this.applyMark("m"); return true;
         case "s": if (e.shiftKey) this.applyMark("s"); return true;
         case "\\": this.clearFormat(); return true;
-        case "z": this.commitEdit(); this.undo(); return true;
-        case "y": this.commitEdit(); this.redo(); return true;
+        case "z": if (e.shiftKey) this.redoEdit(); else this.undoEdit(); return true;
+        case "y": this.redoEdit(); return true;
         case "arrowleft": this.moveCaretTo(this.wordEdge(-1), e.shiftKey); return true;
         case "arrowright": this.moveCaretTo(this.wordEdge(1), e.shiftKey); return true;
         case "backspace": {
           if (!this.deleteSel()) {
             const edge = this.wordEdge(-1);
-            if (this.spanField()) {
-              const it = this.editItem()!;
-              const field = ed.field as SpanField;
-              commitSpans(it, field, spliceSpans(spansOf(it, field), edge, ed.caret - edge));
-            } else {
-              const t = this.editText();
-              this.setEditText(t.slice(0, edge) + t.slice(ed.caret));
-            }
-            ed.caret = edge; ed.anchor = edge;
+            this.deleteEditRange(edge, ed.caret - edge);
           }
           this.dirty();
           return true;
@@ -1796,14 +1919,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         case "delete": {
           if (!this.deleteSel()) {
             const edge = this.wordEdge(1);
-            if (this.spanField()) {
-              const it = this.editItem()!;
-              const field = ed.field as SpanField;
-              commitSpans(it, field, spliceSpans(spansOf(it, field), ed.caret, edge - ed.caret));
-            } else {
-              const t = this.editText();
-              this.setEditText(t.slice(0, ed.caret) + t.slice(edge));
-            }
+            this.deleteEditRange(ed.caret, edge - ed.caret);
           }
           this.dirty();
           return true;
@@ -1813,31 +1929,12 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     }
     switch (k) {
       case "Backspace": {
-        if (!this.deleteSel() && ed.caret > 0) {
-          if (this.spanField()) {
-            const it = this.editItem()!;
-            const field = ed.field as SpanField;
-            commitSpans(it, field, spliceSpans(spansOf(it, field), ed.caret - 1, 1));
-          } else {
-            const t = this.editText();
-            this.setEditText(t.slice(0, ed.caret - 1) + t.slice(ed.caret));
-          }
-          ed.caret -= 1; ed.anchor = ed.caret;
-        }
+        if (!this.deleteSel() && ed.caret > 0) this.deleteEditRange(ed.caret - 1, 1);
         this.dirty();
         return true;
       }
       case "Delete": {
-        if (!this.deleteSel() && ed.caret < this.editText().length) {
-          if (this.spanField()) {
-            const it = this.editItem()!;
-            const field = ed.field as SpanField;
-            commitSpans(it, field, spliceSpans(spansOf(it, field), ed.caret, 1));
-          } else {
-            const t = this.editText();
-            this.setEditText(t.slice(0, ed.caret) + t.slice(ed.caret + 1));
-          }
-        }
+        if (!this.deleteSel() && ed.caret < this.editText().length) this.deleteEditRange(ed.caret, 1);
         this.dirty();
         return true;
       }

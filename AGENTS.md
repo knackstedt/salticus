@@ -27,7 +27,10 @@
 
 - Typecheck: `bunx tsc --noEmit`
 - Smoke suite: `SALTICUS_PID=<pid> bun run scripts/smoke.ts` — drives a running
-  instance over MCP (launch it first).
+  instance over MCP (launch it first). To keep smoke pages out of the real
+  workspace, launch the instance with `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and
+  `XDG_CACHE_HOME` pointed at scratch dirs under `/var/tmp`, and pass the same
+  `XDG_CONFIG_HOME` to the smoke command.
 - MCP discovery: `~/.downdraft/port/<pid>` + `<pid>.token`. Other
   DownDraft projects leave stale/alien entries — probe `app_state` to
   confirm an instance is salticus before driving it.

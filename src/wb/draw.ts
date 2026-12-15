@@ -233,6 +233,8 @@ export interface PainterOpts {
   w2sX: (x: number) => number;
   w2sY: (y: number) => number;
   zoom: number;
+  /** Buffer px per logical px — text rasterizes/snaps in physical pixels. */
+  pixelScale?: number;
   /** Visible world rect (with margin) — hachure clips its sweep to it so
    *  huge shapes don't emit thousands of offscreen hatch lines. */
   view?: Frame;
@@ -244,6 +246,7 @@ export class WbPainter {
   readonly atlas: TextAtlas;
   readonly t: ThemeTokens;
   readonly zoom: number;
+  private pixelScale: number;
   private w2sX: (x: number) => number;
   private w2sY: (y: number) => number;
   private images?: (asset: string) => { region: AtlasRegion; atlas: TextAtlas } | null;
@@ -255,6 +258,7 @@ export class WbPainter {
     this.atlas = o.atlas;
     this.t = o.theme;
     this.zoom = o.zoom;
+    this.pixelScale = Math.max(0.1, o.pixelScale ?? 1);
     this.w2sX = o.w2sX;
     this.w2sY = o.w2sY;
     this.images = o.images;
@@ -266,15 +270,15 @@ export class WbPainter {
   }
 
   /** Measure in WORLD units (font size = world px). Advances are shaped at
-   *  the same integer screen size the rasterizer uses — getRun/getChunk/
-   *  ft_shim all round(size·zoom) — with the zoom divided back out. Measuring
-   *  at the raw world size returns a fractional advance the renderer never
-   *  draws; the error scales with string length and lands the caret visibly
-   *  off on long lines. */
+   *  the same integer physical-pixel size the rasterizer uses — getRun/
+   *  getChunk/ft_shim all round(size·zoom·pixelScale) — with zoom and the
+   *  pixel scale divided back out. Measuring at the raw world size returns a
+   *  fractional advance the renderer never draws; the error scales with
+   *  string length and lands the caret visibly off on long lines. */
   measure: MeasureFn = (font, size, text, weight, ital) => {
     if (!text) return 0;
     const face = faceFor(font, weight ?? 400, ital ?? false);
-    const adv = this.runAdvance(face, Math.max(5, size * this.zoom), text);
+    const adv = this.logicalAdvance(face, Math.max(5, size * this.zoom), text);
     return adv === null ? text.length * size * (font === "hand" ? 0.7 : 0.52) : adv / this.zoom;
   };
 
@@ -283,7 +287,8 @@ export class WbPainter {
   }
 
   /** Advance of a string honoring fallback run splits — missing
-   *  glyphs measure in the fallback face, not the primary's .notdef. */
+   *  glyphs measure in the fallback face, not the primary's .notdef.
+   *  `sizePx` is physical raster px. */
   private runAdvance(face: string, sizePx: number, str: string): number | null {
     if (!this.cache.hasFace(face)) return null;
     let total = 0;
@@ -293,23 +298,35 @@ export class WbPainter {
     return total;
   }
 
-  /** Draw one glyph-run piece at penX; returns its advance. */
-  private drawPiece(penX: number, y: number, face: string, sizePx: number, str: string, color: Rgba): number {
-    if (!str) return 0;
-    const chunk = this.cache.getChunk(face, sizePx, str);
-    if (chunk?.region) {
-      this.pass.text(Math.round(penX), Math.round(y), chunk.w, chunk.h,
-        { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
-    }
-    return this.cache.getRun(face, sizePx, str)?.advance ?? 0;
+  /** Advance measured at the physical raster size, returned in logical px. */
+  private logicalAdvance(face: string, sizePx: number, str: string): number | null {
+    const adv = this.runAdvance(face, sizePx * this.pixelScale, str);
+    return adv === null ? null : adv / this.pixelScale;
   }
 
-  /** Draw a text run; x,y = bitmap top-left (screen px). Splits emoji and
-   *  other uncovered glyphs into fallback-face pieces. */
+  private snapPx(v: number): number {
+    return Math.round(v * this.pixelScale) / this.pixelScale;
+  }
+
+  /** Draw one glyph-run piece at penX; returns its logical-px advance. */
+  private drawPiece(penX: number, y: number, face: string, sizePx: number, str: string, color: Rgba): number {
+    if (!str) return 0;
+    const scale = this.pixelScale;
+    const rasterSize = sizePx * scale;
+    const chunk = this.cache.getChunk(face, rasterSize, str);
+    if (chunk?.region) {
+      this.pass.text(this.snapPx(penX), this.snapPx(y), chunk.w / scale, chunk.h / scale,
+        { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
+    }
+    return (this.cache.getRun(face, rasterSize, str)?.advance ?? 0) / scale;
+  }
+
+  /** Draw a text run; x,y = bitmap top-left (logical screen px). Splits
+   *  emoji and other uncovered glyphs into fallback-face pieces. */
   text(x: number, y: number, face: string, sizePx: number, str: string, color: Rgba): void {
     const size = Math.max(4, sizePx);
     let penX = x;
-    this.cache.fallbackPieces(face, size, str, this.fallbackChain()).forEach(p => {
+    this.cache.fallbackPieces(face, size * this.pixelScale, str, this.fallbackChain()).forEach(p => {
       // ZWJ pieces ride the primary face — invisible, zero-advance; skip.
       if (/^\u200D+$/.test(p.text)) return;
       penX += this.drawPiece(penX, y, p.face, size, p.text, color);
@@ -321,29 +338,31 @@ export class WbPainter {
     this.text(x, y, face, sizePx, str || " ", color);
   }
 
-  /** Draw a run with its BASELINE at baselineY (screen px); returns advance.
-   *  Mixed-size/family segs line up on a shared baseline via
-   *  chunk.baselineInBitmap. */
+  /** Draw a run with its BASELINE at baselineY (logical screen px); returns
+   *  logical advance. Mixed-size/family segs line up on a shared baseline
+   *  via chunk.baselineInBitmap. */
   private textAtBaseline(x: number, baselineY: number, face: string,
     sizePx: number, str: string, color: Rgba): number {
     const size = Math.max(4, sizePx);
+    const scale = this.pixelScale;
     let penX = x;
-    this.cache.fallbackPieces(face, size, str, this.fallbackChain()).forEach(p => {
+    this.cache.fallbackPieces(face, size * scale, str, this.fallbackChain()).forEach(p => {
       if (/^\u200D+$/.test(p.text)) return;
-      const chunk = this.cache.getChunk(p.face, size, p.text);
+      const rasterSize = size * scale;
+      const chunk = this.cache.getChunk(p.face, rasterSize, p.text);
       if (chunk?.region) {
-        this.pass.text(Math.round(penX), Math.round(baselineY - chunk.baselineInBitmap),
-          chunk.w, chunk.h,
+        this.pass.text(this.snapPx(penX), this.snapPx(baselineY - chunk.baselineInBitmap / scale),
+          chunk.w / scale, chunk.h / scale,
           { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
       }
-      penX += this.cache.getRun(p.face, size, p.text)?.advance ?? 0;
+      penX += (this.cache.getRun(p.face, rasterSize, p.text)?.advance ?? 0) / scale;
     });
     return penX - x;
   }
 
-  /** Advance width of a run at a screen-px size. */
+  /** Advance width of a run at a logical screen-px size. */
   advance(face: string, sizePx: number, str: string): number {
-    return this.runAdvance(face, Math.max(4, sizePx), str) ?? str.length * sizePx * 0.52;
+    return this.logicalAdvance(face, Math.max(4, sizePx), str) ?? str.length * sizePx * 0.52;
   }
 
   // ── stroke emission ──────────────────────────────────────────────────────
@@ -854,11 +873,12 @@ export class WbPainter {
   }
 
   /** Measure a styled face directly (world px) — quantized to the integer
-   *  raster size like `measure`, so md wrap/pen math tracks the bitmaps. */
+   *  physical raster size like `measure`, so md wrap/pen math tracks the
+   *  bitmaps. */
   private measureFace(face: string, sizeW: number, str: string): number {
     if (!str) return 0;
-    const run = this.cache.getRun(face, Math.max(5, sizeW * this.zoom), str);
-    return run ? run.advance / this.zoom : str.length * sizeW * 0.52;
+    const adv = this.logicalAdvance(face, Math.max(5, sizeW * this.zoom), str);
+    return adv === null ? str.length * sizeW * 0.52 : adv / this.zoom;
   }
 
   /** Markdown-rendered sticky body — per-line headings/bullets/quotes and
