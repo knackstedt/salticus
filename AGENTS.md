@@ -38,6 +38,10 @@
   editor-surface geometry is logical px (`rect / dpr`). `dispatch_click`
   expects buffer px — author script coordinates in logical px and multiply
   by `dpr` at dispatch time.
+- Whiteboard interactions: `SALTICUS_PID=<pid> bun run scripts/wb-harness.ts`.
+  This is the isolated/cumulative regression harness; scenarios create fresh
+  boards and author canvas coordinates in content-local logical px. Keep
+  x coordinates clear of the floating props panel (roughly x<250,y>58).
 
 ## Conventions
 

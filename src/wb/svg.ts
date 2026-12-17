@@ -9,14 +9,14 @@ import type { Rgba } from "../text/gpu-text";
 import type { WbContent, WbItem } from "./model";
 import { wbFontSize } from "./model";
 import {
-  frameOf, frameCenter, resolvedPoints, textFrame, rot,
+  frameOf, frameCenter, resolvedPoints, rot,
   rectRadius, connectorBasePoints, connectorRenderPoints, offsetPolyline,
   wavyPolyline,
   type Frame, type MeasureFn,
 } from "./geometry";
 import { STROKE_COLORS, FILL_COLORS, STICKY_COLORS, mdParseLine, mdWrapLine } from "./draw";
 import { INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS } from "../text/format-toolbar";
-import { richLayout, type SpanField } from "./richtext";
+import { connectorTextLayout, richLayout, type SpanField } from "./richtext";
 
 const esc = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -45,6 +45,14 @@ function itemAabb(it: WbItem, items: WbItem[], measure: MeasureFn): Frame {
       const p = it.angle ? rot(pts[i]!, pts[i + 1]!, c.x, c.y, it.angle) : { x: pts[i]!, y: pts[i + 1]! };
       x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
       x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+    }
+    if (it.boundText) {
+      const lf = connectorTextLayout(it, items, measure).frame;
+      [[lf.x, lf.y], [lf.x + lf.w, lf.y], [lf.x + lf.w, lf.y + lf.h], [lf.x, lf.y + lf.h]].forEach(([x, y]) => {
+        const p = it.angle ? rot(x!, y!, c.x, c.y, it.angle) : { x: x!, y: y! };
+        x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
+        x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+      });
     }
     if (isFinite(x0)) return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
@@ -88,7 +96,7 @@ function rotAttr(it: WbItem, f: Frame): string {
   return ` transform="rotate(${n(it.angle * 180 / Math.PI)} ${n(c.x)} ${n(c.y)})"`;
 }
 
-function fillSvg(it: WbItem, f: Frame): string {
+function fillSvg(it: WbItem, _f: Frame): string {
   if (it.fill < 0) return "";
   const col = FILL_COLORS[it.fill % FILL_COLORS.length]!;
   if (it.fillStyle === "solid") return `fill="${css(col)}"`;
@@ -105,15 +113,15 @@ function hatchDef(it: WbItem): string {
 }
 
 function arrowheadSvg(kind: string | undefined, tipX: number, tipY: number, ang: number,
-  lw: number, color: string): string {
+  lw: number, color: string, tr = ""): string {
   if (!kind || kind === "none") return "";
   const L = 14 + lw * 2;
   const back = (a: number): [number, number] =>
     [tipX - Math.cos(a) * L, tipY - Math.sin(a) * L];
   const [lx, ly] = back(ang - 0.42), [rx, ry] = back(ang + 0.42);
-  if (kind === "dot") return `<circle cx="${n(tipX)}" cy="${n(tipY)}" r="${n(lw + 3)}" fill="${color}"/>`;
-  if (kind === "triangle") return `<polygon points="${n(tipX)},${n(tipY)} ${n(lx)},${n(ly)} ${n(rx)},${n(ry)}" fill="${color}"/>`;
-  return `<polyline points="${n(lx)},${n(ly)} ${n(tipX)},${n(tipY)} ${n(rx)},${n(ry)}" fill="none" stroke="${color}" stroke-width="${n(lw)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  if (kind === "dot") return `<circle cx="${n(tipX)}" cy="${n(tipY)}" r="${n(lw + 3)}" fill="${color}"${tr}/>`;
+  if (kind === "triangle") return `<polygon points="${n(tipX)},${n(tipY)} ${n(lx)},${n(ly)} ${n(rx)},${n(ry)}" fill="${color}"${tr}/>`;
+  return `<polyline points="${n(lx)},${n(ly)} ${n(tipX)},${n(tipY)} ${n(rx)},${n(ry)}" fill="none" stroke="${color}" stroke-width="${n(lw)}" stroke-linecap="round" stroke-linejoin="round"${tr}/>`;
 }
 
 function pointsAttr(pts: number[]): string {
@@ -151,7 +159,7 @@ function connectorStrokeSvg(ptsIn: number[], it: WbItem, tr: string): string {
   return line(ptsIn, it.size, strokeCol);
 }
 
-function textLinesSvg(it: WbItem, f: Frame, measure: MeasureFn): string {
+function textLinesSvg(it: WbItem, f: Frame, measure: MeasureFn, tr = "", items: WbItem[] = [it]): string {
   const str = it.kind === "sticky" || it.kind === "text" ? (it.text ?? "") : (it.boundText ?? "");
   if (!str) return "";
   const fs = wbFontSize(it);
@@ -179,17 +187,21 @@ function textLinesSvg(it: WbItem, f: Frame, measure: MeasureFn): string {
         wy += px * 1.25;
       });
     });
-    return `<g font-family="${fam}">${parts.join("")}</g>`;
+    return `<g font-family="${fam}"${tr}>${parts.join("")}</g>`;
   }
 
   const field: SpanField = it.kind === "text" ? "text" : "boundText";
-  const lay = richLayout(it, field, measure);
+  const label = field === "boundText" && (it.kind === "line" || it.kind === "arrow")
+    ? connectorTextLayout(it, items, measure) : null;
+  const layoutItem = label?.item ?? it;
+  const lf = label?.frame ?? f;
+  const lay = label?.lay ?? richLayout(layoutItem, field, measure);
   const isBound = it.kind !== "text";
-  const wy0 = it.kind === "text" ? f.y
-    : f.y + Math.max(8, (f.h - lay.textH) / 2);
+  const wy0 = it.kind === "text" ? lf.y
+    : lf.y + Math.max(8, (lf.h - lay.textH) / 2);
   const parts: string[] = [];
   lay.lines.forEach(l => {
-    const wx = isBound ? f.x + f.w / 2 - l.w / 2 : f.x + lay.padX;
+    const wx = isBound ? lf.x + lf.w / 2 - l.w / 2 : lf.x + lay.padX;
     const baseline = wy0 + l.y + l.h * 0.71;
     const backs: string[] = [];
     let inner = "";
@@ -217,7 +229,10 @@ function textLinesSvg(it: WbItem, f: Frame, measure: MeasureFn): string {
     });
     parts.push(`${backs.join("")}<text y="${n(baseline)}" font-size="${n(fs)}" fill="${col}">${inner || " "}</text>`);
   });
-  return `<g font-family="${fam}">${parts.join("")}</g>`;
+  const plate = label
+    ? `<rect x="${n(lf.x)}" y="${n(lf.y)}" width="${n(lf.w)}" height="${n(lf.h)}" rx="${n(Math.min(8, lf.h / 3))}" fill="rgba(255,255,255,0.82)"/>`
+    : "";
+  return `<g font-family="${fam}"${tr}>${plate}${parts.join("")}</g>`;
 }
 
 export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
@@ -236,16 +251,16 @@ export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
     case "rect": {
       const rx = rectRadius(it, f);
       return `<rect x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" rx="${n(rx)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f, measure);
+        + textLinesSvg(it, f, measure, tr, items);
     }
     case "diamond": {
       const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
       return `<polygon points="${n(cx)},${n(f.y)} ${n(f.x + f.w)},${n(cy)} ${n(cx)},${n(f.y + f.h)} ${n(f.x)},${n(cy)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f, measure);
+        + textLinesSvg(it, f, measure, tr, items);
     }
     case "ellipse": {
       return `<ellipse cx="${n(f.x + f.w / 2)}" cy="${n(f.y + f.h / 2)}" rx="${n(f.w / 2)}" ry="${n(f.h / 2)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f, measure);
+        + textLinesSvg(it, f, measure, tr, items);
     }
     case "line":
     case "arrow": {
@@ -255,11 +270,11 @@ export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
       if (np >= 2) {
         const ea = Math.atan2(pts[np * 2 - 1]! - pts[np * 2 - 3]!, pts[np * 2 - 2]! - pts[np * 2 - 4]!);
         s += arrowheadSvg(it.endArrow ?? (it.kind === "arrow" ? "arrow" : "none"),
-          pts[np * 2 - 2]!, pts[np * 2 - 1]!, ea, it.size, strokeCol);
+          pts[np * 2 - 2]!, pts[np * 2 - 1]!, ea, it.size, strokeCol, tr);
         const sa = Math.atan2(pts[1]! - pts[3]!, pts[0]! - pts[2]!);
-        s += arrowheadSvg(it.startArrow, pts[0]!, pts[1]!, sa, it.size, strokeCol);
+        s += arrowheadSvg(it.startArrow, pts[0]!, pts[1]!, sa, it.size, strokeCol, tr);
       }
-      return s + textLinesSvg(it, f, measure);
+      return s + textLinesSvg(it, f, measure, tr, items);
     }
     case "image": {
       const b64 = it.asset && imgData ? imgData(it.asset) : null;

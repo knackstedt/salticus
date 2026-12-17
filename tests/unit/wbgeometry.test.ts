@@ -3,6 +3,7 @@ import {
   clipHatchLine, connectorBasePoints, connectorRenderPoints, hitItem,
   offsetPolyline, rectRadius, roundRectSdf, wavyPolyline,
 } from "../../src/wb/geometry";
+import { normalizeStroke } from "../../src/wb/model";
 import type { WbItem } from "../../src/wb/model";
 
 const measure = () => 0;
@@ -141,6 +142,35 @@ describe("connector stroke geometry", () => {
   });
 });
 
+
+describe("stroke normalization", () => {
+  test("rebases negative relative points into the frame origin", () => {
+    const it: WbItem = {
+      id: "st", kind: "stroke", x: 100, y: 100, w: 0, h: 0,
+      points: [0, 0, -40, -30, -80, 10],
+      color: 0, fill: -1, fillStyle: "hachure", strokeStyle: "solid",
+      roughness: 0, size: 2, opacity: 1, angle: 0, round: false,
+    };
+    normalizeStroke(it);
+    expect(it.x).toBe(20);
+    expect(it.y).toBe(70);
+    expect(it.w).toBe(80);
+    expect(it.h).toBe(40);
+    expect(it.points).toEqual([80, 30, 40, 0, 0, 40]);
+  });
+
+  test("is idempotent for already normalized strokes", () => {
+    const it: WbItem = {
+      id: "st", kind: "stroke", x: 20, y: 70, w: 80, h: 40,
+      points: [80, 30, 40, 0, 0, 40],
+      color: 0, fill: -1, fillStyle: "hachure", strokeStyle: "solid",
+      roughness: 0, size: 2, opacity: 1, angle: 0, round: false,
+    };
+    normalizeStroke(it);
+    expect([it.x, it.y, it.w, it.h]).toEqual([20, 70, 80, 40]);
+    expect(it.points).toEqual([80, 30, 40, 0, 0, 40]);
+  });
+});
 
 describe("rectangle corner radius", () => {
   const roundedRect = (w: number, h: number, radius?: number): WbItem => ({

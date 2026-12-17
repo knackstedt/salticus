@@ -128,4 +128,24 @@ describe("whiteboard text-edit history", () => {
     expect(it.spans).toBeUndefined();
     expect(s.editing?.itemId).toBe(it.id);
   });
+
+  test("backspace and caret arrows never split surrogate pairs", () => {
+    const s = surface();
+    const it = textItem(s, true);
+    s.insertEditTextPublic("a😀b");
+    expect(s.editing?.caret).toBe(4); // UTF-16 caret offsets count the astral char as 2
+
+    s.editKey({ key: "ArrowLeft", ctrlKey: false, metaKey: false, shiftKey: false });
+    expect(s.editing?.caret).toBe(3);
+    s.editKey({ key: "ArrowLeft", ctrlKey: false, metaKey: false, shiftKey: false });
+    expect(s.editing?.caret).toBe(1); // skipped over 😀 as one codepoint
+    s.editKey({ key: "ArrowRight", ctrlKey: false, metaKey: false, shiftKey: false });
+    expect(s.editing?.caret).toBe(3);
+
+    s.editing!.caret = 3;
+    s.editing!.anchor = 3;
+    s.editKey({ key: "Backspace", ctrlKey: false, metaKey: false, shiftKey: false });
+    expect(it.text).toBe("ab");
+    expect(s.editing?.caret).toBe(1);
+  });
 });

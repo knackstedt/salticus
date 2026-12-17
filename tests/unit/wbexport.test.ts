@@ -79,4 +79,41 @@ describe("whiteboard selection export", () => {
     expect(wbSvg(wb, measure)).toContain('rx="20.4"');
   });
 
+  test("bound text inherits the host shape rotation", () => {
+    const r: WbItem = { ...rect("host", 0, 0), angle: Math.PI / 6, boundText: "label" };
+    const wb: WbContent = { v: 3, cam: { x: 0, y: 0, zoom: 1 }, items: [r] };
+    const svg = wbSvg(wb, measure);
+    expect(svg).toMatch(/<g font-family="[^"]+" transform="rotate\(30 50 40\)">/);
+  });
+
+
+  test("connector labels export at the routed path midpoint with a backplate", () => {
+    const arrow: WbItem = {
+      id: "labelled", kind: "arrow", x: 0, y: 0, w: 100, h: 100,
+      points: [0, 0, 100, 0, 100, 100], arrowRoute: "linear", boundText: "abcd",
+      color: 0, fill: -1, fillStyle: "hachure", strokeStyle: "solid",
+      roughness: 0, size: 2, opacity: 1, angle: 0, round: false,
+    };
+    const wb: WbContent = { v: 3, cam: { x: 0, y: 0, zoom: 1 }, items: [arrow] };
+    const svg = wbSvg(wb, measure);
+    // The path midpoint is the elbow (100,0), not the connector AABB center
+    // (50,50): the 64px label frame centers at x=100 and text begins at x=80.
+    expect(svg).toContain('<rect x="68" y="-20.5" width="64" height="41" rx="8" fill="rgba(255,255,255,0.82)"');
+    expect(svg).toContain('<tspan x="80">abcd</tspan>');
+  });
+
+  test("rotated connector exports rotated arrowheads", () => {
+    const arrow: WbItem = {
+      id: "rot-arrow", kind: "arrow", x: 0, y: 0, w: 100, h: 0,
+      points: [0, 0, 100, 0], angle: Math.PI / 2,
+      color: 0, fill: -1, fillStyle: "hachure", strokeStyle: "solid",
+      roughness: 0, size: 2, opacity: 1, round: false,
+      startArrow: "dot", endArrow: "triangle",
+    };
+    const wb: WbContent = { v: 3, cam: { x: 0, y: 0, zoom: 1 }, items: [arrow] };
+    const svg = wbSvg(wb, measure);
+    const rotated = svg.match(/transform="rotate\(90 50 0\)"/g) ?? [];
+    expect(rotated.length).toBe(3); // shaft + both arrowheads
+  });
+
 });

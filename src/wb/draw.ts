@@ -22,7 +22,7 @@ import {
   type MeasureFn, type Frame,
 } from "./geometry";
 import {
-  richLayout, textStartY, lineBaseX, lineForOff, xInLine,
+  connectorTextLayout, richLayout, textStartY, lineBaseX, lineForOff, xInLine,
   type RichLayout, type RichLine, type RichSeg, type SpanField,
 } from "./richtext";
 
@@ -675,7 +675,7 @@ export class WbPainter {
         }
         const corners = rectCorners(f, radW, this);
         this.styledStroke(corners, it.id, true, lw, strokeC, it.roughness, it.strokeStyle);
-        this.boundText(it, opts, c);
+        this.boundText(it, items, opts, c);
         break;
       }
       case "diamond": {
@@ -687,7 +687,7 @@ export class WbPainter {
           else this.hachure(it, f, it.id, withAlpha(fillCA, 0.8), it.fillStyle === "cross", lw * 0.6, it.roughness);
         }
         this.styledStroke(corners, it.id, true, lw, strokeC, it.roughness, it.strokeStyle);
-        this.boundText(it, opts, c);
+        this.boundText(it, items, opts, c);
         break;
       }
       case "ellipse": {
@@ -710,7 +710,7 @@ export class WbPainter {
         } else {
           this.roughEllipse(sx, sy, w, h, it.id, lw, strokeC, it.roughness);
         }
-        this.boundText(it, opts, c);
+        this.boundText(it, items, opts, c);
         break;
       }
       case "line":
@@ -745,7 +745,7 @@ export class WbPainter {
           const a = Math.atan2(cp[1]! - cp[3]!, cp[0]! - cp[2]!);
           drawHead(tail, cp[0]!, cp[1]!, a);
         }
-        this.boundText(it, opts, c);
+        this.boundText(it, items, opts, c);
         break;
       }
       case "text": {
@@ -793,14 +793,23 @@ export class WbPainter {
   }
 
   /** Bound label inside a container, centered + wrapped. */
-  private boundText(it: WbItem, opts: { edit?: { field: "text" | "boundText"; caret: number; anchor: number; blinkOn: boolean } }, c: { x: number; y: number }): void {
+  private boundText(it: WbItem, items: WbItem[], opts: { edit?: { field: "text" | "boundText"; caret: number; anchor: number; blinkOn: boolean } }, c: { x: number; y: number }): void {
     const editing = opts.edit?.field === "boundText";
     const str = it.boundText ?? "";
     if (!str && !editing) return;
     if (it.kind !== "rect" && it.kind !== "diamond" && it.kind !== "ellipse" &&
         it.kind !== "line" && it.kind !== "arrow") return;
-    this.containerText(it, str, editing ? opts.edit : undefined,
-      withAlpha(STROKE_COLORS[it.color % STROKE_COLORS.length]!, it.opacity ?? 1), frameOf(it, this.measure), 0);
+    const color = withAlpha(STROKE_COLORS[it.color % STROKE_COLORS.length]!, it.opacity ?? 1);
+    if (it.kind === "line" || it.kind === "arrow") {
+      const label = connectorTextLayout(it, items, this.measure, this.zoom);
+      const z = this.zoom;
+      const lx = this.w2sX(label.frame.x), ly = this.w2sY(label.frame.y);
+      this.pass.roundedRect(lx, ly, label.frame.w * z, label.frame.h * z,
+        Math.max(3, 6 * z), [1, 1, 1, 0.82 * (it.opacity ?? 1)]);
+      this.containerText(label.item, str, editing ? opts.edit : undefined, color, label.frame, 0);
+    } else {
+      this.containerText(it, str, editing ? opts.edit : undefined, color, frameOf(it, this.measure), 0);
+    }
     void c;
   }
 

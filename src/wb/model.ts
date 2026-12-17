@@ -339,7 +339,7 @@ export function normalizeLinear(it: WbItem): void {
   it.w = maxX - minX; it.h = maxY - minY;
 }
 
-/** Recompute a stroke's frame from its relative points. */
+/** Recompute a stroke's frame from its relative points (x,y = AABB min). */
 export function normalizeStroke(it: WbItem): void {
   const p = it.points ?? [];
   if (p.length < 2) { it.w = 0; it.h = 0; return; }
@@ -347,6 +347,11 @@ export function normalizeStroke(it: WbItem): void {
   for (let i = 0; i + 1 < p.length; i += 2) {
     minX = Math.min(minX, p[i]!); maxX = Math.max(maxX, p[i]!);
     minY = Math.min(minY, p[i + 1]!); maxY = Math.max(maxY, p[i + 1]!);
+  }
+  it.x += minX; it.y += minY;
+  for (let i = 0; i + 1 < p.length; i += 2) {
+    p[i] = p[i]! - minX;
+    p[i + 1] = p[i + 1]! - minY;
   }
   it.w = maxX - minX; it.h = maxY - minY;
 }

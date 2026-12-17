@@ -151,6 +151,19 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
     },
     {
       def: {
+        name: "wb_insert_image",
+        description: "Insert image file paths into the active whiteboard (automation/test hook).",
+        inputSchema: { type: "object", properties: { paths: { type: "array", items: { type: "string" } } }, required: ["paths"] },
+      },
+      handler: (p) => {
+        const surf = wbSurface;
+        if (!surf) return jsonResult({ ok: false, error: "whiteboard not ready" });
+        const paths = Array.isArray(p.paths) ? p.paths.map(String) : [];
+        return jsonResult({ ok: true, inserted: surf.insertImageFilesPublic(paths) });
+      },
+    },
+    {
+      def: {
         name: "board_state",
         description: "Dump kanban board state: columns/cards, scroll, editing, drag, and geometry context.",
         inputSchema: { type: "object", properties: {} },

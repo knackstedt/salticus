@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { createLogger } from "@downdraft/engine/util/logger";
 import type { TextAtlas, AtlasRegion } from "../text/atlas";
 import { ImageDecoder } from "../text/image-decode";
+import { encodePNG } from "@downdraft/platform-native";
 import { workspaceDir } from "../app/workspace";
 
 const log = createLogger();
@@ -52,6 +53,19 @@ export function loadAssetBase64(id: string): string | null {
   }
 }
 
+/** Import arbitrary image bytes as a normalized PNG asset. The Rust image
+ *  decoder accepts common camera/web formats; assets always use PNG encoding
+ *  so SVG export's image/png data URL is truthful. Very large inputs are
+ *  box-downscaled to keep workspace files and atlas pressure bounded. */
+export function saveImageAsset(bytes: Uint8Array): { id: string; width: number; height: number } | null {
+  const decoder = new ImageDecoder();
+  const decoded = decoder.decode(bytes);
+  if (!decoded) return null;
+  const scaled = downscale(decoded.data, decoded.width, decoded.height, 2048);
+  const png = encodePNG(scaled.w, scaled.h, scaled.rgba);
+  return { id: saveAsset(png), width: scaled.w, height: scaled.h };
+}
+
 /** Longest-side cap so a single image can't crowd out the atlas. */
 const MAX_DIM = 1024;
 /** Decoded-entry bound — each entry is ≤ MAX_DIM² × 4B (~4MB). */
@@ -65,8 +79,8 @@ interface Entry {
 }
 
 /** Integer-factor box downscale to ≤ MAX_DIM (straight alpha). */
-function downscale(data: Uint8Array, w: number, h: number): { rgba: Uint8Array; w: number; h: number } {
-  const f = Math.ceil(Math.max(w, h) / MAX_DIM);
+function downscale(data: Uint8Array, w: number, h: number, maxDim = MAX_DIM): { rgba: Uint8Array; w: number; h: number } {
+  const f = Math.ceil(Math.max(w, h) / maxDim);
   if (f <= 1) return { rgba: data, w, h };
   const nw = Math.max(1, Math.floor(w / f));
   const nh = Math.max(1, Math.floor(h / f));

@@ -29,7 +29,7 @@ import {
 } from "./model";
 import {
   combineAABBs, frameOf, frameCenter, hitItem, eraserHits,
-  resolvedPoints, rot, snapDelta, textFrame, unrot, faceFor, LINE_H,
+  resolvedPoints, rot, snapDelta, textFrame, unrot, faceFor,
   connectorBasePoints, pointAtPolylineFraction,
   type Frame,
 } from "./geometry";
@@ -38,13 +38,13 @@ import {
   hex, withAlpha,
 } from "./draw";
 import {
-  commitSpans, insertSpans, insertSpansAt, lineAtY, lineBaseX, lineForOff,
+  commitSpans, connectorTextLayout, insertSpans, insertSpansAt, lineAtY, lineBaseX, lineForOff,
   offsetAtX, rangeAllHave, rangeAttr, richLayout, sliceSpans, spansOf, spliceSpans,
   stNorm, styleAt, styleSpans, textStartY, xInLine,
-  type RichLine, type SpanField,
+  type SpanField,
 } from "./richtext";
 import { wbSvg, wbBounds } from "./svg";
-import { WbImageCache, loadAssetBase64 } from "./assets";
+import { WbImageCache, loadAssetBase64, saveImageAsset } from "./assets";
 import { cropRgba, pdfFromRgba } from "./raster";
 import { clipboardGet, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
 import {
@@ -56,7 +56,7 @@ import { encodePNG } from "@downdraft/platform-native";
 import { getNativeHost } from "@downdraft/engine";
 import { downdraft } from "@downdraft/engine/app/main";
 import { openPageByTitle } from "../app/actions";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { downloadsDir } from "../app/downloads";
 
@@ -84,11 +84,11 @@ const TOOL_TIPS: Record<string, string> = {
   diamond: "Diamond (D)", ellipse: "Ellipse (O)", arrow: "Arrow (A)",
   line: "Line (L)", pen: "Pen (P)", text: "Text (T)", sticky: "Sticky note (S)",
   eraser: "Eraser (E)", undo: "Undo (Ctrl+Z)", redo: "Redo (Ctrl+Shift+Z)",
+  image: "Insert image (Ctrl+I)",
   grid: "Toggle grid", zout: "Zoom out", zin: "Zoom in",
   zlabel: "Reset zoom", zfit: "Zoom to fit",
 };
 
-const STROKE_WIDTHS = [1.5, 2.5, 4];
 const FONT_SIZES = [15, 20, 28, 38];
 type FmtPopKind = "color" | "highlight" | "font" | "size";
 type FmtValue = number | WbFont | undefined;
@@ -102,6 +102,19 @@ const GRID_SIZES = [10, 14, 22, 32, 48, 72, 110, 160];
 /** Caret on-fraction of each 1s blink cycle — update() marks frames on the
  *  same transition render() draws, or an OFF window can go unpresented. */
 const BLINK_DUTY = 0.55;
+
+const isHighSurrogate = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLowSurrogate = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+/** Caret offsets are UTF-16 indices, but user-visible movement/deletion must
+ *  keep astral codepoints atomic. */
+function codepointLeft(text: string, off: number): number {
+  const i = Math.max(0, Math.min(text.length, off));
+  return i >= 2 && isLowSurrogate(text.charCodeAt(i - 1)) && isHighSurrogate(text.charCodeAt(i - 2)) ? i - 2 : Math.max(0, i - 1);
+}
+function codepointRight(text: string, off: number): number {
+  const i = Math.max(0, Math.min(text.length, off));
+  return i + 1 < text.length && isHighSurrogate(text.charCodeAt(i)) && isLowSurrogate(text.charCodeAt(i + 1)) ? i + 2 : Math.min(text.length, i + 1);
+}
 
 // ── drafts / edits ───────────────────────────────────────────────────────────
 
@@ -166,6 +179,14 @@ interface MenuEntry {
 }
 
 type MenuRow = MenuEntry | "sep";
+
+interface WbStyleSnapshot {
+  color: number; fill: number; fillStyle: WbItem["fillStyle"];
+  strokeStyle: WbItem["strokeStyle"]; roughness: number; round: boolean;
+  rectCornerRadius: number; size: number; fontSize: number; opacity: number;
+  font: WbItem["font"]; startArrow?: WbArrowhead; endArrow?: WbArrowhead;
+  arrowRoute: WbConnectorRoute; cornerRadius: number; edgeJumps: boolean; flow: boolean;
+}
 
 interface UiRect { x: number; y: number; w: number; h: number }
 
@@ -236,6 +257,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     arrowRoute: "bezier" as WbConnectorRoute, cornerRadius: 14,
     edgeJumps: true, flow: false,
   };
+  /** In-memory object style copied with Ctrl+Alt+C (Excalidraw-style). */
+  private copiedStyle: WbStyleSnapshot | null = null;
 
   // Clickable UI regions rebuilt per frame.
   private toolRects: { id: string; r: UiRect }[] = [];
@@ -337,11 +360,13 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         arrowRoute: i.arrowRoute, cornerRadius: i.cornerRadius,
         edgeJumps: i.edgeJumps, flow: i.flow, rectCornerRadius: i.rectCornerRadius,
         font: i.font, fontSize: i.fontSize, nPoints: i.points ? i.points.length / 2 : undefined,
-        text: i.text, boundText: i.boundText, group: i.group,
+        points: i.points?.map((v) => +v.toFixed(2)),
+        text: i.text, boundText: i.boundText, group: i.group, asset: i.asset,
         bindStart: i.bindStart, bindEnd: i.bindEnd, link: i.link,
         spans: i.spans, boundSpans: i.boundSpans,
       })),
       cam: this.wb.cam,
+      active: this.active,
       tool: this.tool,
       draft: this.draft?.kind ?? null,
       held: this.pointerHeld,
@@ -361,6 +386,22 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       redoDepth: this.redoStack.length,
       grid: this.wbGrid,
       gridSize: this.gridSize,
+      ui: {
+        toolbar: this.toolbarRect,
+        tools: this.toolRects,
+        panel: this.panelRect,
+        props: this.propRects,
+        zoom: this.zoomRects,
+        fmtBar: this.fmtBar,
+      },
+      menu: this.menu ? {
+        hover: this.menu.hover, openSub: this.menu.openSub, subHover: this.menu.subHover,
+        rect: this.menuRect, subRect: this.subMenuRect,
+        entries: this.menu.entries.map(e => e === "sep" ? "sep" : ({
+          label: e.label, key: e.key, enabled: e.enabled,
+          submenu: e.submenu?.map(s => s === "sep" ? "sep" : ({ label: s.label, key: s.key, enabled: s.enabled })),
+        })),
+      } : null,
     };
   }
 
@@ -464,6 +505,13 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     for (let i = this.wb.items.length - 1; i >= 0; i--) {
       const it = this.wb.items[i]!;
       const pickTol = it.kind === "ellipse" && it.fill < 0 ? 2 : tol;
+      if ((it.kind === "line" || it.kind === "arrow") && it.boundText) {
+        const lf = connectorTextLayout(it, this.wb.items, this.measure, this.wb.cam.zoom).frame;
+        const f0 = frameOf(it, this.measure);
+        const c0 = frameCenter(f0);
+        const p = it.angle ? unrot(wx, wy, c0.x, c0.y, it.angle) : { x: wx, y: wy };
+        if (p.x >= lf.x && p.x <= lf.x + lf.w && p.y >= lf.y && p.y <= lf.y + lf.h) return it;
+      }
       if (hitItem(it, wx, wy, pickTol / this.wb.cam.zoom, this.measure, this.wb.items, this.wb.cam.zoom)) return it;
     }
     return null;
@@ -646,8 +694,6 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
       const wx = this.s2wX(e.clientX);
       const wy = this.s2wY(e.clientY);
-      const z = this.wb.cam.zoom;
-
       // Middle button always pans; right button opens the context menu.
       if (e.button === 1 || this.spaceHeld || this.tool === "hand") {
         if (e.button !== 2) {
@@ -1027,7 +1073,15 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         case "vertex": {
           this.draft = null;
           const it = d.item!;
-          if (d.moved) {
+          if (!d.moved) {
+            // A click without a drag must not silently detach a bound endpoint
+            // or insert a midpoint — those mutations only exist to make the
+            // drag continuous. Restore the exact pre-press state.
+            this.wb.items = JSON.parse(JSON.stringify(d.items0 ?? this.wb.items)) as WbItem[];
+            this.dirty();
+            break;
+          }
+          {
             const pts = it.points!;
             const n = pts.length / 2;
             if (d.vIdx === 0 || d.vIdx === n - 1) {
@@ -1140,6 +1194,16 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     };
     window.addEventListener("textinput", onText);
     this.unsubs.push(() => window.removeEventListener("textinput", onText));
+
+    // OS file drops insert image assets at the current cursor position. The
+    // native drop event carries only a path, not final drop coordinates.
+    const onDropFile = (ev: Event) => {
+      if (!this.active) return;
+      const path = (ev as { path?: string }).path;
+      if (typeof path === "string" && path) this.insertImageFiles([path]);
+    };
+    window.addEventListener("dropfile", onDropFile);
+    this.unsubs.push(() => window.removeEventListener("dropfile", onDropFile));
   }
 
   private newItem(kind: WbItemKind, x: number, y: number): WbItem {
@@ -1196,6 +1260,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl) {
+      if (e.altKey && k.toLowerCase() === "c") { this.copyStyle(); return true; }
+      if (e.altKey && k.toLowerCase() === "v") { this.pasteStyle(); return true; }
       switch (k.toLowerCase()) {
         case "z": if (e.shiftKey) this.redo(); else this.undo(); return true;
         case "y": this.redo(); return true;
@@ -1204,6 +1270,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         case "x": this.copySelection(true); return true;
         case "v": this.paste(); return true;
         case "d": this.duplicate(); return true;
+        case "i": void this.insertImageDialog(); return true;
         case "g": if (e.shiftKey) this.ungroup(); else this.group(); return true;
         case "]": this.reorder(e.shiftKey ? "front" : "fwd"); return true;
         case "[": this.reorder(e.shiftKey ? "back" : "bwd"); return true;
@@ -1495,6 +1562,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   /** Drag a linear vertex; endpoints re-bind (or detach) on release. A
    *  fractional `idx` marks a segment midpoint — inserting a bend there. */
   private startVertexDrag(it: WbItem, idx: number, e: PointerEvent): void {
+    // Capture the pre-drag board before materializing a midpoint/bound
+    // endpoint — those provisional mutations must be inside the undo window.
+    const items0 = this.cloneItems();
     const pts = it.points!;
     if (idx !== Math.floor(idx)) {
       // Bend insert: the midpoint handle becomes a real vertex.
@@ -1516,7 +1586,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       if (idx === 0) it.bindStart = undefined; else it.bindEnd = undefined;
     }
     this.draft = {
-      kind: "vertex", item: it, vIdx: idx, items0: this.cloneItems(),
+      kind: "vertex", item: it, vIdx: idx, items0,
       startWX: this.s2wX(e.clientX), startWY: this.s2wY(e.clientY),
       sx0: e.clientX, sy0: e.clientY, moved: false,
     };
@@ -1736,9 +1806,10 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private insertEditText(s: string, kind?: string): void {
     const e = this.editing;
     if (!e) return;
-    // oxlint-disable-next-line no-control-regex — textinput delivers control
-    // chars for named keys (\x08 Backspace, \x7f Delete, \t Tab) which would
-    // otherwise rasterize as tofu; \r normalizes to \n like the doc editor.
+    // Textinput delivers control chars for named keys (\x08 Backspace, \x7f
+    // Delete, \t Tab) which would otherwise rasterize as tofu; \r normalizes
+    // to \n like the doc editor.
+    // oxlint-disable-next-line no-control-regex
     s = s.replace(/\r\n?/g, "\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
     if (e.field === "link") s = s.replace(/\n+/g, "");
     if (!s) return;
@@ -1806,7 +1877,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       const inherited = has(styleAt(spans, lo));
       const cur = e.pending?.[k] !== undefined ? !!e.pending[k] : inherited;
       const next = !cur;
-      const p: Partial<WbSpanStyle> = { ...(e.pending ?? {}) };
+      const p: Partial<WbSpanStyle> = { ...e.pending };
       if (next === inherited) delete p[k]; else p[k] = next;
       e.pending = Object.keys(p).length ? p : null;
       this.blinkT = 0;
@@ -1828,7 +1899,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const it = this.editItem()!;
     const field = e.field as SpanField;
     if (e.caret === e.anchor) {
-      const p: Partial<WbSpanStyle> = { ...(e.pending ?? {}) };
+      const p: Partial<WbSpanStyle> = { ...e.pending };
       if (v === undefined) delete p[k]; else (p as Record<string, unknown>)[k] = v;
       e.pending = Object.keys(p).length ? p : null;
       this.dirty();
@@ -1893,6 +1964,16 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     if (cut && this.deleteSel()) this.dirty();
   }
 
+  /** Layout frame/item used by the editor hit-map. Connector labels use a
+   *  compact path-centered probe frame rather than the connector AABB. */
+  private editGeom(it: WbItem, field: SpanField): { item: WbItem; frame: Frame; lay: ReturnType<typeof richLayout> } {
+    if (field === "boundText" && (it.kind === "line" || it.kind === "arrow")) {
+      const g = connectorTextLayout(it, this.wb.items, this.measure, this.wb.cam.zoom);
+      return { item: g.item, frame: g.frame, lay: g.lay };
+    }
+    return { item: it, frame: frameOf(it, this.measure), lay: richLayout(it, field, this.measure) };
+  }
+
   /** Caret offset for a point inside the item being edited. */
   private caretAt(it: WbItem, sx: number, sy: number): number {
     const e = this.editing!;
@@ -1901,10 +1982,10 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const lx = this.s2wX(sx), ly = this.s2wY(sy);
     const p = it.angle ? unrot(lx, ly, c.x, c.y, it.angle) : { x: lx, y: ly };
     const field = (e.field === "boundText" ? "boundText" : "text") as SpanField;
-    const lay = richLayout(it, field, this.measure);
-    const startY = textStartY(it, field, f, lay);
-    const { line } = lineAtY(lay, p.y - startY);
-    const baseX = lineBaseX(it, field, f, line, lay);
+    const g = this.editGeom(it, field);
+    const startY = textStartY(g.item, field, g.frame, g.lay);
+    const { line } = lineAtY(g.lay, p.y - startY);
+    const baseX = lineBaseX(g.item, field, g.frame, line, g.lay);
     return offsetAtX(line, p.x - baseX, this.measure);
   }
 
@@ -2002,12 +2083,18 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     }
     switch (k) {
       case "Backspace": {
-        if (!this.deleteSel() && ed.caret > 0) this.deleteEditRange(ed.caret - 1, 1);
+        if (!this.deleteSel() && ed.caret > 0) {
+          const at = codepointLeft(this.editText(), ed.caret);
+          this.deleteEditRange(at, ed.caret - at);
+        }
         this.dirty();
         return true;
       }
       case "Delete": {
-        if (!this.deleteSel() && ed.caret < this.editText().length) this.deleteEditRange(ed.caret, 1);
+        if (!this.deleteSel() && ed.caret < this.editText().length) {
+          const next = codepointRight(this.editText(), ed.caret);
+          this.deleteEditRange(ed.caret, next - ed.caret);
+        }
         this.dirty();
         return true;
       }
@@ -2019,8 +2106,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         if (ed.field === "link") this.commitEdit();
         else this.insertEditText("  ");
         return true;
-      case "ArrowLeft": this.moveCaretTo(ed.caret - 1, e.shiftKey); return true;
-      case "ArrowRight": this.moveCaretTo(ed.caret + 1, e.shiftKey); return true;
+      case "ArrowLeft": this.moveCaretTo(codepointLeft(this.editText(), ed.caret), e.shiftKey); return true;
+      case "ArrowRight": this.moveCaretTo(codepointRight(this.editText(), ed.caret), e.shiftKey); return true;
       case "ArrowUp": this.moveCaretTo(ed.field === "link" ? 0 : this.lineDelta(-1), e.shiftKey); return true;
       case "ArrowDown": this.moveCaretTo(ed.field === "link" ? this.editText().length : this.lineDelta(1), e.shiftKey); return true;
       case "Home": this.moveCaretTo(this.lineStart(), e.shiftKey); return true;
@@ -2052,7 +2139,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private selectEditLine(it: WbItem): void {
     const ed = this.editing!;
     const field = (ed.field === "boundText" ? "boundText" : "text") as SpanField;
-    const { line } = lineForOff(richLayout(it, field, this.measure), ed.caret);
+    const { line } = lineForOff(this.editGeom(it, field).lay, ed.caret);
     ed.anchor = line.start;
     ed.caret = line.end;
     this.blinkT = 0;
@@ -2072,7 +2159,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private lineRangeAt(it: WbItem, off: number): [number, number] {
     const ed = this.editing!;
     const field = (ed.field === "boundText" ? "boundText" : "text") as SpanField;
-    const { line } = lineForOff(richLayout(it, field, this.measure), off);
+    const { line } = lineForOff(this.editGeom(it, field).lay, off);
     return [line.start, line.end];
   }
 
@@ -2124,13 +2211,67 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const it = this.editItem()!;
     const e = this.editing!;
     const field = (e.field === "boundText" ? "boundText" : "text") as SpanField;
-    const lay = richLayout(it, field, this.measure);
-    const f = frameOf(it, this.measure);
+    const g = this.editGeom(it, field);
+    const lay = g.lay;
+    const f = g.frame;
     const { line, li } = lineForOff(lay, e.caret);
     const next = lay.lines[li + dir];
     if (!next) return e.caret;
-    const targetW = lineBaseX(it, field, f, line, lay) + xInLine(line, e.caret, this.measure);
-    return offsetAtX(next, targetW - lineBaseX(it, field, f, next, lay), this.measure);
+    const targetW = lineBaseX(g.item, field, f, line, lay) + xInLine(line, e.caret, this.measure);
+    return offsetAtX(next, targetW - lineBaseX(g.item, field, f, next, lay), this.measure);
+  }
+
+  // ── image insertion ──────────────────────────────────────────────────────────
+
+  /** Insert image files at the current cursor (or canvas center when the
+   *  pointer is outside). Files are normalized into content-addressed PNG
+   *  assets; one undo step covers a multi-file insert. */
+  insertImageFilesPublic(paths: string[]): number {
+    return this.insertImageFiles(paths);
+  }
+
+  private insertImageFiles(paths: string[], sx?: number, sy?: number): number {
+    if (!this.active || !paths.length) return 0;
+    const useCursor = sx === undefined || sy === undefined;
+    const px = useCursor ? (this.cursor.x || this.rect.x + this.rect.w / 2) : sx!;
+    const py = useCursor ? (this.cursor.y || this.rect.y + this.rect.h / 2) : sy!;
+    let wx = this.s2wX(px), wy = this.s2wY(py);
+    const snapshot = this.cloneItems();
+    const news: WbItem[] = [];
+    let failed = 0;
+    paths.forEach(path => {
+      try {
+        const img = saveImageAsset(new Uint8Array(readFileSync(path)));
+        if (!img) { failed++; return; }
+        const scale = Math.min(1, 480 / img.width, 360 / img.height);
+        const w = Math.max(8, img.width * scale), h = Math.max(8, img.height * scale);
+        const it = this.newItem("image", wx - w / 2, wy - h / 2);
+        it.asset = img.id;
+        it.w = w; it.h = h;
+        news.push(it);
+        wx += 24; wy += 24;
+      } catch {
+        failed++;
+      }
+    });
+    if (!news.length) {
+      if (failed) this.showToast(failed === 1 ? "Image decode failed" : `${failed} images failed to decode`);
+      return 0;
+    }
+    this.pushUndo(snapshot);
+    this.wb.items.push(...news);
+    this.selected = new Set(news.map(i => i.id));
+    this.dirty();
+    if (failed) this.showToast(`${failed} image${failed === 1 ? "" : "s"} skipped`);
+    return news.length;
+  }
+
+  private async insertImageDialog(): Promise<void> {
+    const paths = await downdraft.showOpenDialog?.({
+      title: "Insert image", multi: true,
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"] }],
+    });
+    if (paths?.length) this.insertImageFiles(paths);
   }
 
   // ── clipboard / ordering / grouping ──────────────────────────────────────────
@@ -2161,12 +2302,19 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const cy = this.s2wY(this.cursor.y || (this.rect.y + this.rect.h / 2));
     const dx = cx - (box.x + box.w / 2), dy = cy - (box.y + box.h / 2);
     const gid = newId("grp");
+    const idMap = new Map<string, string>();
+    src.forEach(i => idMap.set(i.id, newId("wb")));
     const news: WbItem[] = src.map((i) => {
       const it = JSON.parse(JSON.stringify(i)) as WbItem;
-      it.id = newId("wb");
+      it.id = idMap.get(i.id)!;
       it.x += dx; it.y += dy;
       if (i.group) it.group = `${i.group}+${gid}`;
-      it.bindStart = null; it.bindEnd = null;
+      // Connector bindings survive a copy only when their host was copied in
+      // the same selection; external hosts would otherwise capture the paste.
+      it.bindStart = it.bindStart && idMap.has(it.bindStart.id)
+        ? { ...it.bindStart, id: idMap.get(it.bindStart.id)! } : null;
+      it.bindEnd = it.bindEnd && idMap.has(it.bindEnd.id)
+        ? { ...it.bindEnd, id: idMap.get(it.bindEnd.id)! } : null;
       return it;
     });
     this.wb.items.push(...news);
@@ -2337,11 +2485,35 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const m = this.handleMask(d.handle!);
     const min = 4;
 
-    // Grid on → the dragged edges land on grid lines (unrotated frames only).
+    // Grid on → the dragged edges land on grid lines. Otherwise object
+    // snapping aligns the moving edge to other items' edges/centers.
     if (this.wbGrid && !angle && !alt) {
       const g = this.gridSize;
       if (m.ex !== 0) p.x = Math.round(p.x / g) * g;
       if (m.ey !== 0) p.y = Math.round(p.y / g) * g;
+      this.snapGuide = null;
+    } else if (!angle && !alt) {
+      const ids = new Set(d.resizeItems.map(r => r.it.id));
+      const others = this.wb.items.filter(i => !ids.has(i.id)).map(i => this.aabbOf(i));
+      const tol = 6 / this.wb.cam.zoom;
+      let bxv = 0, byv = 0;
+      let bxg: number | null = null, byg: number | null = null;
+      let bxd = tol, byd = tol;
+      others.forEach(f => {
+        [f.x, f.x + f.w / 2, f.x + f.w].forEach(c => {
+          const delta = c - p.x;
+          if (m.ex !== 0 && Math.abs(delta) <= bxd) { bxd = Math.abs(delta); bxv = delta; bxg = c; }
+        });
+        [f.y, f.y + f.h / 2, f.y + f.h].forEach(c => {
+          const delta = c - p.y;
+          if (m.ey !== 0 && Math.abs(delta) <= byd) { byd = Math.abs(delta); byv = delta; byg = c; }
+        });
+      });
+      if (bxg !== null) p.x += bxv;
+      if (byg !== null) p.y += byv;
+      this.snapGuide = bxg !== null || byg !== null ? { gx: bxg, gy: byg } : null;
+    } else {
+      this.snapGuide = null;
     }
 
     // Anchor = opposite edge (local coords).
@@ -2486,6 +2658,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         { label: "Cut", key: "Ctrl+X", enabled: true, action: () => this.copySelection(true) },
         { label: "Duplicate", key: "Ctrl+D", enabled: true, action: () => this.duplicate() },
         "sep",
+        { label: "Copy style", key: "Ctrl+Alt+C", enabled: true, action: () => this.copyStyle() },
+        { label: "Paste style", key: "Ctrl+Alt+V", enabled: this.copiedStyle !== null, action: () => this.pasteStyle() },
+        "sep",
         { label: "Bring forward", key: "Ctrl+]", enabled: true, action: () => this.reorder("fwd") },
         { label: "Send backward", key: "Ctrl+[", enabled: true, action: () => this.reorder("bwd") },
         { label: "Bring to front", enabled: true, action: () => this.reorder("front") },
@@ -2509,6 +2684,11 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       if (!multi) {
         const it = sel[0]!;
         entries.push("sep",
+          { label: it.kind === "line" || it.kind === "arrow"
+              ? (it.boundText ? "Edit label" : "Add label")
+              : (it.boundText ? "Edit text" : "Add text"),
+            key: "Enter", enabled: it.kind !== "image" && it.kind !== "stroke",
+            action: () => this.openEditFor(it) },
           { label: it.link ? "Edit link…" : "Add link…", enabled: true, action: () => this.openLinkEdit(it) },
         );
         if (it.link) {
@@ -2525,6 +2705,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       );
     } else {
       entries.push(
+        { label: "Insert image…", key: "Ctrl+I", enabled: true, action: () => void this.insertImageDialog() },
         { label: "Paste", key: "Ctrl+V", enabled: this.clipboard.length > 0, action: () => this.paste() },
         { label: "Select all", key: "Ctrl+A", enabled: this.wb.items.length > 0, action: () => { this.selected = new Set(this.wb.items.map((i) => i.id)); } },
         "sep",
@@ -2560,6 +2741,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     if (id === "undo") { this.undo(); return; }
     if (id === "redo") { this.redo(); return; }
     if (id === "grid") { this.wb.grid = !this.wbGrid; this.dirty(); return; }
+    if (id === "image") { void this.insertImageDialog(); return; }
     this.tool = id as Tool;
   }
 
@@ -2616,6 +2798,91 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const sel = this.selectionItems();
     if (!sel.length) { this.zoomToFit(); return; }
     this.zoomTo(combineAABBs(sel.map((i) => this.aabbOf(i))));
+  }
+
+  private styleFromItem(it: WbItem): WbStyleSnapshot {
+    return {
+      color: it.color, fill: it.fill, fillStyle: it.fillStyle,
+      strokeStyle: it.strokeStyle, roughness: it.roughness, round: it.round,
+      rectCornerRadius: it.rectCornerRadius ?? this.style.rectCornerRadius,
+      size: it.size, fontSize: it.fontSize ?? (it.kind === "text" || it.kind === "sticky" ? it.size : this.style.fontSize),
+      opacity: it.opacity ?? 1, font: it.font, startArrow: it.startArrow, endArrow: it.endArrow,
+      arrowRoute: it.arrowRoute ?? this.style.arrowRoute,
+      cornerRadius: it.cornerRadius ?? this.style.cornerRadius,
+      edgeJumps: it.edgeJumps ?? this.style.edgeJumps,
+      flow: it.flow ?? this.style.flow,
+    };
+  }
+
+  /** Copy the first selected object's appearance for later paste. */
+  private copyStyle(): void {
+    const it = this.selectionItems()[0];
+    if (!it) return;
+    this.copiedStyle = this.styleFromItem(it);
+    this.toast = { text: "Style copied", t: 1.6 };
+    this.dirty();
+  }
+
+  /** Apply the copied appearance to the current selection. Kind-specific
+   *  properties only land on compatible objects; with no selection it simply
+   *  becomes the default style for newly drawn items. */
+  private pasteStyle(): void {
+    const st = this.copiedStyle;
+    if (!st) return;
+    const sel = this.selectionItems();
+    if (sel.length) this.pushUndo();
+    this.style.color = st.color;
+    this.style.fill = st.fill;
+    this.style.fillStyle = st.fillStyle;
+    this.style.strokeStyle = st.strokeStyle;
+    this.style.roughness = st.roughness;
+    this.style.round = st.round;
+    this.style.rectCornerRadius = st.rectCornerRadius;
+    this.style.size = st.size;
+    this.style.fontSize = st.fontSize;
+    this.style.opacity = st.opacity;
+    this.style.font = st.font;
+    if (st.endArrow) this.style.endArrow = st.endArrow;
+    this.style.arrowRoute = st.arrowRoute;
+    this.style.cornerRadius = st.cornerRadius;
+    this.style.edgeJumps = st.edgeJumps;
+    this.style.flow = st.flow;
+
+    sel.forEach(it => {
+      it.color = st.color;
+      it.opacity = st.opacity;
+      if (CLOSED_KINDS.includes(it.kind)) {
+        it.fill = st.fill;
+        if (it.kind !== "sticky") it.fillStyle = st.fillStyle;
+      }
+      if (it.kind !== "text" && it.kind !== "sticky") it.size = st.size;
+      if (it.kind !== "text") it.strokeStyle = st.strokeStyle;
+      if (it.kind !== "text") it.roughness = st.roughness;
+      if (it.kind === "rect" || LINEAR_KINDS.includes(it.kind)) it.round = st.round;
+      if (it.kind === "rect") it.rectCornerRadius = st.rectCornerRadius;
+      if (it.kind === "text" || it.kind === "sticky" || LINEAR_KINDS.includes(it.kind) || it.boundText !== undefined) {
+        it.font = st.font;
+        if (it.kind === "text" || it.kind === "sticky") {
+          it.size = st.fontSize;
+          if (it.kind === "text") {
+            const f = textFrame(it, this.measure);
+            it.w = f.w; it.h = f.h;
+          }
+        } else {
+          it.fontSize = st.fontSize;
+        }
+      }
+      if (LINEAR_KINDS.includes(it.kind)) {
+        it.arrowRoute = st.arrowRoute;
+        it.cornerRadius = st.cornerRadius;
+        it.edgeJumps = st.edgeJumps;
+        it.flow = st.flow;
+        it.startArrow = st.startArrow;
+        it.endArrow = st.endArrow;
+      }
+    });
+    this.toast = { text: sel.length ? "Style pasted" : "Default style updated", t: 1.6 };
+    this.dirty();
   }
 
   /** Property-panel apply: updates the selection AND the draw defaults. */
@@ -3078,11 +3345,10 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   }
 
   private drawToolbar(pt: WbPainter, t: ReturnType<typeof tokens>): void {
-    const p = this.pass;
     // Shrink buttons on narrow canvases so the island never overflows.
     const btn = this.rect.w < 560 ? 24 : 30, pad = 5;
     const toolsW = TOOLS.length * (btn + 2);
-    const w = pad * 2 + (btn + 2) + 10 + toolsW + 10 + 2 * (btn + 2) + 10 + (btn + 2);
+    const w = pad * 2 + (btn + 2) + 10 + toolsW + 10 + 2 * (btn + 2) + 10 + 2 * (btn + 2);
     const x = Math.max(this.rect.x + 8, this.rect.x + (this.rect.w - w) / 2);
     const y = this.rect.y + 8;
     this.island(x, y, w, 42, t);
@@ -3102,7 +3368,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.toolBtn(cx, y + 6, btn, "undo", false, t, pt); cx += btn + 2;
     this.toolBtn(cx, y + 6, btn, "redo", false, t, pt); cx += btn + 2;
     cx = this.divider(cx, y, t);
-    this.toolBtn(cx, y + 6, btn, "grid", this.wbGrid, t, pt);
+    this.toolBtn(cx, y + 6, btn, "grid", this.wbGrid, t, pt); cx += btn + 2;
+    this.toolBtn(cx, y + 6, btn, "image", false, t, pt);
 
     // Tooltip on hover.
     const hov = this.toolRects.find((tr) =>
@@ -3142,7 +3409,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   }
 
   /** Bottom-center status pill (export confirmations, etc.). */
-  private drawToast(pt: WbPainter, t: ReturnType<typeof tokens>): void {
+  private drawToast(pt: WbPainter, _t: ReturnType<typeof tokens>): void {
     const p = this.pass;
     const toast = this.toast!;
     const age = this.time - toast.t;
@@ -3183,14 +3450,15 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const it = this.editItem();
     if (!it) { this.fmtPopKind = null; return; }
     const field = e.field as SpanField;
-    const lay = richLayout(it, field, this.measure);
-    const f = frameOf(it, this.measure);
+    const g = this.editGeom(it, field);
+    const lay = g.lay;
+    const f = g.frame;
     const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
     const { line } = lineForOff(lay, lo);
-    const startWY = textStartY(it, field, f, lay);
+    const startWY = textStartY(g.item, field, f, lay);
     // Anchor at the selection's left edge, above its first line — rotated
     // items project unrotated (the bar itself is screen-space).
-    const baseW = lineBaseX(it, field, f, line, lay);
+    const baseW = lineBaseX(g.item, field, f, line, lay);
     const sx0 = this.w2sX(baseW + xInLine(line, lo, this.measure));
     const sy0 = this.w2sY(startWY + line.y);
     const spans = this.editSpans();
@@ -3941,6 +4209,12 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       case "eraser":
         p.roundedRect(cx - 6, cy - 4, 12, 8, 2, c);
         p.rect(cx - 6, cy, 12, 1.2, hex(t.bgElev));
+        break;
+      case "image":
+        p.roundedRect(cx - 6, cy - 5, 12, 10, 2, c);
+        p.roundedRect(cx - 4.5, cy - 3.5, 9, 7, 1, hex(t.bgElev));
+        pt.fillPoly([cx - 4, cy + 3, cx - 1, cy - 1, cx + 1, cy + 1, cx + 4, cy - 2, cx + 4, cy + 3], c);
+        p.ellipse(cx - 2.5, cy - 2.2, 1.6, 1.6, c);
         break;
       case "undo":
         pt.strokePath([cx - 5, cy - 2, cx - 5, cy + 3, cx - 1, cy + 6, cx + 4, cy + 6], 1.3, c);

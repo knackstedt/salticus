@@ -12,6 +12,7 @@ import {
   LINE_H, faceFor, wbFontSize,
   type MeasureFn, type WbFont, type WbItem, type WbSpan, type WbSpanStyle,
 } from "./model";
+import { connectorBasePoints, pointAtPolylineFraction, type Frame } from "./geometry";
 
 export type SpanField = "text" | "boundText";
 
@@ -458,6 +459,39 @@ export function lineBaseX(it: WbItem, field: SpanField, f: { x: number; w: numbe
   line: RichLine, lay: RichLayout): number {
   const bound = field === "boundText" && it.kind !== "sticky";
   return bound ? f.x + f.w / 2 - line.w / 2 : f.x + lay.padX;
+}
+
+// ── connector labels ─────────────────────────────────────────────────────────
+
+export interface ConnectorTextLayout {
+  /** Probe item with the compact label width used for wrapping. */
+  item: WbItem;
+  /** Unrotated world-space label frame centered on the connector path. */
+  frame: Frame;
+  lay: RichLayout;
+}
+
+/** Layout geometry for a line/arrow label. Unlike container text, connector
+ *  labels belong at the arc-length midpoint of the routed path and use a
+ *  compact text-measured width instead of the connector's whole AABB. */
+export function connectorTextLayout(it: WbItem, items: WbItem[], measure: MeasureFn, zoom = 1): ConnectorTextLayout {
+  const text = it.boundText ?? "";
+  const basePx = wbFontSize(it);
+  let widest = 0;
+  text.split("\n").forEach(line => {
+    widest = Math.max(widest, measure(it.font, basePx, line, 400, false));
+  });
+  const w = Math.max(56, Math.min(240, widest + 24));
+  const probe: WbItem = { ...it, w, h: 1000 };
+  const lay = richLayout(probe, "boundText", measure);
+  const pts = connectorBasePoints(it, items, measure, zoom);
+  const mid = pointAtPolylineFraction(pts, 0.5);
+  const h = lay.textH + 16;
+  return {
+    item: probe,
+    frame: { x: mid.x - w / 2, y: mid.y - h / 2, w, h },
+    lay,
+  };
 }
 
 // ── caret math ────────────────────────────────────────────────────────────────

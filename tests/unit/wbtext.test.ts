@@ -11,7 +11,7 @@ import {
   commitSpans, insertSpans, insertSpansAt, lineAtY, lineBaseX, lineForOff,
   mergeSpans, offsetAtX, rangeAllHave, rangeAttr, richLayout, sliceSpans,
   spansOf, spliceSpans, stEq, stNorm, styleAt, styleSpans, textStartY,
-  xInLine, type SpanField,
+  xInLine,
 } from "../../src/wb/richtext";
 import { textFrame } from "../../src/wb/geometry";
 
