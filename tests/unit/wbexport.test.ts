@@ -36,4 +36,34 @@ describe("whiteboard selection export", () => {
     expect(svg).toContain('points="100,40 500,340"');
     expect(svg).not.toContain('width="100" height="80"');
   });
+
+  test("routed and styled connectors export matching vector geometry", () => {
+    const arrow: WbItem = {
+      id: "route", kind: "arrow", x: 0, y: 0, w: 120, h: 80,
+      points: [0, 0, 120, 80],
+      color: 0, fill: -1, fillStyle: "hachure", strokeStyle: "solid",
+      roughness: 0, size: 2, opacity: 1, angle: 0, round: false,
+      arrowRoute: "grid", cornerRadius: 0, endArrow: "none",
+    };
+    const wb: WbContent = { v: 3, cam: { x: 0, y: 0, zoom: 1 }, items: [arrow] };
+    const grid = wbSvg(wb, measure);
+    const pts = grid.match(/<polyline points="([^"]+)/)![1]!.trim().split(/\s+/);
+    expect(pts.length).toBeGreaterThanOrEqual(4);
+    expect(pts[1]).toBe("60,0");
+
+    arrow.strokeStyle = "double";
+    const doubles = wbSvg(wb, measure).match(/<polyline /g) ?? [];
+    expect(doubles.length).toBe(2);
+
+    arrow.strokeStyle = "wavy";
+    const wavyPts = wbSvg(wb, measure).match(/<polyline points="([^"]+)/)![1]!.trim().split(/\s+/);
+    expect(wavyPts.length).toBeGreaterThan(20);
+
+    arrow.strokeStyle = "outlined";
+    const outlined = wbSvg(wb, measure);
+    expect(outlined).toContain('stroke="#ffffff"');
+
+    arrow.strokeStyle = "dashed";
+    expect(wbSvg(wb, measure)).toContain("stroke-dasharray");
+  });
 });

@@ -12,8 +12,9 @@ import { newId } from "../app/store";
 
 export type WbItemKind = "stroke" | "rect" | "diamond" | "ellipse" | "line" | "arrow" | "text" | "sticky" | "image";
 export type WbFillStyle = "none" | "hachure" | "cross" | "solid";
-export type WbStrokeStyle = "solid" | "dashed" | "dotted";
+export type WbStrokeStyle = "solid" | "double" | "dashed" | "dotted" | "wavy" | "outlined";
 export type WbArrowhead = "none" | "arrow" | "triangle" | "dot";
+export type WbConnectorRoute = "linear" | "bezier" | "grid";
 export type WbFont = "hand" | "inter" | "mono";
 
 export const LINE_H = 1.25; // line height as a multiple of font size
@@ -139,6 +140,14 @@ export interface WbItem {
   /** Arrow endpoint bindings — keep arrows attached to shapes. */
   bindStart?: WbBinding | null;
   bindEnd?: WbBinding | null;
+  /** Connector routing for line/arrow items. Undefined = legacy linear. */
+  arrowRoute?: WbConnectorRoute;
+  /** Grid-route corner radius, world px. */
+  cornerRadius?: number;
+  /** Grid connectors hop where they cross other connectors. */
+  edgeJumps?: boolean;
+  /** Animate dashed/dotted/wavy connector strokes along the path. */
+  flow?: boolean;
   /** image items: raster asset id — <workspace>/assets/<id>.png. */
   asset?: string;
   /** Hyperlink — https://… opens externally; [[Title]] or a bare page title
@@ -184,8 +193,9 @@ export function emptyWhiteboard(): WbContent {
 }
 
 const FILL_STYLES: WbFillStyle[] = ["none", "hachure", "cross", "solid"];
-const STROKE_STYLES: WbStrokeStyle[] = ["solid", "dashed", "dotted"];
+const STROKE_STYLES: WbStrokeStyle[] = ["solid", "double", "dashed", "dotted", "wavy", "outlined"];
 const ARROWHEADS: WbArrowhead[] = ["none", "arrow", "triangle", "dot"];
+const CONNECTOR_ROUTES: WbConnectorRoute[] = ["linear", "bezier", "grid"];
 const FONTS: WbFont[] = ["hand", "inter", "mono"];
 
 /** v2 span colors indexed STROKE_COLORS; v3 indexes the shared inline-text
@@ -267,6 +277,11 @@ export function normalizeWbItem(raw: Partial<WbItem> & { kind: WbItemKind }, leg
     endArrow: ARROWHEADS.includes(raw.endArrow as WbArrowhead) ? raw.endArrow : (raw.kind === "arrow" ? "arrow" : "none"),
     bindStart: raw.bindStart ?? null,
     bindEnd: raw.bindEnd ?? null,
+    arrowRoute: CONNECTOR_ROUTES.includes(raw.arrowRoute as WbConnectorRoute) ? raw.arrowRoute : undefined,
+    cornerRadius: typeof raw.cornerRadius === "number" && isFinite(raw.cornerRadius)
+      ? Math.max(0, Math.min(96, raw.cornerRadius)) : undefined,
+    edgeJumps: raw.edgeJumps === true,
+    flow: raw.flow === true,
     asset: raw.asset,
     link: typeof raw.link === "string" && raw.link ? raw.link : undefined,
   };

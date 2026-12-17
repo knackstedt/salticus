@@ -24,12 +24,13 @@ import { newId, store } from "../app/store";
 import {
   emptyWhiteboard, newWbItem, normalizeLinear, normalizeStroke, normalizeWbContent,
   normalizeWbItem, wbFontSize,
-  type WbArrowhead, type WbContent, type WbFont, type WbItem, type WbItemKind,
+  type WbArrowhead, type WbConnectorRoute, type WbContent, type WbFont, type WbItem, type WbItemKind,
   type WbSpan, type WbSpanStyle,
 } from "./model";
 import {
   combineAABBs, frameOf, frameCenter, hitItem, eraserHits,
   resolvedPoints, rot, snapDelta, textFrame, unrot, faceFor, LINE_H,
+  connectorBasePoints, pointAtPolylineFraction,
   type Frame,
 } from "./geometry";
 import {
@@ -232,6 +233,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     strokeStyle: "solid" as WbItem["strokeStyle"], roughness: 1,
     round: false, size: 2.5, fontSize: 20, opacity: 1,
     font: "hand" as WbItem["font"], endArrow: "arrow" as WbArrowhead,
+    arrowRoute: "bezier" as WbConnectorRoute, cornerRadius: 14,
+    edgeJumps: true, flow: false,
   };
 
   // Clickable UI regions rebuilt per frame.
@@ -331,6 +334,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         fill: i.fill, fillStyle: i.fillStyle, strokeStyle: i.strokeStyle,
         roughness: i.roughness, opacity: i.opacity, size: i.size,
         startArrow: i.startArrow, endArrow: i.endArrow,
+        arrowRoute: i.arrowRoute, cornerRadius: i.cornerRadius,
+        edgeJumps: i.edgeJumps, flow: i.flow,
         font: i.font, fontSize: i.fontSize, nPoints: i.points ? i.points.length / 2 : undefined,
         text: i.text, boundText: i.boundText, group: i.group,
         bindStart: i.bindStart, bindEnd: i.bindEnd, link: i.link,
@@ -386,6 +391,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       images: (a) => this.imgCache?.getRegion(a) ?? null,
       w2sX: (x) => this.w2sX(x), w2sY: (y) => this.w2sY(y), zoom: z,
       pixelScale: this.dpr,
+      time: this.time,
       // Visible world rect (+ the same 40px margin as the item cull) — lets
       // hachure bound its sweep to on-screen lines.
       view: { x: this.wb.cam.x - 40, y: this.wb.cam.y - 40,
@@ -1146,6 +1152,12 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     it.round = this.style.round;
     it.opacity = this.style.opacity;
     it.font = this.style.font;
+    if (kind === "line" || kind === "arrow") {
+      it.arrowRoute = this.style.arrowRoute;
+      it.cornerRadius = this.style.cornerRadius;
+      it.edgeJumps = this.style.edgeJumps;
+      it.flow = this.style.flow;
+    }
     if (kind === "arrow") it.endArrow = this.style.endArrow;
     else if (kind === "line") it.endArrow = "none";
     return it;
@@ -1425,6 +1437,22 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     };
   }
 
+  /** Midpoint of one raw connector segment in local-world coordinates.
+   *  Routed connectors sample the visible path proportionally instead of the
+   *  invisible straight chord. */
+  private routedSegmentMidpoint(it: WbItem, seg: number): { x: number; y: number } {
+    const raw = resolvedPoints(it, this.wb.items, this.measure);
+    const rawSegs = Math.max(1, raw.length / 2 - 1);
+    if (!it.arrowRoute || it.arrowRoute === "linear") {
+      return {
+        x: (raw[seg * 2]! + raw[seg * 2 + 2]!) / 2,
+        y: (raw[seg * 2 + 1]! + raw[seg * 2 + 3]!) / 2,
+      };
+    }
+    const routed = connectorBasePoints(it, this.wb.items, this.measure);
+    return pointAtPolylineFraction(routed, (seg + 0.5) / rawSegs);
+  }
+
   /** Vertex (endpoint/midpoint) circles of the single selected linear item,
    *  screen coords — drawio-style draggable connectors/vertices. */
   private vertexHandles(): { idx: number; x: number; y: number; mid: boolean }[] {
@@ -1442,13 +1470,13 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       return { x: this.w2sX(w.x), y: this.w2sY(w.y) };
     };
     const out: { idx: number; x: number; y: number; mid: boolean }[] = [];
-    const n = pts.length / 2;
     for (let i = 0; i + 1 < pts.length; i += 2) {
       const s = toScreen(pts[i]!, pts[i + 1]!);
       out.push({ idx: i / 2, x: s.x, y: s.y, mid: false });
       // Segment midpoint — dragging it inserts a bend (drawio-style).
       if (i + 3 < pts.length) {
-        const m = toScreen((pts[i]! + pts[i + 2]!) / 2, (pts[i + 1]! + pts[i + 3]!) / 2);
+        const rm = this.routedSegmentMidpoint(it, i / 2);
+        const m = toScreen(rm.x, rm.y);
         if (Math.hypot(m.x - s.x, m.y - s.y) > 14) out.push({ idx: i / 2 + 0.5, x: m.x, y: m.y, mid: true });
       }
     }
@@ -1470,9 +1498,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     if (idx !== Math.floor(idx)) {
       // Bend insert: the midpoint handle becomes a real vertex.
       const seg = Math.floor(idx);
-      const res = resolvedPoints(it, this.wb.items, this.measure);
-      const mx = (res[seg * 2]! + res[seg * 2 + 2]!) / 2 - it.x;
-      const my = (res[seg * 2 + 1]! + res[seg * 2 + 3]!) / 2 - it.y;
+      const rm = this.routedSegmentMidpoint(it, seg);
+      const mx = rm.x - it.x;
+      const my = rm.y - it.y;
       pts.splice((seg + 1) * 2, 0, mx, my);
       normalizeLinear(it);
       idx = seg + 1;
@@ -2273,11 +2301,11 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.dirty();
   }
 
-  /** Unrotated local frame — for bound linears this follows the resolved
-   *  (edge-clipped) endpoints rather than the stale raw frame. */
+  /** Unrotated local frame — linears use their routed geometry so curves,
+   *  grid stubs and rounded detours stay inside selection/export bounds. */
   private localFrame(it: WbItem): Frame {
-    if ((it.kind === "line" || it.kind === "arrow") && (it.bindStart || it.bindEnd)) {
-      const pts = resolvedPoints(it, this.wb.items, this.measure);
+    if (it.kind === "line" || it.kind === "arrow") {
+      const pts = connectorBasePoints(it, this.wb.items, this.measure);
       const cs: { x: number; y: number }[] = [];
       for (let i = 0; i + 1 < pts.length; i += 2) cs.push({ x: pts[i]!, y: pts[i + 1]! });
       if (cs.length) return combineAABBs(cs.map((p) => ({ x: p.x, y: p.y, w: 0, h: 0 })));
@@ -2631,6 +2659,26 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         forEach((i) => i.kind !== "text", (it) => { it.strokeStyle = value as WbItem["strokeStyle"]; });
         break;
       }
+      case "route": {
+        const v = value as WbConnectorRoute;
+        this.style.arrowRoute = v;
+        forEach((i) => LINEAR_KINDS.includes(i.kind), (it) => { it.arrowRoute = v; });
+        break;
+      }
+      case "jumps": {
+        const curLinear = sel.find((i) => LINEAR_KINDS.includes(i.kind));
+        const v = !(curLinear?.edgeJumps ?? this.style.edgeJumps);
+        this.style.edgeJumps = v;
+        forEach((i) => LINEAR_KINDS.includes(i.kind), (it) => { it.edgeJumps = v; });
+        break;
+      }
+      case "flow": {
+        const curLinear = sel.find((i) => LINEAR_KINDS.includes(i.kind));
+        const v = !(curLinear?.flow ?? this.style.flow);
+        this.style.flow = v;
+        forEach((i) => LINEAR_KINDS.includes(i.kind), (it) => { it.flow = v; });
+        break;
+      }
       case "rough": {
         const v = Number(value);
         this.style.roughness = v;
@@ -2704,10 +2752,10 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.framePending = true;
       return;
     }
-    if (id === "opacity") {
+    if (id === "opacity" || id === "radius") {
       // Begin a slider drag.
       this.draft = {
-        kind: "slider", sliderId: "opacity", startWX: 0, startWY: 0,
+        kind: "slider", sliderId: id, startWX: 0, startWY: 0,
         sx0: r.x, sy0: r.y, moved: false, items0: this.cloneItems(),
       };
       this.sliderMove(sx);
@@ -2720,12 +2768,19 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const d = this.draft;
     if (!d || d.kind !== "slider") return;
     const trackW = 96;
-    const v = Math.max(0.05, Math.min(1, (sx - d.sx0) / trackW));
+    const t = Math.max(0, Math.min(1, (sx - d.sx0) / trackW));
     const sel = this.selectionItems();
-    if (sel.length) {
-      sel.forEach(it => { it.opacity = Math.round(v * 100) / 100; });
+    if (d.sliderId === "radius") {
+      const v = Math.round(t * 32);
+      this.style.cornerRadius = v;
+      sel.forEach(it => {
+        if (LINEAR_KINDS.includes(it.kind)) it.cornerRadius = v;
+      });
+    } else {
+      const v = Math.max(0.05, Math.round(t * 100) / 100);
+      if (sel.length) sel.forEach(it => { it.opacity = v; });
+      this.style.opacity = v;
     }
-    this.style.opacity = Math.round(v * 100) / 100;
     this.draftMovedDirty();
   }
 
@@ -2769,10 +2824,16 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     return d;
   }
 
-  /** The toast fade (~2.7s) is the only time-driven visual — everything else
-   *  repaints on input wakes. */
+  /** Time-driven visuals: the short toast fade, plus connectors explicitly
+   *  marked as flowing. Flowing strokes are opt-in because they keep the
+   *  damage-driven render loop awake. */
   animating(): boolean {
-    return this.active && !this.disposed && this.toast !== null && this.time - this.toast.t < 3;
+    if (!this.active || this.disposed) return false;
+    if (this.toast !== null && this.time - this.toast.t < 3) return true;
+    const flowing = (it: WbItem | undefined) => !!it && it.flow === true &&
+      (it.kind === "line" || it.kind === "arrow") &&
+      (it.strokeStyle === "dashed" || it.strokeStyle === "dotted" || it.strokeStyle === "wavy");
+    return this.wb.items.some((it) => flowing(it)) || flowing(this.draft?.item);
   }
 
   /** A blinking edit caret is visible — blink flips mark a frame via
@@ -2818,7 +2879,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const vx1 = this.wb.cam.x + this.rect.w / z + 40, vy1 = this.wb.cam.y + this.rect.h / z + 40;
     this.wb.items.forEach(it => {
       if (this.exportIds && !this.exportIds.has(it.id)) return;
-      const f = frameOf(it, this.measure);
+      const f = it.kind === "line" || it.kind === "arrow" ? this.localFrame(it) : frameOf(it, this.measure);
       if (f.x > vx1 || f.x + f.w < vx0 || f.y > vy1 || f.y + f.h < vy0) return;
       pt.drawItem(it, this.wb.items, {
         edit: this.editing?.itemId === it.id && this.editing.field !== "link"
@@ -2878,13 +2939,18 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const d = this.draft;
     if (!d?.item?.points || d.item.points.length < 2) return;
     const it = d.item;
-    const p = it.points!;
-    const lx = it.x + p[p.length - 2]!, ly = it.y + p[p.length - 1]!;
     const end = this.linearPoint(this.s2wX(this.cursor.x), this.s2wY(this.cursor.y), false);
-    const [x0, y0] = pt.s(lx, ly);
-    const [x1, y1] = pt.s(end.x, end.y);
+    const ghost: WbItem = {
+      ...it,
+      points: [...it.points!, end.x - it.x, end.y - it.y],
+      bindEnd: undefined,
+    };
+    const routed = connectorBasePoints(ghost, this.wb.items, this.measure);
+    if (routed.length < 4) return;
+    const sp: number[] = [];
+    for (let i = 0; i + 1 < routed.length; i += 2) sp.push(this.w2sX(routed[i]!), this.w2sY(routed[i + 1]!));
     const color = withAlpha(STROKE_COLORS[it.color % STROKE_COLORS.length]!, 0.55);
-    pt.strokePath([x0, y0, x1, y1], Math.max(0.8, it.size * this.wb.cam.zoom * 0.55), color, [8, 6]);
+    pt.strokePath(sp, Math.max(0.8, it.size * this.wb.cam.zoom * 0.55), color, [8, 6]);
   }
 
   /** Port dots on the hovered connectable shape + a bind-target highlight
@@ -3357,7 +3423,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const cur = sel.length === 1 ? sel[0]! : null;
 
     const row = (label: string, h: number, draw: (y: number) => void) => rows.push({ label, h, draw });
-    const W = 224, x = this.rect.x + 10;
+    const W = 236, x = this.rect.x + 10;
     const segW = 26;
     const swPitch = 19; // swatch spacing — tight enough to fit row + expand btn
 
@@ -3377,13 +3443,14 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
     const segRow = (label: string, id: string,
       opts: { v: string; icon: (x: number, y: number, c: Rgba) => void; cur: boolean }[]): number => {
+      const bw = Math.max(20, Math.min(segW, Math.floor((W - 72) / Math.max(1, opts.length)) - 2));
       row(label, 24, (y) => {
         let bx = x + 64;
         opts.forEach(o => {
-          if (o.cur) p.roundedRect(bx, y, segW, 20, 5, hex(t.accentSoft));
-          o.icon(bx + segW / 2, y + 10, hex(o.cur ? t.accentText : t.textDim));
-          this.propRects.push({ id, value: o.v, r: { x: bx, y, w: segW, h: 20 } });
-          bx += segW + 2;
+          if (o.cur) p.roundedRect(bx, y, bw, 20, 5, hex(t.accentSoft));
+          o.icon(bx + bw / 2, y + 10, hex(o.cur ? t.accentText : t.textDim));
+          this.propRects.push({ id, value: o.v, r: { x: bx, y, w: bw, h: 20 } });
+          bx += bw + 2;
         });
       });
       return 24;
@@ -3442,10 +3509,25 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       segRow("Style", "ss", [
         { v: "solid", cur: (cur?.strokeStyle ?? this.style.strokeStyle) === "solid",
           icon: (ix, iy, c) => pt.strokePath([ix - 8, iy, ix + 8, iy], 1.2, c) },
+        { v: "double", cur: (cur?.strokeStyle ?? this.style.strokeStyle) === "double",
+          icon: (ix, iy, c) => {
+            pt.strokePath([ix - 8, iy - 2.4, ix + 8, iy - 2.4], 0.8, c);
+            pt.strokePath([ix - 8, iy + 2.4, ix + 8, iy + 2.4], 0.8, c);
+          } },
         { v: "dashed", cur: (cur?.strokeStyle ?? this.style.strokeStyle) === "dashed",
           icon: (ix, iy, c) => pt.strokePath([ix - 8, iy, ix + 8, iy], 1.2, c, [4, 3]) },
         { v: "dotted", cur: (cur?.strokeStyle ?? this.style.strokeStyle) === "dotted",
           icon: (ix, iy, c) => pt.strokePath([ix - 8, iy, ix + 8, iy], 1.4, c, "dot") },
+        { v: "wavy", cur: (cur?.strokeStyle ?? this.style.strokeStyle) === "wavy",
+          icon: (ix, iy, c) => pt.strokePath([
+            ix - 8, iy, ix - 5, iy - 3, ix - 2, iy, ix + 1, iy + 3,
+            ix + 4, iy, ix + 7, iy - 3, ix + 8, iy - 2,
+          ], 1, c) },
+        { v: "outlined", cur: (cur?.strokeStyle ?? this.style.strokeStyle) === "outlined",
+          icon: (ix, iy, c) => {
+            pt.strokePath([ix - 8, iy, ix + 8, iy], 2.5, c);
+            pt.strokePath([ix - 8, iy, ix + 8, iy], 1, hex(t.bgElev));
+          } },
       ]);
       segRow("Sloppy", "rough", [
         { v: "0", cur: (cur?.roughness ?? this.style.roughness) === 0,
@@ -3492,6 +3574,53 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       })));
     }
     if (hasLinear) {
+      const linearCur = cur && LINEAR_KINDS.includes(cur.kind) ? cur : sel.find((i) => LINEAR_KINDS.includes(i.kind));
+      const routeCur = linearCur?.arrowRoute ?? (this.tool === "line" && !sel.length ? "linear" : this.style.arrowRoute);
+      segRow("Route", "route", [
+        { v: "linear", cur: routeCur === "linear",
+          icon: (ix, iy, c) => pt.strokePath([ix - 7, iy + 5, ix + 7, iy - 5], 1.1, c) },
+        { v: "bezier", cur: routeCur === "bezier",
+          icon: (ix, iy, c) => {
+            const q: number[] = [];
+            for (let i = 0; i <= 8; i++) {
+              const u = i / 8, v = 1 - u;
+              q.push(
+                v * v * (ix - 8) + 2 * v * u * ix + u * u * (ix + 8),
+                v * v * (iy + 5) + 2 * v * u * (iy - 8) + u * u * (iy + 5),
+              );
+            }
+            pt.strokePath(q, 1.1, c);
+          } },
+        { v: "grid", cur: routeCur === "grid",
+          icon: (ix, iy, c) => pt.strokePath([ix - 8, iy + 5, ix - 8, iy - 5, ix + 2, iy - 5, ix + 2, iy + 1, ix + 8, iy + 1], 1.1, c) },
+      ]);
+
+      const radius = linearCur?.cornerRadius ?? this.style.cornerRadius;
+      row("Radius", 24, (y) => {
+        const tx = x + 64, tw = 96;
+        const v = Math.max(0, Math.min(1, radius / 32));
+        p.roundedRect(tx, y + 8, tw, 4, 2, hex(t.bgHover));
+        p.roundedRect(tx, y + 8, tw * v, 4, 2, hex(t.accent));
+        p.roundedRect(tx + tw * v - 5, y + 4, 10, 12, 5, [1, 1, 1, 0.9]);
+        this.pt(tx + tw + 6, y + 5, 10, `${Math.round(radius)}`, hex(t.textDim), pt);
+        this.propRects.push({ id: "radius", value: "", r: { x: tx - 4, y, w: tw + 8, h: 20 } });
+      });
+
+      row("Connect", 24, (y) => {
+        let bx = x + 64;
+        const toggle = (id: "jumps" | "flow", label: string, on: boolean) => {
+          const w = 68;
+          p.roundedRect(bx, y, w, 20, 5, hex(on ? t.accentSoft : t.bgHover));
+          const c = hex(on ? t.accentText : t.textDim);
+          const tw = pt.advance("inter:400:normal", 10, label);
+          this.pt(bx + (w - tw) / 2, y + 6, 10, label, c, pt);
+          this.propRects.push({ id, value: "", r: { x: bx, y, w, h: 20 } });
+          bx += w + 4;
+        };
+        toggle("jumps", "Jumps", linearCur?.edgeJumps ?? this.style.edgeJumps);
+        toggle("flow", "Motion", linearCur?.flow ?? this.style.flow);
+      });
+
       row("Heads", 24, (y) => {
         const start = cur?.startArrow ?? "none";
         const end = cur?.endArrow ?? this.style.endArrow;

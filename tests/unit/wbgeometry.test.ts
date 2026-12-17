@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { hitItem } from "../../src/wb/geometry";
+import {
+  clipHatchLine, connectorBasePoints, connectorRenderPoints, hitItem,
+  offsetPolyline, roundRectSdf, wavyPolyline,
+} from "../../src/wb/geometry";
 import type { WbItem } from "../../src/wb/model";
 
 const measure = () => 0;
@@ -9,6 +12,45 @@ const ellipse = (extra: Partial<WbItem> = {}): WbItem => ({
   color: 0, fill: -1, fillStyle: "hachure", strokeStyle: "solid",
   roughness: 0, size: 4, opacity: 1, angle: 0, round: false,
   ...extra,
+});
+
+describe("clipHatchLine", () => {
+  test("keeps rounded-rect hatch endpoints inside huge boxes", () => {
+    const f = { x: 0, y: 0, w: 10000, h: 8000 };
+    const rad = Math.min(f.w, f.h) * 0.16;
+    const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
+    const ux = Math.cos(Math.PI / 4), uy = Math.sin(Math.PI / 4);
+    const nx = -uy, ny = ux;
+    const spacing = 33.6; // 8.4 screen px at 25% zoom
+    const ext = Math.hypot(f.w, f.h) / 2 + spacing;
+    let worst = -Infinity, count = 0;
+    for (let d = -ext; d <= ext; d += spacing) {
+      const seg = clipHatchLine("rect", f, rad,
+        cx + nx * d, cy + ny * d, ux, uy);
+      if (!seg) continue;
+      count++;
+      [[seg[0], seg[1]], [seg[2], seg[3]]].forEach(([x, y]) => {
+        worst = Math.max(worst, roundRectSdf(x!, y!, f, rad));
+      });
+    }
+    expect(count).toBeGreaterThan(300);
+    expect(worst).toBeLessThan(1e-6);
+  });
+
+  test("finds short chords across elongated shapes", () => {
+    const f = { x: 0, y: 0, w: 10000, h: 100 };
+    const rad = Math.min(f.w, f.h) * 0.16;
+    const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
+    const ux = Math.cos(Math.PI / 4), uy = Math.sin(Math.PI / 4);
+    const nx = -uy, ny = ux;
+    const spacing = 33.6;
+    const ext = Math.hypot(f.w, f.h) / 2 + spacing;
+    let count = 0;
+    for (let d = -ext; d <= ext; d += spacing) {
+      if (clipHatchLine("rect", f, rad, cx + nx * d, cy + ny * d, ux, uy)) count++;
+    }
+    expect(count).toBeGreaterThan(180);
+  });
 });
 
 describe("hitItem ellipse", () => {
@@ -30,5 +72,64 @@ describe("hitItem ellipse", () => {
     expect(hitItem(it, 100, 100, 2, measure, [it])).toBe(true);
     expect(hitItem(it, 100, 149, 2, measure, [it])).toBe(true);
     expect(hitItem(it, 100, 160, 0, measure, [it])).toBe(false);
+  });
+});
+
+
+const linear = (extra: Partial<WbItem> = {}): WbItem => ({
+  id: "ln", kind: "arrow", x: 0, y: 0, w: 100, h: 0,
+  points: [0, 0, 100, 0],
+  color: 0, fill: -1, fillStyle: "hachure", strokeStyle: "solid",
+  roughness: 0, size: 2, opacity: 1, angle: 0, round: false,
+  ...extra,
+});
+
+describe("connector routing", () => {
+  test("free two-point bezier connectors bow off the straight chord", () => {
+    const it = linear({ arrowRoute: "bezier" });
+    const pts = connectorBasePoints(it, [it], measure);
+    const maxY = Math.max(...pts.filter((_, i) => i % 2 === 1).map(Math.abs));
+    expect(maxY).toBeGreaterThan(8);
+    expect(pts[0]).toBe(0);
+    expect(pts[pts.length - 2]).toBe(100);
+  });
+
+  test("grid connectors are orthogonal at zero radius and round when configured", () => {
+    const sharp = linear({ arrowRoute: "grid", cornerRadius: 0, points: [0, 0, 100, 80], w: 100, h: 80 });
+    const sp = connectorBasePoints(sharp, [sharp], measure);
+    for (let i = 0; i + 3 < sp.length; i += 2) {
+      expect(Math.abs(sp[i + 2]! - sp[i]!) < 1e-4 || Math.abs(sp[i + 3]! - sp[i + 1]!) < 1e-4).toBe(true);
+    }
+    const rounded = linear({ ...sharp, id: "lr", cornerRadius: 16 });
+    const rp = connectorBasePoints(rounded, [rounded], measure);
+    expect(rp.length).toBeGreaterThan(sp.length);
+  });
+
+  test("edge crossings insert a jump only when enabled", () => {
+    const across = linear({ arrowRoute: "grid", cornerRadius: 0, edgeJumps: true });
+    const vertical = linear({
+      id: "vv", kind: "line", x: 50, y: -50, w: 0, h: 100,
+      points: [0, 0, 0, 100], endArrow: "none",
+    });
+    const maxAbsY = (pts: number[]) => Math.max(...pts.filter((_, i) => i % 2 === 1).map(Math.abs));
+    expect(maxAbsY(connectorRenderPoints(across, [across, vertical], measure))).toBeGreaterThan(3);
+    across.edgeJumps = false;
+    expect(maxAbsY(connectorRenderPoints(across, [across, vertical], measure))).toBeLessThan(0.01);
+  });
+});
+
+describe("connector stroke geometry", () => {
+  test("wavy lines stay anchored at endpoints and displace interiors", () => {
+    const pts = wavyPolyline([0, 0, 120, 0], 4, 24, 0);
+    expect(pts[1]).toBeCloseTo(0, 5);
+    expect(pts[pts.length - 1]).toBeCloseTo(0, 5);
+    const maxY = Math.max(...pts.filter((_, i) => i % 2 === 1).map(Math.abs));
+    expect(maxY).toBeGreaterThan(2);
+  });
+
+  test("offsetPolyline offsets horizontal segments by the requested distance", () => {
+    const pts = offsetPolyline([0, 0, 100, 0], 6);
+    expect(pts[1]).toBeCloseTo(6, 4);
+    expect(pts[3]).toBeCloseTo(6, 4);
   });
 });

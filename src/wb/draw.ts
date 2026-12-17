@@ -17,7 +17,8 @@ import type { ThemeTokens } from "../app/theme";
 import { wbFontSize, type WbItem } from "./model";
 import {
   frameOf, frameCenter, resolvedPoints, faceFor, LINE_H, curveThrough,
-  rectRadius, roundRectSdf, unrot,
+  rectRadius, clipHatchLine, unrot, connectorRenderPoints, offsetPolyline,
+  wavyPolyline,
   type MeasureFn, type Frame,
 } from "./geometry";
 import {
@@ -238,6 +239,8 @@ export interface PainterOpts {
   /** Visible world rect (with margin) — hachure clips its sweep to it so
    *  huge shapes don't emit thousands of offscreen hatch lines. */
   view?: Frame;
+  /** Wall-clock seconds — animated connector dash/wave phases. */
+  time?: number;
 }
 
 export class WbPainter {
@@ -251,6 +254,7 @@ export class WbPainter {
   private w2sY: (y: number) => number;
   private images?: (asset: string) => { region: AtlasRegion; atlas: TextAtlas } | null;
   private view?: Frame;
+  private time: number;
 
   constructor(o: PainterOpts) {
     this.pass = o.pass;
@@ -263,6 +267,7 @@ export class WbPainter {
     this.w2sY = o.w2sY;
     this.images = o.images;
     this.view = o.view;
+    this.time = o.time ?? 0;
   }
 
   s(wx: number, wy: number): [number, number] {
@@ -367,9 +372,9 @@ export class WbPainter {
 
   // ── stroke emission ──────────────────────────────────────────────────────
 
-  /** Polyline in screen px. `dash` = [on, off] world-px pattern; dotted
-   *  emits round dots. Rotation applies via pass.rotation (set by caller). */
-  strokePath(pts: number[], r: number, color: Rgba, dash?: number[] | "dot"): void {
+  /** Polyline in screen px. `dash` = [on, off] screen-px pattern; dotted
+   *  emits round dots. `dashPhase` shifts the pattern along the path. */
+  strokePath(pts: number[], r: number, color: Rgba, dash?: number[] | "dot", dashPhase = 0): void {
     const p = this.pass;
     if (pts.length < 4) {
       if (pts.length === 2) p.capsule(pts[0]!, pts[1]!, pts[0]! + 0.01, pts[1]! + 0.01, r, color);
@@ -379,44 +384,41 @@ export class WbPainter {
       p.stroke(pts, r, color);
       return;
     }
+    const posmod = (v: number, m: number) => ((v % m) + m) % m;
     if (dash === "dot") {
-      // Round dots spaced ~2.6× the stroke radius.
+      // Round dots spaced ~2.6× the stroke radius, phase-locked across the
+      // segment chain so animated dots travel continuously around corners.
       const spacing = Math.max(r * 2.6, 2.5);
       let acc = 0;
       for (let i = 0; i + 3 < pts.length; i += 2) {
         const x0 = pts[i]!, y0 = pts[i + 1]!, x1 = pts[i + 2]!, y1 = pts[i + 3]!;
         const len = Math.hypot(x1 - x0, y1 - y0);
-        const ux = (x1 - x0) / (len || 1), uy = (y1 - y0) / (len || 1);
-        let d = (spacing - (acc % spacing)) % spacing;
-        if (d === 0) d = spacing;
-        for (; d <= len; d += spacing) {
-          p.capsule(x0 + ux * d, y0 + uy * d, x0 + ux * d + 0.01, y0 + uy * d + 0.01, r, color);
+        if (len < 0.001) continue;
+        const ux = (x1 - x0) / len, uy = (y1 - y0) / len;
+        const end = acc + len;
+        for (let s = Math.ceil((acc + dashPhase) / spacing - 1e-6) * spacing - dashPhase;
+          s <= end + 1e-6; s += spacing) {
+          const d = s - acc;
+          if (d >= -1e-6) {
+            p.capsule(x0 + ux * d, y0 + uy * d, x0 + ux * d + 0.01, y0 + uy * d + 0.01, r, color);
+          }
         }
-        acc += len;
+        acc = end;
       }
       return;
     }
     const on = dash[0]!, off = dash[1]!;
+    const period = Math.max(0.1, on + off);
     let acc = 0; // distance along path
-    let phase = acc % (on + off);
     for (let i = 0; i + 3 < pts.length; i += 2) {
       const x0 = pts[i]!, y0 = pts[i + 1]!, x1 = pts[i + 2]!, y1 = pts[i + 3]!;
       const len = Math.hypot(x1 - x0, y1 - y0);
       if (len < 0.001) continue;
       const ux = (x1 - x0) / len, uy = (y1 - y0) / len;
-      for (let d = 0; d < len;) {
-        const gd = acc + d;
-        const period = on + off;
-        const rem = gd % period;
+      for (let d = 0, guard = 0; d < len - 1e-6 && guard < 10000; guard++) {
+        const rem = posmod(acc + d + dashPhase, period);
         const inDash = rem < on;
-        // rem can land within <1 ulp of a boundary: adv underflows and
-        // `d + adv === d`, so the loop would spin forever emitting
-        // zero-length capsules until the instance buffer OOMs. When the
-        // step can't advance, treat it as sitting on the boundary and
-        // jump the rest of that half-cycle (off past rem≈on, on past
-        // rem≈period).
-        let adv = inDash ? on - rem : period - rem;
-        if (d + adv === d) adv = inDash ? off : on;
+        const adv = Math.max(1e-4, inDash ? on - rem : period - rem);
         const segEnd = Math.min(len, d + adv);
         if (inDash) {
           p.capsule(x0 + ux * d, y0 + uy * d, x0 + ux * segEnd, y0 + uy * segEnd, r, color);
@@ -425,18 +427,17 @@ export class WbPainter {
       }
       acc += len;
     }
-    void phase;
   }
 
   /** Jittered polyline for sketchy outlines. `roughness` picks pass count +
    *  jitter amplitude. */
   roughStroke(corners: number[], seed: string, closed: boolean, lw: number,
-    color: Rgba, roughness: number, dash?: number[] | "dot"): void {
+    color: Rgba, roughness: number, dash?: number[] | "dot", dashPhase = 0): void {
     const passes = roughness <= 0 ? 1 : 2;
     const jitter = roughness <= 0 ? 0.25 : roughness === 1 ? 1.15 : 2.3;
     for (let i = 0; i < passes; i++) {
       const pts = jitterPolyline(corners, seed, i, jitter, closed, roughness);
-      this.strokePath(pts, lw, i === 1 ? withAlpha(color, 0.85) : color, dash);
+      this.strokePath(pts, lw, i === 1 ? withAlpha(color, 0.85) : color, dash, dashPhase);
     }
   }
 
@@ -460,7 +461,7 @@ export class WbPainter {
    *  control points per pass, then smooths — curves keep their bend instead
    *  of collapsing into jittered hard angles. */
   private roughCurve(pts: number[], seed: string, lw: number, color: Rgba,
-    roughness: number, dash?: number[] | "dot"): void {
+    roughness: number, dash?: number[] | "dot", dashPhase = 0): void {
     const passes = roughness <= 0 ? 1 : 2;
     const jitter = roughness <= 0 ? 0.25 : roughness === 1 ? 1.15 : 2.3;
     for (let i = 0; i < passes; i++) {
@@ -472,7 +473,7 @@ export class WbPainter {
         const jj = end ? jitter * 0.35 : jitter;
         cp.push(pts[j * 2]! + (rnd() - 0.5) * 2 * jj, pts[j * 2 + 1]! + (rnd() - 0.5) * 2 * jj);
       }
-      this.strokePath(curveThrough(cp), lw, i === 1 ? withAlpha(color, 0.85) : color, dash);
+      this.strokePath(curveThrough(cp), lw, i === 1 ? withAlpha(color, 0.85) : color, dash, dashPhase);
     }
   }
 
@@ -497,56 +498,6 @@ export class WbPainter {
       }
       if (isFinite(lo) && hi > lo) p.rect(lo, y, hi - lo, 1, color);
     }
-  }
-
-  /** Clip a diagonal hatch line to a shape; returns clipped segment in
-   *  world coords or null. Line given as parametric point + unit dir.
-   *  `rad` is the rounded-corner radius for rect kinds. */
-  private hatchSeg(kind: WbItem["kind"], f: Frame, rad: number, px: number, py: number,
-    ux: number, uy: number): [number, number, number, number] | null {
-    // inside() in local frame, same tests as geometry.outlineHit.
-    const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
-    const rx = Math.max(f.w / 2, 1e-3), ry = Math.max(f.h / 2, 1e-3);
-    const inside = (x: number, y: number): number => {
-      if (kind === "ellipse") {
-        const u = (x - cx) / rx, v = (y - cy) / ry;
-        return u * u + v * v - 1;
-      }
-      if (kind === "diamond") {
-        return Math.abs((x - cx) / rx) + Math.abs((y - cy) / ry) - 1;
-      }
-      if (rad > 0) return roundRectSdf(x, y, f, rad);
-      const u = Math.abs((x - cx) / rx) - 1, v = Math.abs((y - cy) / ry) - 1;
-      return Math.max(u, v);
-    };
-    // March t along the line across the bbox diagonal; find inside-range
-    // by bisection on both ends.
-    const diag = Math.hypot(f.w, f.h) + 8;
-    const t0 = -diag, t1 = diag;
-    const ins = (t: number) => inside(px + ux * t, py + uy * t) <= 0;
-    // Scan for the first inside sample, then refine.
-    const N = 64;
-    let a = NaN, b = NaN;
-    let prevT = t0, prevIn = ins(t0);
-    for (let i = 1; i <= N; i++) {
-      const t = t0 + (t1 - t0) * (i / N);
-      const cur = ins(t);
-      if (cur && !prevIn && isNaN(a)) a = prevT;
-      if (!cur && prevIn) b = t;
-      prevT = t; prevIn = cur;
-    }
-    if (prevIn) b = t1;
-    if (isNaN(a) || isNaN(b) || b <= a) return null;
-    const refine = (tGuess: number, outward: number): number => {
-      let lo = tGuess - diag / N, hi = tGuess + diag / N;
-      for (let i = 0; i < 24; i++) {
-        const m = (lo + hi) / 2;
-        if (ins(m) === (outward < 0)) hi = m; else lo = m;
-      }
-      return (lo + hi) / 2;
-    };
-    a = refine(a, -1); b = refine(b, 1);
-    return [px + ux * a, py + uy * a, px + ux * b, py + uy * b];
   }
 
   /** Hachure fill — clipped diagonal strokes. angle in radians. */
@@ -595,13 +546,53 @@ export class WbPainter {
         const jr = mulberry32(hash32(seed) + 97 + k * 747796405 + (ang < 0 ? 31337 : 0));
         const px = cx + nx * d + (jr() - 0.5) * jitter;
         const py = cy + ny * d + (jr() - 0.5) * jitter;
-        const seg = this.hatchSeg(kind, f, rad, px, py, ux, uy);
+        const seg = clipHatchLine(kind, f, rad, px, py, ux, uy);
         if (!seg) continue;
         const [x0, y0] = this.s(seg[0], seg[1]);
         const [x1, y1] = this.s(seg[2], seg[3]);
         this.strokePath([x0, y0, x1, y1], lw, color);
       }
     });
+  }
+
+  /** Stroke a path with the item's line treatment. Input/output are screen
+   *  px; animation phases therefore stay visually constant across zooms. */
+  styledStroke(pts: number[], seed: string, closed: boolean, lw: number,
+    color: Rgba, roughness: number, style: WbItem["strokeStyle"], flow = false): void {
+    const dashPhase = flow ? this.time * 44 : 0;
+    if (style === "dashed") {
+      this.roughStroke(pts, seed, closed, lw, color, roughness,
+        [Math.max(6, lw * 4.5), Math.max(4, lw * 3)], dashPhase);
+      return;
+    }
+    if (style === "dotted") {
+      this.roughStroke(pts, seed, closed, lw, color, roughness, "dot", dashPhase);
+      return;
+    }
+    if (style === "double") {
+      const thin = Math.max(0.55, lw * 0.48);
+      const gap = Math.max(1.6, lw * 1.18);
+      this.roughStroke(offsetPolyline(pts, gap, closed), `${seed}d+`, closed, thin, color, roughness);
+      this.roughStroke(offsetPolyline(pts, -gap, closed), `${seed}d-`, closed, thin, color, roughness);
+      return;
+    }
+    if (style === "wavy") {
+      const amp = Math.max(1.7, lw * 1.12);
+      const wavelength = Math.max(18, lw * 9);
+      const phase = flow ? this.time * 46 : 0;
+      const wave = wavyPolyline(pts, amp, wavelength, phase);
+      // The wave itself carries the shape; additional sketch jitter turns the
+      // densely sampled sine into noise, so wave strokes render precise.
+      this.roughStroke(wave, seed, closed, lw, color, 0);
+      return;
+    }
+    if (style === "outlined") {
+      const bg = withAlpha(hex(this.t.bg), color[3]);
+      this.roughStroke(pts, seed, closed, lw * 1.55, color, roughness);
+      this.roughStroke(pts, seed, closed, Math.max(0.45, lw * 0.72), bg, roughness);
+      return;
+    }
+    this.roughStroke(pts, seed, closed, lw, color, roughness);
   }
 
   /** Arrowhead at a segment tip. tip/dir in local world coords. */
@@ -658,6 +649,7 @@ export class WbPainter {
     const dashPat = it.strokeStyle === "dashed" ? [Math.max(6, lw * 4.5), Math.max(4, lw * 3)]
       : it.strokeStyle === "dotted" ? "dot" as const
       : undefined;
+    const flow = (it.kind === "line" || it.kind === "arrow") && it.flow === true;
 
     switch (it.kind) {
       case "stroke": {
@@ -682,7 +674,7 @@ export class WbPainter {
           }
         }
         const corners = rectCorners(f, radW, this);
-        this.roughStroke(corners, it.id, true, lw, strokeC, it.roughness, dashPat);
+        this.styledStroke(corners, it.id, true, lw, strokeC, it.roughness, it.strokeStyle);
         this.boundText(it, opts, c);
         break;
       }
@@ -694,7 +686,7 @@ export class WbPainter {
           if (it.fillStyle === "solid") this.fillPoly(corners, fillCA);
           else this.hachure(it, f, it.id, withAlpha(fillCA, 0.8), it.fillStyle === "cross", lw * 0.6, it.roughness);
         }
-        this.roughStroke(corners, it.id, true, lw, strokeC, it.roughness, dashPat);
+        this.styledStroke(corners, it.id, true, lw, strokeC, it.roughness, it.strokeStyle);
         this.boundText(it, opts, c);
         break;
       }
@@ -705,17 +697,16 @@ export class WbPainter {
           if (it.fillStyle === "solid") p.ellipse(sx, sy, w, h, fillCA);
           else this.hachure(it, f, it.id, withAlpha(fillCA, 0.8), it.fillStyle === "cross", lw * 0.6, it.roughness);
         }
-        if (dashPat) {
-          // Dashed/dotted rings ride the capsule chain — tessellation
-          // scales with the on-screen circumference so the dashes follow
-          // a smooth curve instead of a fixed 30-gon.
+        if (it.strokeStyle !== "solid") {
+          // Patterned rings ride the capsule chain — tessellation scales with
+          // the on-screen circumference so treatments follow a smooth curve.
           const n = Math.max(36, Math.min(240, Math.ceil(Math.PI * (w + h) / 24)));
           const ring: number[] = [];
           for (let i = 0; i <= n; i++) {
             const a = (i / n) * Math.PI * 2;
             ring.push(sx + w / 2 + Math.cos(a) * w / 2, sy + h / 2 + Math.sin(a) * h / 2);
           }
-          this.roughStroke(ring, it.id, true, lw, strokeC, it.roughness, dashPat);
+          this.styledStroke(ring, it.id, true, lw, strokeC, it.roughness, it.strokeStyle);
         } else {
           this.roughEllipse(sx, sy, w, h, it.id, lw, strokeC, it.roughness);
         }
@@ -724,23 +715,35 @@ export class WbPainter {
       }
       case "line":
       case "arrow": {
-        const pts = resolvedPoints(it, items, this.measure);
-        if (pts.length < 4) break;
+        const cp = connectorRenderPoints(it, items, this.measure);
+        if (cp.length < 4) break;
         const sp: number[] = [];
-        for (let i = 0; i + 1 < pts.length; i += 2) sp.push(this.w2sX(pts[i]!), this.w2sY(pts[i + 1]!));
-        if (it.round) this.roughCurve(sp, it.id, lw, strokeC, it.roughness, dashPat);
-        else this.roughStroke(sp, it.id, false, lw, strokeC, it.roughness, dashPat);
-        // Arrowhead tangents follow the smoothed curve.
-        const cp = it.round ? curveThrough(pts) : pts;
+        for (let i = 0; i + 1 < cp.length; i += 2) sp.push(this.w2sX(cp[i]!), this.w2sY(cp[i + 1]!));
+        // Routed connectors are already densely sampled smooth geometry;
+        // heavy polyline jitter would turn their curves into fuzz. Legacy
+        // linear edges keep the sketch treatment intact.
+        const routed = it.arrowRoute === "bezier" || it.arrowRoute === "grid";
+        this.styledStroke(sp, it.id, false, lw, strokeC, routed ? 0 : it.roughness,
+          it.strokeStyle, flow);
         const head = it.kind === "arrow" ? (it.endArrow ?? "arrow") : it.endArrow;
         const tail = it.kind === "arrow" ? (it.startArrow ?? "none") : it.startArrow;
+        const headBg = withAlpha(hex(this.t.bg), alpha);
+        const drawHead = (kind: WbItem["endArrow"], tipX: number, tipY: number, a: number) => {
+          if (!kind || kind === "none") return;
+          if (it.strokeStyle === "outlined") {
+            this.arrowhead(kind, tipX, tipY, a, lw * 1.55, strokeC, it.roughness);
+            this.arrowhead(kind, tipX, tipY, a, Math.max(0.45, lw * 0.72), headBg, it.roughness);
+          } else {
+            this.arrowhead(kind, tipX, tipY, a, lw, strokeC, it.roughness);
+          }
+        };
         if (head && head !== "none") {
           const a = Math.atan2(cp[cp.length - 1]! - cp[cp.length - 3]!, cp[cp.length - 2]! - cp[cp.length - 4]!);
-          this.arrowhead(head, cp[cp.length - 2]!, cp[cp.length - 1]!, a, lw, strokeC, it.roughness);
+          drawHead(head, cp[cp.length - 2]!, cp[cp.length - 1]!, a);
         }
         if (tail && tail !== "none") {
           const a = Math.atan2(cp[1]! - cp[3]!, cp[0]! - cp[2]!);
-          this.arrowhead(tail, cp[0]!, cp[1]!, a, lw, strokeC, it.roughness);
+          drawHead(tail, cp[0]!, cp[1]!, a);
         }
         this.boundText(it, opts, c);
         break;

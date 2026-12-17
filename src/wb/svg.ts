@@ -9,8 +9,9 @@ import type { Rgba } from "../text/gpu-text";
 import type { WbContent, WbItem } from "./model";
 import { wbFontSize } from "./model";
 import {
-  frameOf, frameCenter, resolvedPoints, textFrame, rot, curveThrough,
-  rectRadius,
+  frameOf, frameCenter, resolvedPoints, textFrame, rot,
+  rectRadius, connectorBasePoints, connectorRenderPoints, offsetPolyline,
+  wavyPolyline,
   type Frame, type MeasureFn,
 } from "./geometry";
 import { STROKE_COLORS, FILL_COLORS, STICKY_COLORS, mdParseLine, mdWrapLine } from "./draw";
@@ -34,10 +35,10 @@ function fontFam(font: string | undefined): string {
   return "'Shantell Sans', 'Segoe Print', cursive";
 }
 
-/** World-space AABB of one item (bound linears use resolved endpoints). */
+/** World-space AABB of one item (linears use their routed geometry). */
 function itemAabb(it: WbItem, items: WbItem[], measure: MeasureFn): Frame {
-  if ((it.kind === "line" || it.kind === "arrow") && (it.bindStart || it.bindEnd)) {
-    const pts = resolvedPoints(it, items, measure);
+  if (it.kind === "line" || it.kind === "arrow") {
+    const pts = connectorBasePoints(it, items, measure);
     const c = frameCenter(frameOf(it, measure));
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (let i = 0; i + 1 < pts.length; i += 2) {
@@ -113,6 +114,41 @@ function arrowheadSvg(kind: string | undefined, tipX: number, tipY: number, ang:
   if (kind === "dot") return `<circle cx="${n(tipX)}" cy="${n(tipY)}" r="${n(lw + 3)}" fill="${color}"/>`;
   if (kind === "triangle") return `<polygon points="${n(tipX)},${n(tipY)} ${n(lx)},${n(ly)} ${n(rx)},${n(ry)}" fill="${color}"/>`;
   return `<polyline points="${n(lx)},${n(ly)} ${n(tipX)},${n(tipY)} ${n(rx)},${n(ry)}" fill="none" stroke="${color}" stroke-width="${n(lw)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+}
+
+function pointsAttr(pts: number[]): string {
+  const pp: string[] = [];
+  for (let i = 0; i + 1 < pts.length; i += 2) pp.push(`${n(pts[i]!)},${n(pts[i + 1]!)}`);
+  return pp.join(" ");
+}
+
+/** Connector stroke markup. SVG export is a static frame: flowing strokes
+ *  keep their shape/pattern but not their animation phase. */
+function connectorStrokeSvg(ptsIn: number[], it: WbItem, tr: string): string {
+  const col = STROKE_COLORS[it.color % STROKE_COLORS.length]!;
+  const strokeCol = css(col);
+  const op = (it.opacity ?? 1) < 0.999 ? ` opacity="${n(it.opacity)}"` : "";
+  const line = (pts: number[], width: number, color: string, dash = ""): string =>
+    `<polyline points="${pointsAttr(pts)}" fill="none" stroke="${color}" stroke-width="${n(width)}" stroke-linecap="round" stroke-linejoin="round"${dash}${op}${tr}/>`;
+  if (it.strokeStyle === "double") {
+    const thin = Math.max(0.7, it.size * 0.48);
+    const gap = Math.max(1.8, it.size * 1.1);
+    return line(offsetPolyline(ptsIn, gap), thin, strokeCol) + line(offsetPolyline(ptsIn, -gap), thin, strokeCol);
+  }
+  if (it.strokeStyle === "wavy") {
+    const pts = wavyPolyline(ptsIn, Math.max(1.8, it.size * 0.9), Math.max(18, it.size * 7));
+    return line(pts, it.size, strokeCol);
+  }
+  if (it.strokeStyle === "outlined") {
+    return line(ptsIn, it.size * 1.7, strokeCol) + line(ptsIn, Math.max(0.5, it.size * 0.78), "#ffffff");
+  }
+  if (it.strokeStyle === "dashed") {
+    return line(ptsIn, it.size, strokeCol, ` stroke-dasharray="${n(it.size * 4)},${n(it.size * 3)}"`);
+  }
+  if (it.strokeStyle === "dotted") {
+    return line(ptsIn, it.size, strokeCol, ` stroke-dasharray="0.1,${n(it.size * 2.4)}"`);
+  }
+  return line(ptsIn, it.size, strokeCol);
 }
 
 function textLinesSvg(it: WbItem, f: Frame, measure: MeasureFn): string {
@@ -213,10 +249,8 @@ export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
     }
     case "line":
     case "arrow": {
-      const pts = it.round ? curveThrough(resolvedPoints(it, items, measure)) : resolvedPoints(it, items, measure);
-      const pp: string[] = [];
-      for (let i = 0; i + 1 < pts.length; i += 2) pp.push(`${n(pts[i]!)},${n(pts[i + 1]!)}`);
-      let s = `<polyline points="${pp.join(" ")}" fill="none" ${st}${tr}/>`;
+      const pts = connectorRenderPoints(it, items, measure);
+      let s = connectorStrokeSvg(pts, it, tr);
       const np = pts.length / 2;
       if (np >= 2) {
         const ea = Math.atan2(pts[np * 2 - 1]! - pts[np * 2 - 3]!, pts[np * 2 - 2]! - pts[np * 2 - 4]!);
