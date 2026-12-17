@@ -8,6 +8,7 @@
 
 import type { Rgba } from "../text/gpu-text";
 import type { FontFamily } from "../text/fonts";
+import type { WbContent } from "../wb/model";
 
 export interface TextStyle {
   family: FontFamily;
@@ -36,7 +37,18 @@ export interface Span {
 export type BlockKind =
   | "paragraph" | "h1" | "h2" | "h3"
   | "bullet" | "number" | "todo"
-  | "quote" | "codeblock" | "divider" | "callout";
+  | "quote" | "codeblock" | "divider" | "callout" | "diagram";
+
+export interface DiagramEmbed {
+  /** Workspace page id when the diagram is a live reference. */
+  pageId?: string;
+  /** Frozen/inline diagram content. Wins over pageId when present. */
+  snapshot?: WbContent;
+  /** Optional crop in diagram world coordinates; absent fits all content. */
+  view?: { x: number; y: number; w: number; h: number };
+  /** Display height in document layout px. Width follows the text column. */
+  height?: number;
+}
 
 export interface Block {
   id: string;
@@ -46,6 +58,8 @@ export interface Block {
   lang?: string;
   checked?: boolean;
   num?: number;
+  /** Embedded whiteboard payload for diagram blocks. */
+  diagram?: DiagramEmbed;
 }
 
 export interface Doc {

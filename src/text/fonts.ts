@@ -226,11 +226,14 @@ export const FALLBACK_FACES: { key: string; candidates: string[] }[] = [
   },
 ];
 
-/** Load every registered face (bytes for harfbuzz + path for ft_shim). */
-export async function loadFaces(): Promise<FaceDef[]> {
+/** Load registered faces (bytes for harfbuzz + path for ft_shim). Pass a
+ *  key set to load only the faces an export actually uses; omit it for the
+ *  normal full app registration. */
+export async function loadFaces(keys?: Set<string>): Promise<FaceDef[]> {
   const defs: FaceDef[] = [];
   for (let fi = 0; fi < FALLBACK_FACES.length; fi++) {
     const fb = FALLBACK_FACES[fi]!;
+    if (keys && !keys.has(fb.key)) continue;
     for (let pi = 0; pi < fb.candidates.length && !defs.some(d => d.key === fb.key); pi++) {
       try {
         const p = fb.candidates[pi]!;
@@ -254,10 +257,12 @@ export async function loadFaces(): Promise<FaceDef[]> {
       const styleKeys = Object.keys(styles) as FontStyle[];
       for (let si = 0; si < styleKeys.length; si++) {
         const s = styleKeys[si]!;
+        const key = faceKey(fam, w, s);
+        if (keys && !keys.has(key)) continue;
         const file = styles[s]!;
         const path = join(FONTS_DIR, file);
         defs.push({
-          key: faceKey(fam, w, s),
+          key,
           path,
           data: new Uint8Array(await readFile(path)),
         });

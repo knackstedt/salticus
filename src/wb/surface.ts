@@ -44,7 +44,8 @@ import {
   type SpanField,
 } from "./richtext";
 import { wbSvg, wbBounds } from "./svg";
-import { WbImageCache, loadAssetBase64, saveImageAsset } from "./assets";
+import { WbImageCache, loadAsset, loadAssetBase64, saveImageAsset } from "./assets";
+import { wbVectorPdfBytes } from "./pdf";
 import { cropRgba, pdfFromRgba } from "./raster";
 import { clipboardGet, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
 import {
@@ -3583,6 +3584,22 @@ export class WhiteboardSurface implements ScreenUiCompositor {
           this.showToast("Copied SVG file");
         } else this.showToast(`Saved ${path}`);
         return;
+      }
+      if (fmt === "pdf" && process.env.SALTICUS_RASTER_PDF !== "1") {
+        try {
+          const tk = tokens(store.getState().theme);
+          const bytes = await wbVectorPdfBytes(wb, this.cache, {
+            bg: hex(tk.bg), text: hex(tk.text), codeBg: hex(tk.codeBg),
+          }, loadAsset, exportItems, { scope: scoped ? "selection" : "board" });
+          writeFileSync(path, bytes);
+          if (dest === "copy") {
+            if (!clipboardSetFile(path)) { this.showToast("Copy failed: file clipboard unavailable"); return; }
+            this.showToast("Copied PDF file");
+          } else this.showToast(`Saved ${path}`);
+          return;
+        } catch {
+          // Raster capture below remains the emergency compatibility path.
+        }
       }
       const host = getNativeHost() as {
         surface?: {

@@ -21,12 +21,14 @@
     "@downdraft/native-linux-x64": "link:@downdraft/native-linux-x64",
     "@downdraft/platform-native": "link:@downdraft/platform-native",
     "harfbuzzjs": "^1.6.3",
+    "pdfkit": "0.20.2",
     "zustand": "^5.0.15"
   },
   "devDependencies": {
     "@downdraft/cli": "link:@downdraft/cli",
     "@types/bun": "^1.4.4",
     "@types/node": "^22.10.0",
+    "@types/pdfkit": "0.17.7",
     "@webgpu/types": "^0.1.71",
     "oxlint": "^1.4.0",
     "sharp": "^0.35.5",

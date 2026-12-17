@@ -7,11 +7,16 @@ import type { DocLayout, LaidLine } from "../../src/editor/layout";
 
 mock.module("../../src/text/fonts", () => ({
   FALLBACK_FACES: [],
+  EMOJI_FACE: "emoji:400:normal",
+  loadFaces: async () => [],
   faceKey: () => "f",
 }));
 
 const { paginateDocLayout, DOC_EXPORT_PAGE_H, DOC_EXPORT_HEADER_H, DOC_EXPORT_PAGE_BOTTOM } = await import("../../src/editor/export");
 const { cropRgba, pdfFromRgbaPages } = await import("../../src/app/raster");
+const { PdfContext } = await import("../../src/pdf/core");
+const { whiteboardSourceBytes } = await import("../../src/pdf/source");
+const { encodePNG } = await import("@downdraft/platform-native");
 
 function line(y: number, height = 20): LaidLine {
   return {
@@ -78,5 +83,42 @@ describe("raster/PDF helpers", () => {
     expect(m).not.toBeNull();
     expect(text.slice(Number(m![1]), Number(m![1]) + 4)).toBe("xref");
     expect(text.endsWith("%%EOF")).toBe(true);
+  });
+});
+
+
+describe("PDFKit core resource reuse", () => {
+  test("identical image bytes reuse one image object and one embedded-file stream", async () => {
+    const rgba = new Uint8Array(4 * 4 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = 200; rgba[i + 1] = 20; rgba[i + 2] = 80; rgba[i + 3] = 255;
+    }
+    const png = encodePNG(4, 4, rgba);
+    const pdf = new PdfContext({ title: "dedupe" });
+    pdf.addPage(100, 100);
+    const a = pdf.images.register(png, "asset-a");
+    const b = pdf.images.register(png, "asset-b");
+    expect(b).toBe(a);
+    pdf.images.draw(a, 0, 0, 20, 20);
+    pdf.images.draw(b, 30, 0, 20, 20);
+    const fa = pdf.attachments.attach(png, "asset-a.png", "image/png", "Data", "a");
+    const fb = pdf.attachments.attach(png, "asset-b.png", "image/png", "Data", "b");
+    expect(fb.sha256).toBe(fa.sha256);
+    expect(fb.name).toBe(fa.name);
+    const bytes = await pdf.finish();
+    const raw = Buffer.from(bytes).toString("latin1");
+    expect(raw).toContain("/Type /EmbeddedFile");
+    expect((raw.match(/\/ColorSpace \/DeviceRGB/g) ?? []).length).toBe(1);
+    expect((raw.match(/\/Type \/EmbeddedFile/g) ?? []).length).toBe(1);
+  });
+
+  test("whiteboard source manifest records scoped exports and asset hashes", () => {
+    const bytes = whiteboardSourceBytes({ v: 3, items: [], cam: { x: 0, y: 0, zoom: 1 } }, [
+      { id: "a", file: "salticus-asset-a.png", mime: "image/png", sha256: "hash" },
+    ], "selection");
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    expect(parsed.format).toBe("salticus/whiteboard");
+    expect(parsed.exportedScope).toBe("selection");
+    expect(parsed.assets[0].sha256).toBe("hash");
   });
 });

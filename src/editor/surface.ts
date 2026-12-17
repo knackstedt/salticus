@@ -35,6 +35,7 @@ import { downdraft } from "@downdraft/engine/app/main";
 import { downloadsDir } from "../app/downloads";
 import { clipboardGetRich, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
 import { docPdfBytes, docPngBytes, renderDocPngImage } from "./export";
+import { docVectorPdfBytes } from "./pdfexport";
 import { createLogger } from "@downdraft/engine/util/logger";
 import {
   INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS, formatBarWidth,
@@ -1987,7 +1988,7 @@ export class EditorSurface implements ScreenUiCompositor {
    *  continuous image; PDF paginates the same layout at line boundaries.
    *  Saving writes to ~/Downloads; copying PNG places real image data on the
    *  clipboard, while PDF is copied as its exported file object. */
-  private exportDoc(fmt: "png" | "pdf", dest: "save" | "copy"): void {
+  private async exportDoc(fmt: "png" | "pdf", dest: "save" | "copy"): Promise<void> {
     if (!this.cache.ready) { this.showToast("Export needs fonts to finish loading"); return; }
     const title = this.titleText() || "Untitled";
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
@@ -2003,9 +2004,21 @@ export class EditorSurface implements ScreenUiCompositor {
         this.showToast("Copied PNG");
         return;
       }
-      const bytes = fmt === "png"
-        ? docPngBytes(this.doc, this.cache, this.theme, title)
-        : docPdfBytes(this.doc, this.cache, this.theme, title);
+      let bytes: Uint8Array;
+      if (fmt === "png") {
+        bytes = docPngBytes(this.doc, this.cache, this.theme, title);
+      } else if (process.env.SALTICUS_RASTER_PDF === "1") {
+        bytes = docPdfBytes(this.doc, this.cache, this.theme, title);
+      } else {
+        try {
+          bytes = await docVectorPdfBytes(this.doc, this.cache, this.theme, title);
+        } catch (err) {
+          // Vector export should be the normal path, but never strand the
+          // user without a PDF if a font/asset edge case defeats it.
+          log.warn("export", `vector PDF failed, using raster fallback: ${String(err)}`);
+          bytes = docPdfBytes(this.doc, this.cache, this.theme, title);
+        }
+      }
       writeFileSync(path, bytes);
       if (dest === "copy") {
         if (!clipboardSetFile(path)) {

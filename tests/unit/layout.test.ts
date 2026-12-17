@@ -15,6 +15,8 @@ import type { TextStyle } from "../../src/editor/model";
 // The geometry methods never touch it.
 mock.module("../../src/text/fonts", () => ({
   FALLBACK_FACES: [],
+  EMOJI_FACE: "emoji:400:normal",
+  loadFaces: async () => [],
   faceKey: () => "f",
 }));
 const { DocLayouter } = await import("../../src/editor/layout");

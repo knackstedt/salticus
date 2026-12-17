@@ -131,6 +131,14 @@ export class DocLayouter {
         continue;
       }
 
+      if (block.kind === "diagram") {
+        const h = Math.max(80, Math.min(720, block.diagram?.height ?? 280));
+        blocks.push({ block: bi, y, height: h });
+        lines.push({ y, height: h, baseline: y + h / 2, indent: 0, segments: [], block: bi, blockStart: 0, blockEnd: 0, blockFirst: true });
+        y += h + BLOCK_GAP;
+        continue;
+      }
+
       const runs = this.blockRuns(block, theme);
       const lineH = lineHeightFor(block, runs);
 

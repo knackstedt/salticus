@@ -178,15 +178,31 @@ engine's capped `dt`.
 
 - Document exports are software-rendered in `src/editor/export.ts` rather than
   viewport captures: the doc is re-laid at an A4-width column, rasterized
-  through `RunCache.renderChunkPixels`, emitted as one continuous PNG, or
-  paginated at line bottoms into image-backed A4 PDF pages. PDF text is not
-  selectable; SVG export is not available for docs because the editor is a
-  GPU/canvas surface.
-- `src/app/raster.ts` owns shared RGBA cropping and PDF wrapping. Long doc PDFs
-  should use `pdfFromRgbaPageSource` so uncompressed page bitmaps can be
-  garbage-collected after each page is compressed. Whiteboard raster exports
-  capture a native frame and crop tightly in buffer px (`logical rect * dpr`);
-  SVG is the vector path in `src/wb/svg.ts`.
+  through `RunCache.renderChunkPixels`, and emitted as one continuous PNG.
+- Document PDF export normally uses the vector/text backend in
+  `src/editor/pdfexport.ts`: paginated embedded/subset fonts, vector
+  backgrounds/rules/markers, link annotations, source JSON attachments, and
+  granular bitmap fallback only for emoji/unsupported or unsafe complex-script
+  fragments. `src/editor/export.ts` remains the emergency raster PDF fallback;
+  force it with `SALTICUS_RASTER_PDF=1`.
+- Whiteboard PDF export uses `src/wb/pdf.ts`, not framebuffer capture: it
+  reproduces runtime rough geometry through `src/wb/rough-geometry.ts`,
+  embeds fonts/vector shapes/text/images, attaches selection-scoped source
+  JSON plus deduplicated asset files, and falls back to the old raster capture
+  only on catastrophic vector-export failure (or `SALTICUS_RASTER_PDF=1`).
+  SVG remains the clean-geometry vector path in `src/wb/svg.ts`.
+- PDFKit is isolated behind `src/pdf/core.ts`; register bytes through its
+  virtual paths rather than passing host paths directly. Image and attachment
+  registries dedupe by sha256. A visible asset normally exists once as an
+  image XObject and once as an embedded-file stream — PDF object types do not
+  safely allow one stream to serve both roles.
+- Embedded diagram blocks (`kind: "diagram"`) are export architecture, not yet
+  editor UX: a block can carry a frozen `snapshot` or reference a workspace
+  whiteboard by `pageId`; document export clips/scales it into the text column
+  through the shared whiteboard vector renderer and embeds its source/assets.
+- `src/app/raster.ts` owns shared RGBA cropping and the legacy image-backed
+  PDF writer. Whiteboard raster exports capture a native frame and crop
+  tightly in buffer px (`logical rect * dpr`).
 - Save actions write to the user Downloads directory via `src/app/downloads.ts`
   (XDG user dirs with a `~/Downloads` fallback; `xdg-user-dir` printing `$HOME`
   means "unconfigured", not a valid export destination). Diagram context menus
