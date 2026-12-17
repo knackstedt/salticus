@@ -63,6 +63,18 @@ export interface ChunkBitmap {
   color?: boolean;
 }
 
+export interface ChunkPixels {
+  data: Uint8Array;
+  width: number;
+  height: number;
+  /** Draw dims at the requested pixel size — these differ from the bitmap
+   *  dimensions for fixed-resolution CBDT color strikes. */
+  drawW: number;
+  drawH: number;
+  baselineInBitmap: number;
+  color: boolean;
+}
+
 export interface InkBounds {
   x: number;
   y: number;
@@ -297,6 +309,58 @@ export class RunCache {
     return shape;
   }
 
+  private rasterizeChunk(face: string, size: number, text: string, baseline: number): {
+    bmp: { data: Uint8Array; width: number; height: number } | null;
+    drawW: number;
+    drawH: number;
+    baselineInBitmap: number;
+    color: boolean;
+  } {
+    const rs = this.faces.get(face)!.rasterScale ?? 1;
+    // CBDT color strike — compose embedded PNGs at native strike resolution;
+    // the draw stretch down to logical size is the antialiasing.
+    const cbdt = this.cbdtFor(face);
+    const colorBmp = cbdt ? this.renderCbdt(cbdt, face, size, text) : null;
+    if (colorBmp) {
+      return {
+        bmp: colorBmp.bmp,
+        drawW: colorBmp.drawW,
+        drawH: colorBmp.drawH,
+        baselineInBitmap: colorBmp.baselineInBitmap,
+        color: true,
+      };
+    }
+    let bmp = this.ft.render(this.ftHandle(face), text, size * rs);
+    if (bmp && rs > 1) bmp = downscaleBitmap(bmp, rs);
+    return {
+      bmp,
+      drawW: bmp?.width ?? 0,
+      drawH: bmp?.height ?? 0,
+      baselineInBitmap: baseline,
+      color: false,
+    };
+  }
+
+  /** Rasterized pixels for a substring without allocating atlas space. The
+   *  returned bitmap is at the requested pixel size (native strike size for
+   *  color bitmap fonts — use drawW/drawH for placement). */
+  renderChunkPixels(face: string, sizePx: number, text: string): ChunkPixels | null {
+    if (!text || !this.faces.has(face) || !this.ready) return null;
+    const size = Math.max(1, Math.round(sizePx));
+    const baseline = this.calibrate(face, size);
+    const r = this.rasterizeChunk(face, size, text, baseline);
+    if (!r.bmp || r.bmp.width === 0 || r.bmp.height === 0) return null;
+    return {
+      data: r.bmp.data,
+      width: r.bmp.width,
+      height: r.bmp.height,
+      drawW: r.drawW,
+      drawH: r.drawH,
+      baselineInBitmap: r.baselineInBitmap,
+      color: r.color,
+    };
+  }
+
   /** Rasterized atlas bitmap for a substring (or full run). */
   getChunk(face: string, sizePx: number, text: string): ChunkBitmap | null {
     if (!text) return null;
@@ -318,23 +382,8 @@ export class RunCache {
     if (!this.ready) return null;
 
     const baseline = this.calibrate(face, size);
-    const rs = this.faces.get(face)!.rasterScale ?? 1;
-    // CBDT color strike — compose embedded PNGs at native strike resolution;
-    // the GPU stretch down to logical draw size is the antialiasing.
-    const cbdt = this.cbdtFor(face);
-    const colorBmp = cbdt ? this.renderCbdt(cbdt, face, size, text) : null;
-    let bmp = colorBmp?.bmp ?? null;
-    let color = !!colorBmp;
-    let drawW = colorBmp?.drawW ?? 0;
-    let drawH = colorBmp?.drawH ?? 0;
-    let baselineInBitmap = colorBmp?.baselineInBitmap ?? baseline;
-    if (!bmp) {
-      color = false;
-      bmp = this.ft.render(this.ftHandle(face), text, size * rs);
-      if (bmp && rs > 1) bmp = downscaleBitmap(bmp, rs);
-      if (bmp) { drawW = bmp.width; drawH = bmp.height; }
-      baselineInBitmap = baseline;
-    }
+    const raster = this.rasterizeChunk(face, size, text, baseline);
+    const bmp = raster.bmp;
     if (!bmp || bmp.width === 0 || bmp.height === 0) {
       const empty: ChunkBitmap = { region: null, w: 0, h: 0, baselineInBitmap: baseline };
       this.chunks.set(ck, empty);
@@ -353,10 +402,10 @@ export class RunCache {
     this.atlas.upload(region, bmp.data);
     const chunk: ChunkBitmap = {
       region,
-      w: drawW,
-      h: drawH,
-      baselineInBitmap,
-      color,
+      w: raster.drawW,
+      h: raster.drawH,
+      baselineInBitmap: raster.baselineInBitmap,
+      color: raster.color,
     };
     this.chunks.set(ck, chunk);
     this.touch(ck);

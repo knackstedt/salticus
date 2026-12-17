@@ -15,6 +15,8 @@
 // scrollbar fade.
 // ============================================================================
 
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engine/module/renderer-module";
 import { GpuTextPass, fragmentCorners, type Rgba } from "../text/gpu-text";
 import { TextAtlas } from "../text/atlas";
@@ -30,7 +32,9 @@ import { docLinkAt, type DocLink } from "./links";
 import { store } from "../app/store";
 import { openPageByTitle, pinTab, renamePage } from "../app/actions";
 import { downdraft } from "@downdraft/engine/app/main";
-import { clipboardGetRich, clipboardSet } from "../app/clipboard";
+import { downloadsDir } from "../app/downloads";
+import { clipboardGetRich, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
+import { docPdfBytes, docPngBytes, renderDocPngImage } from "./export";
 import { createLogger } from "@downdraft/engine/util/logger";
 import {
   INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS, formatBarWidth,
@@ -218,6 +222,8 @@ export class EditorSurface implements ScreenUiCompositor {
 
   // ── Context menu + block drag ─────────────────────────────────────────────
   private ctxMenu: CtxMenuState | null = null;
+  /** Bottom-center export status pill. */
+  private toast: { text: string; t: number } | null = null;
   /** Block under the pointer — drives the gutter drag grip (-1 = none). */
   private hoverBlock = -1;
   /** Grip hit rect — set during render, like slash.rect. */
@@ -962,6 +968,11 @@ export class EditorSurface implements ScreenUiCompositor {
       { sep: true },
       { id: "duplicate", label: "Duplicate" },
       { id: "delete", label: "Delete" },
+      { sep: true },
+      { id: "exportPng", label: "Save as PNG" },
+      { id: "copyPng", label: "Copy as PNG" },
+      { id: "exportPdf", label: "Save as PDF" },
+      { id: "copyPdf", label: "Copy as PDF" },
     ] : [
       { id: "turn", label: "Turn into", hint: "›" },
       { sep: true },
@@ -971,6 +982,11 @@ export class EditorSurface implements ScreenUiCompositor {
       { id: "moveDown", label: "Move down", hint: "Ctrl+⇧↓", disabled: pos.block >= this.doc.blocks.length - 1 },
       { sep: true },
       { id: "delete", label: "Delete" },
+      { sep: true },
+      { id: "exportPng", label: "Save as PNG" },
+      { id: "copyPng", label: "Copy as PNG" },
+      { id: "exportPdf", label: "Save as PDF" },
+      { id: "copyPdf", label: "Copy as PDF" },
     ];
     // Initial highlight lands on the first actionable row.
     let index = 0;
@@ -1031,6 +1047,10 @@ export class EditorSurface implements ScreenUiCompositor {
       case "cut": this.copy(true); return;
       case "copy": this.copy(false); return;
       case "paste": this.paste(); return;
+      case "exportPng": this.exportDoc("png", "save"); return;
+      case "copyPng": this.exportDoc("png", "copy"); return;
+      case "exportPdf": this.exportDoc("pdf", "save"); return;
+      case "copyPdf": this.exportDoc("pdf", "copy"); return;
       case "delete": {
         if (this.selRange()) { this.deleteSelection(); return; }
         this.mutate("delete");
@@ -1956,6 +1976,51 @@ export class EditorSurface implements ScreenUiCompositor {
     this.inserted();
   }
 
+  // ── Export ────────────────────────────────────────────────────────────────
+
+  private showToast(text: string): void {
+    this.toast = { text, t: this.time };
+    this.ctx.requestFrame();
+  }
+
+  /** Software-render the whole document at an A4-like column width. PNG is a
+   *  continuous image; PDF paginates the same layout at line boundaries.
+   *  Saving writes to ~/Downloads; copying PNG places real image data on the
+   *  clipboard, while PDF is copied as its exported file object. */
+  private exportDoc(fmt: "png" | "pdf", dest: "save" | "copy"): void {
+    if (!this.cache.ready) { this.showToast("Export needs fonts to finish loading"); return; }
+    const title = this.titleText() || "Untitled";
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    const safe = title.trim().replace(/[\\/:*?"<>|]/g, "").replace(/\s+/g, "-").slice(0, 64) || "document";
+    const path = join(downloadsDir(), `${safe}-${stamp}.${fmt}`);
+    try {
+      if (dest === "copy" && fmt === "png") {
+        const img = renderDocPngImage(this.doc, this.cache, this.theme, title);
+        if (!clipboardSetImage(img.w, img.h, img.data)) {
+          this.showToast("Copy failed: image clipboard unavailable");
+          return;
+        }
+        this.showToast("Copied PNG");
+        return;
+      }
+      const bytes = fmt === "png"
+        ? docPngBytes(this.doc, this.cache, this.theme, title)
+        : docPdfBytes(this.doc, this.cache, this.theme, title);
+      writeFileSync(path, bytes);
+      if (dest === "copy") {
+        if (!clipboardSetFile(path)) {
+          this.showToast("Copy failed: file clipboard unavailable");
+          return;
+        }
+        this.showToast(`Copied ${fmt.toUpperCase()} file`);
+      } else {
+        this.showToast(`Saved ${path}`);
+      }
+    } catch (err) {
+      this.showToast(`Export failed: ${String(err).slice(0, 80)}`);
+    }
+  }
+
   // ── Clipboard ─────────────────────────────────────────────────────────────
 
   /** Internal structured copy — lets paste restore block kinds + spans when
@@ -2499,6 +2564,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (this.slash && this.time - this.slash.t0 < POP_DUR) return true;
     if (this.toolbar && this.time - this.toolbar.t0 < POP_DUR) return true;
     if (this.ctxMenu && this.time - this.ctxMenu.t0 < POP_DUR) return true;
+    if (this.toast && this.time - this.toast.t < 3) return true;
     if (this.time - this.scrollActiveT < 1.3) return true; // scrollbar fadeout
     return false;
   }
@@ -2651,6 +2717,7 @@ export class EditorSurface implements ScreenUiCompositor {
     this.renderToolbar(p, t);
     this.renderScrollbar(p, t);
     this.renderCtxMenu(p, t);
+    this.renderToast(p, t);
 
     p.renderRanges(pass, surfaceW, surfaceH, this.atlas, this.time, [
       { start: 0, end: bodyStart },
@@ -2686,6 +2753,25 @@ export class EditorSurface implements ScreenUiCompositor {
     }
     if (seg.style.strikethrough) {
       p.rect(penX, baselineY - seg.run.ascent * 0.32, segW, 1.5, color);
+    }
+  }
+
+  /** Bottom-center status pill (export confirmations, etc.). */
+  private renderToast(p: GpuTextPass, _t: EditorTheme): void {
+    if (!this.toast) return;
+    const age = this.time - this.toast.t;
+    const a = Math.max(0, Math.min(1, 3 - age / 0.9));
+    if (a <= 0) return;
+    const face = "inter:400:normal";
+    const run = this.cache.getRun(face, 12, this.toast.text);
+    const tw = run?.advance ?? this.toast.text.length * 7;
+    const w = Math.min(this.rect.w - 24, tw + 26);
+    const x = this.rect.x + (this.rect.w - w) / 2;
+    const y = this.rect.y + this.rect.h - 52;
+    p.roundedRect(x, y, w, 26, 13, [0, 0, 0, 0.55 * a]);
+    const chunk = this.cache.getChunk(face, 12, this.toast.text);
+    if (chunk?.region) {
+      p.text(x + 13, y + 8, chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, [1, 1, 1, 0.92 * a]);
     }
   }
 

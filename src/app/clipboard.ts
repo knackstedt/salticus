@@ -6,12 +6,16 @@
 // since our last write.
 
 import { createLogger } from "@downdraft/engine/util/logger";
+import { encodePNG } from "@downdraft/platform-native";
+import { pathToFileURL } from "node:url";
 
 const log = createLogger();
 
 type NativeWindow = {
   getClipboardText?: () => string;
   setClipboardText?: (t: string) => void;
+  setClipboardImage?: (width: number, height: number, rgba: Uint8Array) => boolean;
+  setClipboardFile?: (path: string) => boolean;
 };
 
 function nw(): NativeWindow | undefined {
@@ -65,6 +69,52 @@ export function clipboardSet(text: string): void {
   try {
     Bun.spawnSync(["wl-copy"], { stdin: new TextEncoder().encode(text), stderr: "ignore" });
   } catch { /* wl-clipboard is optional */ }
+}
+
+
+/** Copy RGBA pixels as a real image clipboard offer (paste into chats and
+ *  image editors). On Linux the native X11 backend encodes image/png; on
+ *  Wayland mirror through wl-copy when available. */
+export function clipboardSetImage(width: number, height: number, rgba: Uint8Array): boolean {
+  if (width <= 0 || height <= 0 || rgba.length !== width * height * 4) return false;
+  let ok = false;
+  if (wlBridge() && process.env.WAYLAND_DISPLAY) {
+    try {
+      // Wayland clipboard MIME data is PNG-encoded; the native arboard API
+      // performs the same conversion internally for X11.
+      const r = Bun.spawnSync(["wl-copy", "-t", "image/png"], {
+        stdin: encodePNG(width, height, rgba), stderr: "ignore",
+      });
+      ok = r.exitCode === 0;
+    } catch { /* optional bridge */ }
+  }
+  try { ok = nw()?.setClipboardImage?.(width, height, rgba) === true || ok; } catch { /* optional */ }
+  if (!ok && wlBridge()) {
+    try {
+      const r = Bun.spawnSync(["wl-copy", "-t", "image/png"], {
+        stdin: encodePNG(width, height, rgba), stderr: "ignore",
+      });
+      ok = r.exitCode === 0;
+    } catch { /* optional bridge */ }
+  }
+  return ok;
+}
+
+/** Copy an exported file as a file object (paste into a file manager or an
+ *  attachment target). This is distinct from copying the path as text. */
+export function clipboardSetFile(path: string): boolean {
+  let ok = false;
+  try { ok = nw()?.setClipboardFile?.(path) === true; } catch { /* optional */ }
+  if (!ok && wlBridge()) {
+    try {
+      const uri = `${pathToFileURL(path).href}\r\n`;
+      const r = Bun.spawnSync(["wl-copy", "-t", "text/uri-list"], {
+        stdin: new TextEncoder().encode(uri), stderr: "ignore",
+      });
+      ok = r.exitCode === 0;
+    } catch { /* optional bridge */ }
+  }
+  return ok;
 }
 
 export interface ClipboardRead {

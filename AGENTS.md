@@ -43,7 +43,7 @@
 
 - TypeScript everywhere; avoid `for..of` and `while` loops (use `.forEach`
   or indexed `for`).
-- Clipboard is plain-text only — rich copy/paste travels as markdown via
+- Text clipboard content is plain-text/markdown — rich copy/paste travels as markdown via
   `src/editor/clipmd.ts` (serializer + recursive inline parser + gated
   block parser + `mergeBlocksAtCaret`, shared by the internal-clip path and
   `scripts/import-stackedit.ts`). Covered: all block kinds (`> [!x]` =
@@ -68,6 +68,11 @@
   `-20`: chrome hit-tests and swallows a release over the sidebar/topbar
   before priority `50+` handlers, which otherwise leaves text/object drags
   stuck following the cursor.
+- Whiteboard context menus support one cascading level through
+  `MenuEntry.submenu` in `src/wb/surface.ts`; root and submenu hit-testing
+  share the same row metrics as `drawMenuRows`, so keep height/padding changes
+  synchronized across both paths. Export formats live under a single `Export`
+  cascade rather than as flat top-level rows.
 - Html-ui `scrollTo` mutations do not emit a followup scroll event; code
   that caches node rects must adjust/invalidate that cache itself. Wheel
   scrolling does emit scroll events. Chrome rows/cards that can be dragged
@@ -80,7 +85,11 @@
   it, not `__nativeWindow` directly. `clipboardGetRich` also returns any
   `text/html` sibling offer: `src/editor/htmlmd.ts` converts it to
   markdown so pastes from other apps restore real formatting (the
-  plain-text sibling alone is already stripped).
+  plain-text sibling alone is already stripped). Export copy is richer:
+  `clipboardSetImage` places real RGBA/PNG image data through the local
+  native `dd_window_set_clipboard_image_rgba` FFI (with a wl-copy bridge),
+  while `clipboardSetFile` uses `dd_window_set_clipboard_file` to copy an
+  exported PDF/SVG as a file object rather than copying its path as text.
 - No Devin co-author trailer in commits.
 - Store updates are immutable — subscribers should compare slice
   references, never `JSON.stringify` per notification. `searchPages` uses
@@ -160,3 +169,25 @@ engine's capped `dt`.
   to the text-column edge (left edge for RTL), and break-only rects carry
   `eol: true` — `showToolbar` ignores them so bare-newline selections don't
   raise the format toolbar.
+
+## Export pipeline
+
+- Document exports are software-rendered in `src/editor/export.ts` rather than
+  viewport captures: the doc is re-laid at an A4-width column, rasterized
+  through `RunCache.renderChunkPixels`, emitted as one continuous PNG, or
+  paginated at line bottoms into image-backed A4 PDF pages. PDF text is not
+  selectable; SVG export is not available for docs because the editor is a
+  GPU/canvas surface.
+- `src/app/raster.ts` owns shared RGBA cropping and PDF wrapping. Long doc PDFs
+  should use `pdfFromRgbaPageSource` so uncompressed page bitmaps can be
+  garbage-collected after each page is compressed. Whiteboard raster exports
+  capture a native frame and crop tightly in buffer px (`logical rect * dpr`);
+  SVG is the vector path in `src/wb/svg.ts`.
+- Save actions write to the user Downloads directory via `src/app/downloads.ts`
+  (XDG user dirs with a `~/Downloads` fallback; `xdg-user-dir` printing `$HOME`
+  means "unconfigured", not a valid export destination). Diagram context menus
+  offer whole-board actions on empty canvas and selection-scoped actions on
+  selected nodes. Selection raster export uses `exportIds` to hide non-selected
+  items for one clean frame while still passing the full item list into item
+  rendering, preserving bound-arrow endpoint resolution without mutating or
+  autosaving a temporary board.

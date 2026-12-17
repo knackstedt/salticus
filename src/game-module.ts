@@ -17,6 +17,7 @@ import { loadFaces } from "./text/fonts";
 import { initWorkspace, installAutosave, flushNow } from "./app/workspace";
 import { installPageController } from "./app/page-controller";
 import { FrameGovernor } from "./app/frame-governor";
+import { clipboardGetRich, clipboardSet } from "./app/clipboard";
 
 const log = createLogger();
 
@@ -176,6 +177,10 @@ export const gameModule: AppModule = {
       setTestState: (params) => store.getState().setTestState?.(params),
       conditionVars: {
         app: () => store.getState(),
+      },
+      clipboard: {
+        read: () => clipboardGetRich(),
+        write: (text) => clipboardSet(text),
       },
       tools: gameMcpTools(ctx),
     });

@@ -86,7 +86,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   // Buffer px per CSS px — panels get zoom=dpr so doc CSS px are logical px,
   // and chrome rect dims scale up to stay logical-sized.
   const dpr0 = ctx.surface.clientWidth > 0 ? ctx.surface.width / ctx.surface.clientWidth : 1;
-  const sw = s0.sidebarWidth;
+  const sw = s0.sidebarCollapsed ? 0 : s0.sidebarWidth;
   const th = s0.topbarHeight;
   store.setState({
     windowW: W,
@@ -121,12 +121,13 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     const s = store.getState();
     const w = s.windowW, h = s.windowH, d = s.dpr;
     // Panel rects are buffer px — sidebarWidth/topbarHeight are logical px.
-    sidebar.setRect({ x: 0, y: 0, w: s.sidebarWidth * d, h }, d);
-    topbar.setRect({ x: s.sidebarWidth * d, y: 0, w: w - s.sidebarWidth * d, h: s.topbarHeight * d }, d);
+    const sw = s.sidebarCollapsed ? 0 : s.sidebarWidth;
+    sidebar.setRect({ x: 0, y: 0, w: sw * d, h }, d);
+    topbar.setRect({ x: sw * d, y: 0, w: w - sw * d, h: s.topbarHeight * d }, d);
     store.setState({
       contentRect: {
-        x: s.sidebarWidth * d, y: s.topbarHeight * d,
-        w: w - s.sidebarWidth * d, h: h - s.topbarHeight * d,
+        x: sw * d, y: s.topbarHeight * d,
+        w: w - sw * d, h: h - s.topbarHeight * d,
       },
     });
     refreshNavRects(false);
@@ -500,14 +501,18 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   // complete change check — no per-notification JSON.stringify of the whole
   // page tree.
   let prevChrome: unknown[] | null = null;
+  let prevSidebarCollapsed = store.getState().sidebarCollapsed;
   const unsub = store.subscribe((s) => {
     const cur = [
       s.pages, s.rootOrder, s.activePageId, s.openTabs, s.theme, s.saveIndicator,
       s.sidebarView, s.thumbVersion, s.editorAnimations, s.renamingId, s.showBreadcrumb,
-      s.linkCtrlClick, s.reorderUndo,
+      s.linkCtrlClick, s.reorderUndo, s.sidebarCollapsed,
     ];
+    const collapsedChanged = s.sidebarCollapsed !== prevSidebarCollapsed;
+    prevSidebarCollapsed = s.sidebarCollapsed;
     if (prevChrome && cur.every((v, i) => v === prevChrome![i])) return;
     prevChrome = cur;
+    if (collapsedChanged) layout();
     rerender();
   });
   ui.onDispose(unsub);
@@ -570,6 +575,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   });
   ui.onAction("toggle-palette", () => store.setState((s) => ({ paletteOpen: !s.paletteOpen })));
   ui.onAction("toggle-theme", () => store.setState((s) => ({ theme: s.theme === "dark" ? "light" : "dark" })));
+  ui.onAction("toggle-sidebar", () => store.setState((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })));
   ui.onAction("toggle-animations", () => store.setState((s) => ({ editorAnimations: !s.editorAnimations })));
   ui.onAction("toggle-breadcrumb", () => store.setState((s) => ({ showBreadcrumb: !s.showBreadcrumb })));
   ui.onAction("toggle-link-ctrl", () => store.setState((s) => ({ linkCtrlClick: !s.linkCtrlClick })));

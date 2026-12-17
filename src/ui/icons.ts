@@ -16,6 +16,7 @@ export const ICONS: Record<string, string> = {
   gear: S(`<circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/>`),
   star: S(`<path d="M8 2.2l1.8 3.7 4 .6-2.9 2.8.7 4-3.6-1.9-3.6 1.9.7-4-2.9-2.8 4-.6z"/>`),
   chevron: S(`<path d="M6 4l4 4-4 4"/>`),
+  chevronLeft: S(`<path d="M10 4l-4 4 4 4"/>`),
   chevronDown: S(`<path d="M4 6l4 4 4-4"/>`),
   close: S(`<path d="M4 4l8 8M12 4l-8 8"/>`),
   dots: S(`<circle cx="4" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="8" r="1" fill="currentColor" stroke="none"/>`),

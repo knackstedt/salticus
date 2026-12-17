@@ -45,7 +45,7 @@ import {
 import { wbSvg, wbBounds } from "./svg";
 import { WbImageCache, loadAssetBase64 } from "./assets";
 import { cropRgba, pdfFromRgba } from "./raster";
-import { clipboardGet, clipboardSet } from "../app/clipboard";
+import { clipboardGet, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
 import {
   INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS, formatBarWidth,
   renderChoicePopover, renderFormatBar, renderTonePopover,
@@ -55,9 +55,9 @@ import { encodePNG } from "@downdraft/platform-native";
 import { getNativeHost } from "@downdraft/engine";
 import { downdraft } from "@downdraft/engine/app/main";
 import { openPageByTitle } from "../app/actions";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { workspaceDir } from "../app/workspace";
+import { downloadsDir } from "../app/downloads";
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -160,8 +160,11 @@ interface MenuEntry {
   label: string;
   key?: string;
   enabled: boolean;
-  action: () => void;
+  action?: () => void;
+  submenu?: (MenuEntry | "sep")[];
 }
+
+type MenuRow = MenuEntry | "sep";
 
 interface UiRect { x: number; y: number; w: number; h: number }
 
@@ -189,7 +192,12 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private redoStack: WbItem[][] = [];
   private clipboard: WbItem[] = [];
   private spaceHeld = false;
-  private menu: { x: number; y: number; entries: (MenuEntry | "sep")[]; hover: number } | null = null;
+  private menu: {
+    x: number; y: number; entries: MenuRow[]; hover: number;
+    /** Open cascading row index, or -1. */
+    openSub: number;
+    subHover: number;
+  } | null = null;
   private snapGuide: { gx: number | null; gy: number | null } | null = null;
   private cursor = { x: 0, y: 0 };
   private lastClick = { t: 0, x: 0, y: 0 };
@@ -207,6 +215,10 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   /** While exporting: suppress chrome (toolbar/panels/selection/ports/grid)
    *  so a captured frame contains only the board contents. */
   private exportClean = false;
+  /** Optional item-id subset for selection-only raster exports. */
+  private exportIds: Set<string> | null = null;
+  /** Frame-capture exports share the live camera/canvas; serialize them. */
+  private exportBusy = false;
   private toast: { text: string; t: number } | null = null;
   /** Engine damage-gate mark for mutations that don't ride a store/input
    *  wake — set in dirty() and the setters below. */
@@ -227,6 +239,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private propRects: { id: string; value: string; r: UiRect }[] = [];
   private zoomRects: { id: string; r: UiRect }[] = [];
   private menuRect: UiRect | null = null;
+  private subMenuRect: UiRect | null = null;
   private linkEditRect: UiRect | null = null;
   /** In-text format toolbar (over a text selection while editing). */
   private fmtBar: UiRect | null = null;
@@ -444,7 +457,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private hitAt(wx: number, wy: number, tol = 6): WbItem | null {
     for (let i = this.wb.items.length - 1; i >= 0; i--) {
       const it = this.wb.items[i]!;
-      if (hitItem(it, wx, wy, tol / this.wb.cam.zoom, this.measure, this.wb.items)) return it;
+      const pickTol = it.kind === "ellipse" && it.fill < 0 ? 2 : tol;
+      if (hitItem(it, wx, wy, pickTol / this.wb.cam.zoom, this.measure, this.wb.items)) return it;
     }
     return null;
   }
@@ -498,12 +512,28 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       if (this.menu) {
         ctrl.stopPropagation();
         const m = this.menu;
-        if (hit(this.menuRect, e.clientX, e.clientY)) {
-          const idx = this.menuIndexAt(e.clientY);
-          const ent = idx >= 0 ? m.entries[idx] : null;
-          if (ent && ent !== "sep" && ent.enabled) ent.action();
+        const activate = (ent: MenuRow | null): void => {
+          if (!ent || ent === "sep" || !ent.enabled) return;
+          ent.action?.();
+        };
+        if (hit(this.subMenuRect, e.clientX, e.clientY)) {
+          const parent = m.openSub >= 0 ? m.entries[m.openSub] : null;
+          const rows = parent && parent !== "sep" ? parent.submenu : undefined;
+          const idx = rows ? this.menuIndexAt(rows, this.subMenuRect, e.clientY) : -1;
+          activate(rows && idx >= 0 ? rows[idx]! : null);
+        } else if (hit(this.menuRect, e.clientX, e.clientY)) {
+          const idx = this.menuIndexAt(m.entries, this.menuRect, e.clientY);
+          const ent = idx >= 0 ? m.entries[idx]! : null;
+          if (ent && ent !== "sep" && ent.enabled && ent.submenu) {
+            m.openSub = idx;
+            m.hover = idx;
+            m.subHover = -1;
+            return;
+          }
+          activate(ent);
         }
         this.menu = null;
+        this.subMenuRect = null;
         return;
       }
 
@@ -779,7 +809,21 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.cursor = { x: e.clientX, y: e.clientY };
       if (!this.active) return;
       if (this.menu) {
-        this.menu.hover = hit(this.menuRect, e.clientX, e.clientY) ? this.menuIndexAt(e.clientY) : -1;
+        const m = this.menu;
+        if (hit(this.subMenuRect, e.clientX, e.clientY)) {
+          const parent = m.openSub >= 0 ? m.entries[m.openSub] : null;
+          const rows = parent && parent !== "sep" ? parent.submenu : undefined;
+          m.subHover = rows ? this.menuIndexAt(rows, this.subMenuRect, e.clientY) : -1;
+        } else if (hit(this.menuRect, e.clientX, e.clientY)) {
+          const idx = this.menuIndexAt(m.entries, this.menuRect, e.clientY);
+          const ent = idx >= 0 ? m.entries[idx]! : null;
+          m.hover = idx;
+          m.subHover = -1;
+          m.openSub = ent && ent !== "sep" && ent.enabled && ent.submenu ? idx : -1;
+        } else {
+          m.hover = -1;
+          m.subHover = -1;
+        }
       }
       const d = this.draft;
       if (!d) return;
@@ -2377,13 +2421,36 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
   // ── context menu ────────────────────────────────────────────────────────────
 
+  /** Export format rows shared by whole-board and selection menus. Saves are
+   *  grouped separately from clipboard copies so the two destinations scan as
+   *  two small blocks inside one cascading Export menu. */
+  private exportMenuRows(only?: WbItem[]): MenuRow[] {
+    return [
+      { label: "Save as SVG", enabled: true, action: () => void this.exportWb("svg", "save", only) },
+      { label: "Save as PNG", enabled: true, action: () => void this.exportWb("png", "save", only) },
+      { label: "Save as PDF", enabled: true, action: () => void this.exportWb("pdf", "save", only) },
+      "sep",
+      { label: "Copy as SVG", enabled: true, action: () => void this.exportWb("svg", "copy", only) },
+      { label: "Copy as PNG", enabled: true, action: () => void this.exportWb("png", "copy", only) },
+      { label: "Copy as PDF", enabled: true, action: () => void this.exportWb("pdf", "copy", only) },
+    ];
+  }
+
   private openMenu(sx: number, sy: number, wx: number, wy: number): void {
     const hitIt = this.hitAt(wx, wy);
     if (hitIt && !this.selected.has(hitIt.id)) this.selected = new Set([hitIt.id]);
-    if (!hitIt) this.selected.clear();
+    if (!hitIt) {
+      // Unfilled shapes only hit their stroke during normal picking, but a
+      // right-click anywhere inside an active selection must not collapse it —
+      // otherwise selection export is almost undiscoverable on unfilled nodes.
+      const box = this.selectionBox();
+      const insideSel = !!box && wx >= box.f.x && wx <= box.f.x + box.f.w &&
+        wy >= box.f.y && wy <= box.f.y + box.f.h;
+      if (!insideSel) this.selected.clear();
+    }
     const sel = this.selectionItems();
     const multi = sel.length > 1;
-    const entries: (MenuEntry | "sep")[] = [];
+    const entries: MenuRow[] = [];
     if (sel.length) {
       entries.push(
         { label: "Copy", key: "Ctrl+C", enabled: true, action: () => this.copySelection(false) },
@@ -2423,6 +2490,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         }
       }
       entries.push("sep",
+        { label: "Export", enabled: true, submenu: this.exportMenuRows(sel) },
+        "sep",
         { label: "Delete", key: "Del", enabled: true, action: () => this.deleteSelection() },
       );
     } else {
@@ -2436,19 +2505,18 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         { label: "Grid: smaller", enabled: this.gridSize > GRID_SIZES[0]!, action: () => this.stepGrid(-1) },
         { label: "Grid: larger", enabled: this.gridSize < GRID_SIZES[GRID_SIZES.length - 1]!, action: () => this.stepGrid(1) },
         "sep",
-        { label: "Export as SVG", enabled: this.wb.items.length > 0, action: () => void this.exportWb("svg") },
-        { label: "Export as PNG", enabled: this.wb.items.length > 0, action: () => void this.exportWb("png") },
-        { label: "Export as PDF", enabled: this.wb.items.length > 0, action: () => void this.exportWb("pdf") },
+        { label: "Export", enabled: this.wb.items.length > 0, submenu: this.exportMenuRows() },
       );
     }
-    this.menu = { x: sx, y: sy, entries, hover: -1 };
+    this.subMenuRect = null;
+    this.menu = { x: sx, y: sy, entries, hover: -1, openSub: -1, subHover: -1 };
   }
 
-  private menuIndexAt(sy: number): number {
-    if (!this.menu || !this.menuRect) return -1;
-    let y = this.menuRect.y + 6;
-    for (let i = 0; i < this.menu.entries.length; i++) {
-      const ent = this.menu.entries[i]!;
+  private menuIndexAt(rows: MenuRow[], rect: UiRect | null, sy: number): number {
+    if (!rect) return -1;
+    let y = rect.y + 6;
+    for (let i = 0; i < rows.length; i++) {
+      const ent = rows[i]!;
       const h = ent === "sep" ? 9 : 24;
       if (sy >= y && sy < y + h) return ent === "sep" ? -1 : i;
       y += h;
@@ -2749,6 +2817,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const vx0 = this.wb.cam.x - 40, vy0 = this.wb.cam.y - 40;
     const vx1 = this.wb.cam.x + this.rect.w / z + 40, vy1 = this.wb.cam.y + this.rect.h / z + 40;
     this.wb.items.forEach(it => {
+      if (this.exportIds && !this.exportIds.has(it.id)) return;
       const f = frameOf(it, this.measure);
       if (f.x > vx1 || f.x + f.w < vx0 || f.y > vy1 || f.y + f.h < vy0) return;
       pt.drawItem(it, this.wb.items, {
@@ -3147,28 +3216,31 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
   // ── export ──────────────────────────────────────────────────────────────────
 
-  private exportDir(): string {
-    const d = join(workspaceDir(), "exports");
-    mkdirSync(d, { recursive: true });
-    return d;
-  }
-
   private showToast(text: string): void {
     this.toast = { text, t: this.time };
     this.dirty();
   }
 
-  /** Export the board: SVG (vector), PNG or PDF (clean fit-to-content frame
-   *  read back from the surface, cropped to the canvas). */
-  private async exportWb(fmt: "svg" | "png" | "pdf"): Promise<void> {
+  /** Export the board or an explicit selected-item subset. Saving writes to
+   *  ~/Downloads. Copying PNG places real image data on the clipboard; SVG/PDF
+   *  are copied as their exported file objects (file managers/attachments). */
+  private async exportWb(fmt: "svg" | "png" | "pdf", dest: "save" | "copy", only?: WbItem[]): Promise<void> {
+    if (this.exportBusy) { this.showToast("Export already in progress"); return; }
     const wb = this.wb;
-    if (!wb.items.length) { this.showToast("Nothing to export"); return; }
+    const exportItems = only?.length ? only : wb.items;
+    if (!exportItems.length) { this.showToast("Nothing to export"); return; }
+    const scoped = !!only?.length && exportItems.length !== wb.items.length;
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-    const base = join(this.exportDir(), `whiteboard-${stamp}`);
+    const base = join(downloadsDir(), `whiteboard${scoped ? "-selection" : ""}-${stamp}`);
+    const path = `${base}.${fmt}`;
+    this.exportBusy = true;
     try {
       if (fmt === "svg") {
-        writeFileSync(`${base}.svg`, wbSvg(wb, this.measure, loadAssetBase64));
-        this.showToast(`Exported ${base}.svg`);
+        writeFileSync(path, wbSvg(wb, this.measure, loadAssetBase64, exportItems));
+        if (dest === "copy") {
+          if (!clipboardSetFile(path)) { this.showToast("Copy failed: file clipboard unavailable"); return; }
+          this.showToast("Copied SVG file");
+        } else this.showToast(`Saved ${path}`);
         return;
       }
       const host = getNativeHost() as {
@@ -3179,35 +3251,62 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       } | null;
       const surf = host?.surface;
       if (!surf?.captureNextFrame) { this.showToast("Export needs a native surface"); return; }
-      // Fit content into the canvas for the captured frame.
-      const b = wbBounds(wb.items, this.measure);
+
+      // Fit just the exported content into the canvas for one clean frame,
+      // then crop tightly to that content's bounds rather than the viewport.
+      const b = wbBounds(exportItems, this.measure);
       const cam0 = { x: wb.cam.x, y: wb.cam.y, zoom: wb.cam.zoom };
       const z = Math.max(0.1, Math.min(4, Math.min(this.rect.w / b.w, this.rect.h / b.h)));
       wb.cam.zoom = z;
       wb.cam.x = b.x + b.w / 2 - this.rect.w / (2 * z);
       wb.cam.y = b.y + b.h / 2 - this.rect.h / (2 * z);
+      this.exportIds = scoped ? new Set(exportItems.map((it) => it.id)) : null;
       this.exportClean = true;
       this.dirty();
-      const frame = await surf.captureNextFrame(2500).catch(() => null);
-      wb.cam.x = cam0.x; wb.cam.y = cam0.y; wb.cam.zoom = cam0.zoom;
-      this.exportClean = false;
-      this.dirty();
+      let frame: Uint8Array | null = null;
+      try {
+        frame = await surf.captureNextFrame(2500).catch(() => null);
+      } finally {
+        wb.cam.x = cam0.x; wb.cam.y = cam0.y; wb.cam.zoom = cam0.zoom;
+        this.exportIds = null;
+        this.exportClean = false;
+        this.dirty();
+      }
       if (!frame || frame.length < surf.width * surf.height * 4) {
         this.showToast("Export failed: no frame");
         return;
       }
+      // The export camera centered the bounds in the surface, so the tight
+      // crop rect is deterministic even though the interactive camera was
+      // already restored above.
+      const ex = this.rect.x + (this.rect.w - b.w * z) / 2;
+      const ey = this.rect.y + (this.rect.h - b.h * z) / 2;
       const img = cropRgba({ w: surf.width, h: surf.height, data: frame },
-        this.rect.x, this.rect.y, this.rect.w, this.rect.h);
+        ex * this.dpr, ey * this.dpr, b.w * z * this.dpr, b.h * z * this.dpr);
       if (fmt === "png") {
-        writeFileSync(`${base}.png`, encodePNG(img.w, img.h, img.data));
-        this.showToast(`Exported ${base}.png`);
+        if (dest === "copy") {
+          if (!clipboardSetImage(img.w, img.h, img.data)) {
+            this.showToast("Copy failed: image clipboard unavailable");
+            return;
+          }
+          this.showToast("Copied PNG");
+        } else {
+          writeFileSync(path, encodePNG(img.w, img.h, img.data));
+          this.showToast(`Saved ${path}`);
+        }
       } else {
-        writeFileSync(`${base}.pdf`, pdfFromRgba(img));
-        this.showToast(`Exported ${base}.pdf`);
+        writeFileSync(path, pdfFromRgba(img));
+        if (dest === "copy") {
+          if (!clipboardSetFile(path)) { this.showToast("Copy failed: file clipboard unavailable"); return; }
+          this.showToast("Copied PDF file");
+        } else this.showToast(`Saved ${path}`);
       }
     } catch (err) {
+      this.exportIds = null;
       this.exportClean = false;
       this.showToast(`Export failed: ${String(err).slice(0, 80)}`);
+    } finally {
+      this.exportBusy = false;
     }
   }
 
@@ -3568,35 +3667,65 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     }
   }
 
-  private drawMenu(pt: WbPainter, t: ReturnType<typeof tokens>): void {
-    const p = this.pass;
-    const m = this.menu!;
-    const W = 190;
+  private menuHeight(rows: MenuRow[]): number {
     let h = 12;
-    m.entries.forEach(e => { h += e === "sep" ? 9 : 24; });
+    rows.forEach(e => { h += e === "sep" ? 9 : 24; });
+    return h;
+  }
+
+  /** Paint one menu level. Cascading menus reuse the same row metrics as the
+   *  root menu, which keeps hit-testing and rendering locked together. */
+  private drawMenuRows(pt: WbPainter, t: ReturnType<typeof tokens>, rows: MenuRow[],
+    x: number, y: number, w: number, h: number, hover: number): void {
+    const p = this.pass;
+    p.roundedRect(x + 2, y + 4, w, h, 9, [0, 0, 0, 0.45]);
+    p.roundedRect(x, y, w, h, 9, hex(t.bgElev));
+    const oc = hex(t.line);
+    p.rect(x, y, w, 1, oc); p.rect(x, y + h - 1, w, 1, oc);
+    p.rect(x, y, 1, h, oc); p.rect(x + w - 1, y, 1, h, oc);
+    let ry = y + 6;
+    for (let i = 0; i < rows.length; i++) {
+      const e = rows[i]!;
+      if (e === "sep") {
+        p.rect(x + 8, ry + 4, w - 16, 1, hex(t.lineSoft));
+        ry += 9;
+        continue;
+      }
+      if (i === hover && e.enabled) p.roundedRect(x + 4, ry, w - 8, 24, 6, hex(t.accentSoft));
+      const c = e.enabled ? hex(t.text) : hex(t.textFaint);
+      this.pt(x + 12, ry + 6, 12, e.label, c, pt);
+      if (e.key) this.pt(x + w - 12 - pt.advance("inter:400:normal", 10, e.key), ry + 8, 10, e.key, hex(t.textFaint), pt);
+      if (e.submenu) {
+        const cx = x + w - 15, cy = ry + 12;
+        pt.fillPoly([cx, cy - 4, cx, cy + 4, cx + 5, cy], c);
+      }
+      ry += 24;
+    }
+  }
+
+  private drawMenu(pt: WbPainter, t: ReturnType<typeof tokens>): void {
+    const m = this.menu!;
+    const W = 190, SUB_W = 170;
+    const h = this.menuHeight(m.entries);
     // Keep the menu inside the canvas.
     const x = Math.min(m.x, this.rect.x + this.rect.w - W - 8);
     const y = Math.min(m.y, this.rect.y + this.rect.h - h - 8);
     this.menuRect = { x, y, w: W, h };
-    p.roundedRect(x + 2, y + 4, W, h, 9, [0, 0, 0, 0.45]);
-    p.roundedRect(x, y, W, h, 9, hex(t.bgElev));
-    const oc = hex(t.line);
-    p.rect(x, y, W, 1, oc); p.rect(x, y + h - 1, W, 1, oc);
-    p.rect(x, y, 1, h, oc); p.rect(x + W - 1, y, 1, h, oc);
-    let ry = y + 6;
-    for (let i = 0; i < m.entries.length; i++) {
-      const e = m.entries[i]!;
-      if (e === "sep") {
-        p.rect(x + 8, ry + 4, W - 16, 1, hex(t.lineSoft));
-        ry += 9;
-        continue;
-      }
-      if (i === m.hover && e.enabled) p.roundedRect(x + 4, ry, W - 8, 24, 6, hex(t.accentSoft));
-      const c = e.enabled ? hex(t.text) : hex(t.textFaint);
-      this.pt(x + 12, ry + 6, 12, e.label, c, pt);
-      if (e.key) this.pt(x + W - 12 - pt.advance("inter:400:normal", 10, e.key), ry + 8, 10, e.key, hex(t.textFaint), pt);
-      ry += 24;
-    }
+    this.drawMenuRows(pt, t, m.entries, x, y, W, h, m.hover);
+
+    const parent = m.openSub >= 0 ? m.entries[m.openSub] : null;
+    const rows = parent && parent !== "sep" && parent.enabled ? parent.submenu : undefined;
+    if (!rows) { this.subMenuRect = null; return; }
+
+    let rowY = y + 6;
+    for (let i = 0; i < m.openSub; i++) rowY += m.entries[i] === "sep" ? 9 : 24;
+    const sh = this.menuHeight(rows);
+    let sx = x + W - 2;
+    if (sx + SUB_W > this.rect.x + this.rect.w - 8) sx = x - SUB_W + 2;
+    const sy = Math.max(this.rect.y + 4,
+      Math.min(rowY - 4, this.rect.y + this.rect.h - sh - 4));
+    this.subMenuRect = { x: sx, y: sy, w: SUB_W, h: sh };
+    this.drawMenuRows(pt, t, rows, sx, sy, SUB_W, sh, m.subHover);
   }
 
   // ── tool icons ────────────────────────────────────────────────────────────────

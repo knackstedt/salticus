@@ -253,8 +253,15 @@ export function hitItem(it: WbItem, wx: number, wy: number, tol: number,
       const rx = Math.max(f.w / 2, 0.001), ry = Math.max(f.h / 2, 0.001);
       const u = (p.x - c.x) / rx, v = (p.y - c.y) / ry;
       const d = u * u + v * v;
-      // Closed shapes hit their whole interior (filled or not) plus an
-      // outline tolerance band on the outside.
+      // Transparent rings hit only their stroke band; filled closed shapes
+      // hit their whole interior plus an outline tolerance band outside.
+      if (it.fill < 0) {
+        const dx = p.x - c.x, dy = p.y - c.y;
+        const k0 = Math.hypot(dx / rx, dy / ry);
+        const k1 = Math.hypot(dx / (rx * rx), dy / (ry * ry));
+        const sd = k1 > 0.000001 ? k0 * (k0 - 1) / k1 : -Math.min(rx, ry);
+        return Math.abs(sd) <= it.size / 2 + tol;
+      }
       if (d <= 1) return true;
       return Math.abs(Math.sqrt(d) - 1) * Math.min(rx, ry) <= tol + it.size;
     }

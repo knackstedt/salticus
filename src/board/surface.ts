@@ -135,6 +135,29 @@ export class KanbanSurface implements ScreenUiCompositor {
     return this.board;
   }
 
+  /** MCP diagnostics: expose board interaction state without opening a
+   *  mutation path that bypasses normal input. */
+  debugState(): Record<string, unknown> {
+    return {
+      active: this.active,
+      columns: this.board.columns.map((c) => ({
+        id: c.id, title: c.title, color: c.color,
+        cards: c.cards.map((card) => ({ id: card.id, title: card.title, desc: card.desc, tags: card.tags })),
+        scroll: this.colScroll(c.id),
+      })),
+      offsetX: this.offsetX,
+      editing: this.editing ? { ...this.editing } : null,
+      dragging: this.drag ? { cardId: this.drag.card.id, fromCol: this.drag.fromCol, targetCol: this.drag.targetCol, targetIdx: this.drag.targetIdx, started: this.drag.started } : null,
+      hoverCard: this.hoverCard,
+      rect: { ...this.rect },
+    };
+  }
+
+  /** MCP text insertion for the active board edit. */
+  insertEditTextPublic(s: string): void {
+    if (this.active && this.editing) this.editing.text += s;
+  }
+
   private dirty(): void {
     this.framePending = true;
     this.onChange?.(this.board);

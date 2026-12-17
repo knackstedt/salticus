@@ -16,13 +16,15 @@
     "test": "npm test"
   },
   "dependencies": {
-    "@downdraft/engine": "^0.10.2",
-    "@downdraft/platform-native": "^0.10.2",
+    "@downdraft/devtools": "link:@downdraft/devtools",
+    "@downdraft/engine": "link:@downdraft/engine",
+    "@downdraft/native-linux-x64": "link:@downdraft/native-linux-x64",
+    "@downdraft/platform-native": "link:@downdraft/platform-native",
     "harfbuzzjs": "^1.6.3",
     "zustand": "^5.0.15"
   },
   "devDependencies": {
-    "@downdraft/cli": "^0.10.2",
+    "@downdraft/cli": "link:@downdraft/cli",
     "@types/bun": "^1.4.4",
     "@types/node": "^22.10.0",
     "@webgpu/types": "^0.1.71",

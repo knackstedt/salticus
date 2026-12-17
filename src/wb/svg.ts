@@ -249,12 +249,14 @@ export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
 
 /** Full SVG document for the whiteboard contents (cropped to content + pad). */
 export function wbSvg(wb: WbContent, measure: MeasureFn,
-  imgData?: (asset: string) => string | null): string {
-  const b = wbBounds(wb.items, measure);
+  imgData?: (asset: string) => string | null, exportItems: WbItem[] = wb.items): string {
+  const b = wbBounds(exportItems, measure);
   const defs: string[] = [];
   const body: string[] = [];
-  wb.items.forEach(it => {
+  exportItems.forEach(it => {
     if (it.fill >= 0 && it.fillStyle !== "solid" && it.kind !== "sticky") defs.push(hatchDef(it));
+    // Bindings still resolve against the full board even when the connected
+    // shapes themselves are outside the exported subset.
     body.push(itemSvg(it, wb.items, measure, imgData));
   });
   return [

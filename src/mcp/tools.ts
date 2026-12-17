@@ -8,7 +8,7 @@ import type { AppContext } from "@downdraft/engine/app/main";
 import { jsonResult, type McpToolRegistration } from "@downdraft/engine/app/main/mcp-harness";
 import { store } from "../app/store";
 import { createPage, deletePage, destroyPage, openPage, renamePage } from "../app/actions";
-import { editorSurface, wbSurface } from "../game-module";
+import { editorSurface, kanbanSurface, wbSurface } from "../game-module";
 import { FALLBACK_FACES } from "../text/fonts";
 
 export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
@@ -145,6 +145,31 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
       handler: (p) => {
         const surf = wbSurface;
         if (!surf) return jsonResult({ ok: false, error: "whiteboard not ready" });
+        surf.insertEditTextPublic(String(p.text ?? ""));
+        return jsonResult({ ok: true });
+      },
+    },
+    {
+      def: {
+        name: "board_state",
+        description: "Dump kanban board state: columns/cards, scroll, editing, drag, and geometry context.",
+        inputSchema: { type: "object", properties: {} },
+      },
+      handler: () => {
+        const surf = kanbanSurface;
+        if (!surf) return jsonResult({ ok: false, error: "board not ready" });
+        return jsonResult({ ok: true, ...surf.debugState() });
+      },
+    },
+    {
+      def: {
+        name: "board_type_text",
+        description: "Insert text into the active board edit (direct test insertion; use dispatch_type to test real input duplication).",
+        inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      },
+      handler: (p) => {
+        const surf = kanbanSurface;
+        if (!surf) return jsonResult({ ok: false, error: "board not ready" });
         surf.insertEditTextPublic(String(p.text ?? ""));
         return jsonResult({ ok: true });
       },

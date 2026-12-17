@@ -54,6 +54,7 @@ export interface AppState {
   /** Buffer-px rect the active view surface occupies (below topbar, right of sidebar). */
   contentRect: ContentRect;
   sidebarWidth: number;
+  sidebarCollapsed: boolean;
   topbarHeight: number;
   windowW: number;
   windowH: number;
@@ -102,6 +103,7 @@ export const store = createStore<AppState>(() => ({
   activePageId: null,
   contentRect: { x: 260, y: 46, w: 1020, h: 674 },
   sidebarWidth: 260,
+  sidebarCollapsed: false,
   topbarHeight: 46,
   windowW: 1280,
   windowH: 720,
