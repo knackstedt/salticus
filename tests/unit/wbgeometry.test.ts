@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   clipHatchLine, connectorBasePoints, connectorRenderPoints, hitItem,
-  offsetPolyline, roundRectSdf, wavyPolyline,
+  offsetPolyline, rectRadius, roundRectSdf, wavyPolyline,
 } from "../../src/wb/geometry";
 import type { WbItem } from "../../src/wb/model";
 
@@ -85,11 +85,18 @@ const linear = (extra: Partial<WbItem> = {}): WbItem => ({
 });
 
 describe("connector routing", () => {
-  test("free two-point bezier connectors bow off the straight chord", () => {
+  test("two-point bezier connectors stay straight until a waypoint is added", () => {
     const it = linear({ arrowRoute: "bezier" });
-    const pts = connectorBasePoints(it, [it], measure);
-    const maxY = Math.max(...pts.filter((_, i) => i % 2 === 1).map(Math.abs));
-    expect(maxY).toBeGreaterThan(8);
+    expect(connectorBasePoints(it, [it], measure)).toEqual([0, 0, 100, 0]);
+
+    const bent = linear({
+      id: "lb", arrowRoute: "bezier", h: 40,
+      points: [0, 0, 50, -40, 100, 0],
+    });
+    const pts = connectorBasePoints(bent, [bent], measure);
+    const minY = Math.min(...pts.filter((_, i) => i % 2 === 1));
+    expect(pts.length).toBeGreaterThan(6);
+    expect(minY).toBeLessThan(-10);
     expect(pts[0]).toBe(0);
     expect(pts[pts.length - 2]).toBe(100);
   });
@@ -131,5 +138,39 @@ describe("connector stroke geometry", () => {
     const pts = offsetPolyline([0, 0, 100, 0], 6);
     expect(pts[1]).toBeCloseTo(6, 4);
     expect(pts[3]).toBeCloseTo(6, 4);
+  });
+});
+
+
+describe("rectangle corner radius", () => {
+  const roundedRect = (w: number, h: number, radius?: number): WbItem => ({
+    id: "rr", kind: "rect", x: 0, y: 0, w, h,
+    color: 0, fill: -1, fillStyle: "hachure", strokeStyle: "solid",
+    roughness: 0, size: 2, opacity: 1, angle: 0, round: true,
+    rectCornerRadius: radius,
+  });
+
+  test("keeps a constant screen-space radius across zoom on large rects", () => {
+    const it = roundedRect(500, 300, 12);
+    const f = { x: 0, y: 0, w: 500, h: 300 };
+    expect(rectRadius(it, f, 1)).toBeCloseTo(12, 5);
+    expect(rectRadius(it, f, 0.25) * 0.25).toBeCloseTo(12, 5);
+    expect(rectRadius(it, f, 4) * 4).toBeCloseTo(12, 5);
+  });
+
+  test("clamps small or zoomed-out rects below pill radius", () => {
+    const it = roundedRect(100, 80, 32);
+    const f = { x: 0, y: 0, w: 100, h: 80 };
+    [0.2, 0.5, 1, 2].forEach(z => {
+      const screenRadius = rectRadius(it, f, z) * z;
+      expect(screenRadius).toBeLessThanOrEqual(80 * z * 0.34 + 1e-6);
+      expect(screenRadius).toBeLessThan(80 * z * 0.5);
+    });
+  });
+
+  test("sharp rects and non-rects have zero radius", () => {
+    const f = { x: 0, y: 0, w: 100, h: 80 };
+    expect(rectRadius({ ...roundedRect(100, 80), round: false }, f, 1)).toBe(0);
+    expect(rectRadius({ ...roundedRect(100, 80), kind: "ellipse" }, f, 1)).toBe(0);
   });
 });

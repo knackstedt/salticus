@@ -231,7 +231,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private style = {
     color: 0, fill: -1, fillStyle: "hachure" as WbItem["fillStyle"],
     strokeStyle: "solid" as WbItem["strokeStyle"], roughness: 1,
-    round: false, size: 2.5, fontSize: 20, opacity: 1,
+    round: false, rectCornerRadius: 10, size: 2.5, fontSize: 20, opacity: 1,
     font: "hand" as WbItem["font"], endArrow: "arrow" as WbArrowhead,
     arrowRoute: "bezier" as WbConnectorRoute, cornerRadius: 14,
     edgeJumps: true, flow: false,
@@ -335,7 +335,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         roughness: i.roughness, opacity: i.opacity, size: i.size,
         startArrow: i.startArrow, endArrow: i.endArrow,
         arrowRoute: i.arrowRoute, cornerRadius: i.cornerRadius,
-        edgeJumps: i.edgeJumps, flow: i.flow,
+        edgeJumps: i.edgeJumps, flow: i.flow, rectCornerRadius: i.rectCornerRadius,
         font: i.font, fontSize: i.fontSize, nPoints: i.points ? i.points.length / 2 : undefined,
         text: i.text, boundText: i.boundText, group: i.group,
         bindStart: i.bindStart, bindEnd: i.bindEnd, link: i.link,
@@ -464,7 +464,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     for (let i = this.wb.items.length - 1; i >= 0; i--) {
       const it = this.wb.items[i]!;
       const pickTol = it.kind === "ellipse" && it.fill < 0 ? 2 : tol;
-      if (hitItem(it, wx, wy, pickTol / this.wb.cam.zoom, this.measure, this.wb.items)) return it;
+      if (hitItem(it, wx, wy, pickTol / this.wb.cam.zoom, this.measure, this.wb.items, this.wb.cam.zoom)) return it;
     }
     return null;
   }
@@ -607,7 +607,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
             const p = it.angle ? unrot(wx0, wy0, c.x, c.y, it.angle) : { x: wx0, y: wy0 };
             inside = p.x >= f.x - 8 && p.x <= f.x + f.w + 8 && p.y >= f.y - 8 && p.y <= f.y + f.h + 8;
           } else {
-            inside = hitItem(it, wx0, wy0, 8 / this.wb.cam.zoom, this.measure, this.wb.items);
+            inside = hitItem(it, wx0, wy0, 8 / this.wb.cam.zoom, this.measure, this.wb.items, this.wb.cam.zoom);
           }
         }
         if (inside) {
@@ -1150,6 +1150,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     it.strokeStyle = this.style.strokeStyle;
     it.roughness = this.style.roughness;
     it.round = this.style.round;
+    if (kind === "rect") it.rectCornerRadius = this.style.rectCornerRadius;
     it.opacity = this.style.opacity;
     it.font = this.style.font;
     if (kind === "line" || kind === "arrow") {
@@ -1260,7 +1261,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const doomed: string[] = [];
     this.wb.items.forEach(it => {
       if (d.eraseSet!.has(it.id)) return;
-      if (eraserHits(it, wx, wy, r, this.measure, this.wb.items)) doomed.push(it.id);
+      if (eraserHits(it, wx, wy, r, this.measure, this.wb.items, this.wb.cam.zoom)) doomed.push(it.id);
     });
     if (doomed.length) {
       const drop = new Set(doomed);
@@ -1441,7 +1442,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
    *  Routed connectors sample the visible path proportionally instead of the
    *  invisible straight chord. */
   private routedSegmentMidpoint(it: WbItem, seg: number): { x: number; y: number } {
-    const raw = resolvedPoints(it, this.wb.items, this.measure);
+    const raw = resolvedPoints(it, this.wb.items, this.measure, this.wb.cam.zoom);
     const rawSegs = Math.max(1, raw.length / 2 - 1);
     if (!it.arrowRoute || it.arrowRoute === "linear") {
       return {
@@ -1449,7 +1450,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         y: (raw[seg * 2 + 1]! + raw[seg * 2 + 3]!) / 2,
       };
     }
-    const routed = connectorBasePoints(it, this.wb.items, this.measure);
+    const routed = connectorBasePoints(it, this.wb.items, this.measure, this.wb.cam.zoom);
     return pointAtPolylineFraction(routed, (seg + 0.5) / rawSegs);
   }
 
@@ -1460,7 +1461,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     if (sel.length !== 1) return [];
     const it = sel[0]!;
     if ((it.kind !== "line" && it.kind !== "arrow") || !it.points) return [];
-    const pts = resolvedPoints(it, this.wb.items, this.measure);
+    const pts = resolvedPoints(it, this.wb.items, this.measure, this.wb.cam.zoom);
     // resolvedPoints is in the item's unrotated world frame — rotate to true
     // world when the item carries an angle.
     const f = frameOf(it, this.measure);
@@ -1509,7 +1510,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     // Materialize the resolved (bound-clipped) vertex into the raw point so
     // dragging starts from where the handle was drawn, without a jump.
     if ((idx === 0 && it.bindStart) || (idx === n - 1 && it.bindEnd)) {
-      const res = resolvedPoints(it, this.wb.items, this.measure);
+      const res = resolvedPoints(it, this.wb.items, this.measure, this.wb.cam.zoom);
       pts[idx * 2] = res[idx * 2]! - it.x;
       pts[idx * 2 + 1] = res[idx * 2 + 1]! - it.y;
       if (idx === 0) it.bindStart = undefined; else it.bindEnd = undefined;
@@ -2305,7 +2306,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
    *  grid stubs and rounded detours stay inside selection/export bounds. */
   private localFrame(it: WbItem): Frame {
     if (it.kind === "line" || it.kind === "arrow") {
-      const pts = connectorBasePoints(it, this.wb.items, this.measure);
+      const pts = connectorBasePoints(it, this.wb.items, this.measure, this.wb.cam.zoom);
       const cs: { x: number; y: number }[] = [];
       for (let i = 0; i + 1 < pts.length; i += 2) cs.push({ x: pts[i]!, y: pts[i + 1]! });
       if (cs.length) return combineAABBs(cs.map((p) => ({ x: p.x, y: p.y, w: 0, h: 0 })));
@@ -2752,7 +2753,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.framePending = true;
       return;
     }
-    if (id === "opacity" || id === "radius") {
+    if (id === "opacity" || id === "radius" || id === "rectRadius") {
       // Begin a slider drag.
       this.draft = {
         kind: "slider", sliderId: id, startWX: 0, startWY: 0,
@@ -2775,6 +2776,12 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.style.cornerRadius = v;
       sel.forEach(it => {
         if (LINEAR_KINDS.includes(it.kind)) it.cornerRadius = v;
+      });
+    } else if (d.sliderId === "rectRadius") {
+      const v = Math.round(t * 64);
+      this.style.rectCornerRadius = v;
+      sel.forEach(it => {
+        if (it.kind === "rect") it.rectCornerRadius = v;
       });
     } else {
       const v = Math.max(0.05, Math.round(t * 100) / 100);
@@ -2945,7 +2952,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       points: [...it.points!, end.x - it.x, end.y - it.y],
       bindEnd: undefined,
     };
-    const routed = connectorBasePoints(ghost, this.wb.items, this.measure);
+    const routed = connectorBasePoints(ghost, this.wb.items, this.measure, this.wb.cam.zoom);
     if (routed.length < 4) return;
     const sp: number[] = [];
     for (let i = 0; i + 1 < routed.length; i += 2) sp.push(this.w2sX(routed[i]!), this.w2sY(routed[i + 1]!));
@@ -3416,6 +3423,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.tool === "text" || this.tool === "sticky";
     const hasLinear = sel.some((i) => LINEAR_KINDS.includes(i.kind)) ||
       this.tool === "arrow" || this.tool === "line";
+    const hasRect = sel.some((i) => i.kind === "rect") || this.tool === "rect";
     const hasStrokeable = sel.some((i) => i.kind !== "text") ||
       ["pen", "rect", "diamond", "ellipse", "arrow", "line"].includes(this.tool);
 
@@ -3543,6 +3551,19 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         { v: "round", cur: (cur?.round ?? this.style.round),
           icon: (ix, iy, c) => pt.strokePath([ix - 6, iy + 5, ix - 6, iy - 2, ix - 5, iy - 5, ix + 7, iy - 5], 1.1, c) },
       ]);
+      if (hasRect) {
+        const rectCur = cur?.kind === "rect" ? cur : sel.find((i) => i.kind === "rect");
+        const rr = rectCur?.rectCornerRadius ?? this.style.rectCornerRadius;
+        row("Corner", 24, (y) => {
+          const tx = x + 64, tw = 96;
+          const v = Math.max(0, Math.min(1, rr / 64));
+          p.roundedRect(tx, y + 8, tw, 4, 2, hex(t.bgHover));
+          p.roundedRect(tx, y + 8, tw * v, 4, 2, hex(t.accent));
+          p.roundedRect(tx + tw * v - 5, y + 4, 10, 12, 5, [1, 1, 1, 0.9]);
+          this.pt(tx + tw + 6, y + 5, 10, `${Math.round(rr)}px`, hex(t.textDim), pt);
+          this.propRects.push({ id: "rectRadius", value: "", r: { x: tx - 4, y, w: tw + 8, h: 20 } });
+        });
+      }
     }
     // Opacity slider.
     {

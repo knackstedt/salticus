@@ -122,6 +122,9 @@ export interface WbItem {
   angle: number;
   /** Rounded corners / joins. */
   round: boolean;
+  /** Rectangle corner radius in screen px at any zoom. Undefined uses the
+   *  standard radius; geometry clamps it for small/zoomed-out rects. */
+  rectCornerRadius?: number;
   /** Free text (text/sticky items). */
   text?: string;
   /** Rich-text spans partitioning `text` (text items only — stickies keep
@@ -264,6 +267,8 @@ export function normalizeWbItem(raw: Partial<WbItem> & { kind: WbItemKind }, leg
     opacity: typeof raw.opacity === "number" ? raw.opacity : 1,
     angle: raw.angle ?? 0,
     round: raw.round ?? false,
+    rectCornerRadius: typeof raw.rectCornerRadius === "number" && isFinite(raw.rectCornerRadius)
+      ? Math.max(0, Math.min(64, raw.rectCornerRadius)) : undefined,
     text: raw.text,
     boundText: raw.boundText,
     fontSize: raw.fontSize,

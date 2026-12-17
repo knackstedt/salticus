@@ -96,9 +96,17 @@ export function worldAABB(it: WbItem, measure: MeasureFn): Frame {
   return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 }
 
-/** Rounded-corner radius (world px) for a rect item; 0 when sharp or n/a. */
-export function rectRadius(it: WbItem, f: Frame): number {
-  return it.kind === "rect" && it.round ? Math.min(f.w, f.h) * 0.16 : 0;
+/** Rounded-corner radius in world px for a rect item; 0 when sharp or n/a.
+ *  The authored radius is screen-space, so large rects keep compact corners
+ *  at every zoom. It is clamped to a fraction of the smaller displayed side:
+ *  tiny or zoomed-out rects get proportionally smaller corners instead of
+ *  collapsing into pills. */
+export function rectRadius(it: WbItem, f: Frame, zoom = 1): number {
+  if (it.kind !== "rect" || !it.round) return 0;
+  const z = Math.max(0.05, zoom || 1);
+  const desiredScreen = Math.max(0, Math.min(64, it.rectCornerRadius ?? 10));
+  const maxScreen = Math.max(0, Math.min(f.w, f.h) * z * 0.34);
+  return Math.min(desiredScreen, maxScreen) / z;
 }
 
 /** Signed distance to a rounded rect's edge (≤0 inside) — the same SDF the
@@ -210,8 +218,8 @@ export function bindingAnchorWorld(bind: { id: string; fx: number; fy: number },
 
 /** Intersect segment a→b with a shape outline (bound-item local coords; b is
  *  typically inside). Returns the crossing point nearest a. */
-function outlineHit(it: WbItem, f: Frame, a: Pt, b: Pt): Pt | null {
-  const rad = rectRadius(it, f);
+function outlineHit(it: WbItem, f: Frame, a: Pt, b: Pt, zoom: number): Pt | null {
+  const rad = rectRadius(it, f, zoom);
   const inside = (p: Pt): number => convexShapeSdf(it.kind, f, rad, p.x, p.y);
   if (inside(a) <= 0) return a; // already inside — nothing to clip to
   // Bisection on t ∈ [0,1]: f(a)>0 (outside), f(b)≤0 (inside).
@@ -228,7 +236,7 @@ function outlineHit(it: WbItem, f: Frame, a: Pt, b: Pt): Pt | null {
 /** Resolve one bound endpoint to a world-space point on the host outline,
  *  approached along the segment from `from` (world, unrotated local space). */
 function boundEdgeWorld(bind: { id: string; fx: number; fy: number }, from: Pt,
-  items: WbItem[], measure: MeasureFn): Pt | null {
+  items: WbItem[], measure: MeasureFn, zoom: number): Pt | null {
   const host = items.find((i) => i.id === bind.id);
   if (!host) return null;
   const anchor = bindingAnchorWorld(bind, items, measure);
@@ -238,7 +246,7 @@ function boundEdgeWorld(bind: { id: string; fx: number; fy: number }, from: Pt,
   // Segment in host-local space.
   const aL = host.angle ? unrot(from.x, from.y, c.x, c.y, host.angle) : from;
   const bL = host.angle ? unrot(anchor.x, anchor.y, c.x, c.y, host.angle) : anchor;
-  const hit = outlineHit(host, f, aL, bL);
+  const hit = outlineHit(host, f, aL, bL, zoom);
   if (!hit) return anchor;
   const w = host.angle ? rot(hit.x, hit.y, c.x, c.y, host.angle) : hit;
   // Small gap so the line stops just short of the edge. Anchor may already sit
@@ -252,7 +260,7 @@ function boundEdgeWorld(bind: { id: string; fx: number; fy: number }, from: Pt,
 
 /** Absolute (unrotated) world-space polyline for point-based items, with
  *  bound endpoints resolved against their hosts. */
-export function resolvedPoints(it: WbItem, items: WbItem[], measure: MeasureFn): number[] {
+export function resolvedPoints(it: WbItem, items: WbItem[], measure: MeasureFn, zoom = 1): number[] {
   const p = it.points ?? [];
   const out: number[] = [];
   for (let i = 0; i + 1 < p.length; i += 2) out.push(it.x + p[i]!, it.y + p[i + 1]!);
@@ -265,7 +273,7 @@ export function resolvedPoints(it: WbItem, items: WbItem[], measure: MeasureFn):
       it.angle ? unrot(w.x, w.y, c.x, c.y, it.angle) : w;
     if (it.bindEnd) {
       const prev = toWorld(it.x + p[p.length - 4]!, it.y + p[p.length - 3]!);
-      const edge = boundEdgeWorld(it.bindEnd, prev, items, measure);
+      const edge = boundEdgeWorld(it.bindEnd, prev, items, measure, zoom);
       if (edge) {
         const l = toLocal(edge);
         out[out.length - 2] = l.x; out[out.length - 1] = l.y;
@@ -273,7 +281,7 @@ export function resolvedPoints(it: WbItem, items: WbItem[], measure: MeasureFn):
     }
     if (it.bindStart) {
       const next = toWorld(it.x + p[2]!, it.y + p[3]!);
-      const edge = boundEdgeWorld(it.bindStart, next, items, measure);
+      const edge = boundEdgeWorld(it.bindStart, next, items, measure, zoom);
       if (edge) {
         const l = toLocal(edge);
         out[0] = l.x; out[1] = l.y;
@@ -323,46 +331,11 @@ function connectorEndpointDirs(pts: number[], it: WbItem): { s: Pt; e: Pt } {
   };
 }
 
-function clampNum(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-/** Cubic-bezier connector. Two-point unbound connectors get a gentle bow;
- *  bound connectors use port normals so they leave/arrive perpendicular to
- *  shape edges. Multi-point connectors interpolate their vertices smoothly. */
-function bezierConnectorPoints(pts: number[], it: WbItem): number[] {
-  const n = pts.length / 2;
-  if (n !== 2) return curveThrough(pts);
-  const sx = pts[0]!, sy = pts[1]!, ex = pts[2]!, ey = pts[3]!;
-  const dx = ex - sx, dy = ey - sy;
-  const dist = Math.hypot(dx, dy);
-  if (dist < 1e-3) return pts.slice();
-  let c1x: number, c1y: number, c2x: number, c2y: number;
-  if (!it.bindStart && !it.bindEnd) {
-    // A free two-point curve is an arc rather than an S: bow to the left of
-    // the drag direction (upwards for a left→right arrow on screen).
-    const nx = dy / dist, ny = -dx / dist;
-    const bow = clampNum(dist * 0.18, 12, 58);
-    c1x = sx + dx / 3 + nx * bow; c1y = sy + dy / 3 + ny * bow;
-    c2x = sx + dx * 2 / 3 + nx * bow; c2y = sy + dy * 2 / 3 + ny * bow;
-  } else {
-    const dirs = connectorEndpointDirs(pts, it);
-    const handle = clampNum(dist * 0.42, 22, 150);
-    c1x = sx + dirs.s.x * handle; c1y = sy + dirs.s.y * handle;
-    c2x = ex + dirs.e.x * handle; c2y = ey + dirs.e.y * handle;
-  }
-  const controlLen = Math.hypot(c1x - sx, c1y - sy) + Math.hypot(c2x - c1x, c2y - c1y) +
-    Math.hypot(ex - c2x, ey - c2y);
-  const steps = Math.max(18, Math.min(72, Math.ceil(controlLen / 8)));
-  const out: number[] = [];
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps, q = 1 - t;
-    out.push(
-      q * q * q * sx + 3 * q * q * t * c1x + 3 * q * t * t * c2x + t * t * t * ex,
-      q * q * q * sy + 3 * q * q * t * c1y + 3 * q * t * t * c2y + t * t * t * ey,
-    );
-  }
-  return out;
+/** Smooth connector geometry. A two-point bezier has no user-authored bend,
+ *  so it intentionally stays straight; dragging a midpoint adds a waypoint
+ *  and the Catmull-Rom interpolation turns it into a curve. */
+function bezierConnectorPoints(pts: number[]): number[] {
+  return pts.length / 2 === 2 ? pts.slice() : curveThrough(pts);
 }
 
 /** Obstacle-free Manhattan connection between two points, as a Z when both
@@ -453,11 +426,11 @@ function gridConnectorPoints(pts: number[], it: WbItem): number[] {
 
 /** Routed connector polyline in the item's unrotated local world frame,
  *  before cross-jump decoration. This is the shared hit/render/export path. */
-export function connectorBasePoints(it: WbItem, items: WbItem[], measure: MeasureFn): number[] {
-  const pts = resolvedPoints(it, items, measure);
+export function connectorBasePoints(it: WbItem, items: WbItem[], measure: MeasureFn, zoom = 1): number[] {
+  const pts = resolvedPoints(it, items, measure, zoom);
   if (pts.length < 4) return pts;
   const route = it.arrowRoute ?? "linear";
-  if (route === "bezier") return bezierConnectorPoints(pts, it);
+  if (route === "bezier") return bezierConnectorPoints(pts);
   if (route === "grid") return gridConnectorPoints(pts, it);
   return it.round ? curveThrough(pts) : pts;
 }
@@ -560,7 +533,7 @@ function insertJumps(base: number[], events: JumpEvent[], radius: number): numbe
 /** Detect crossings with other connectors and decorate this grid connector
  *  with hop arcs. Rotated connectors are excluded: their local frames don't
  *  share a common unrotated coordinate system cheaply. */
-function applyEdgeJumps(it: WbItem, base: number[], items: WbItem[], measure: MeasureFn): number[] {
+function applyEdgeJumps(it: WbItem, base: number[], items: WbItem[], measure: MeasureFn, zoom: number): number[] {
   if (!it.edgeJumps || it.angle) return base;
   const radius = Math.max(5.5, it.size * 2.2);
   const cum = cumulativeLengths(base);
@@ -580,7 +553,7 @@ function applyEdgeJumps(it: WbItem, base: number[], items: WbItem[], measure: Me
       // top connector yields the hop to an enabled lower one.
       const otherCanJump = other.edgeJumps === true && other.arrowRoute === "grid";
       if (otherCanJump && selfIdx >= 0 && otherIdx > selfIdx) return;
-      const op = connectorBasePoints(other, items, measure);
+      const op = connectorBasePoints(other, items, measure, zoom);
       for (let j = 0; j + 3 < op.length; j += 2) {
         const cx = op[j]!, cy = op[j + 1]!, dx = op[j + 2]!, dy = op[j + 3]!;
         const blen = Math.hypot(dx - cx, dy - cy);
@@ -608,10 +581,10 @@ function applyEdgeJumps(it: WbItem, base: number[], items: WbItem[], measure: Me
 }
 
 /** Fully decorated connector path used for rendering and precise hit tests. */
-export function connectorRenderPoints(it: WbItem, items: WbItem[], measure: MeasureFn): number[] {
-  const base = connectorBasePoints(it, items, measure);
+export function connectorRenderPoints(it: WbItem, items: WbItem[], measure: MeasureFn, zoom = 1): number[] {
+  const base = connectorBasePoints(it, items, measure, zoom);
   if ((it.kind !== "line" && it.kind !== "arrow") || it.arrowRoute !== "grid" || !it.edgeJumps) return base;
-  return applyEdgeJumps(it, base, items, measure);
+  return applyEdgeJumps(it, base, items, measure, zoom);
 }
 
 /** Offset a polyline normal to itself. Screen/world-unit agnostic; suitable
@@ -682,7 +655,7 @@ export function wavyPolyline(pts: number[], amplitude: number, wavelength: numbe
 
 /** Point-in-item test (tolerance in world px). */
 export function hitItem(it: WbItem, wx: number, wy: number, tol: number,
-  measure: MeasureFn, items: WbItem[]): boolean {
+  measure: MeasureFn, items: WbItem[], zoom = 1): boolean {
   const f = frameOf(it, measure);
   const c = frameCenter(f);
   const p = it.angle ? unrot(wx, wy, c.x, c.y, it.angle) : { x: wx, y: wy };
@@ -696,7 +669,7 @@ export function hitItem(it: WbItem, wx: number, wy: number, tol: number,
     }
     case "line":
     case "arrow": {
-      const sp = connectorRenderPoints(it, items, measure);
+      const sp = connectorRenderPoints(it, items, measure, zoom);
       for (let i = 0; i + 3 < sp.length; i += 2) {
         if (distToSeg(p.x, p.y, sp[i]!, sp[i + 1]!, sp[i + 2]!, sp[i + 3]!) < tol + it.size) return true;
       }
@@ -725,7 +698,7 @@ export function hitItem(it: WbItem, wx: number, wy: number, tol: number,
       return Math.abs(d - 1) * Math.min(rx, ry) <= tol + it.size;
     }
     case "rect": {
-      const rad = rectRadius(it, f);
+      const rad = rectRadius(it, f, zoom);
       if (rad > 0) return roundRectSdf(p.x, p.y, f, rad) <= tol + it.size;
       return p.x >= f.x - tol && p.x <= f.x + f.w + tol && p.y >= f.y - tol && p.y <= f.y + f.h + tol;
     }
@@ -735,9 +708,9 @@ export function hitItem(it: WbItem, wx: number, wy: number, tol: number,
 }
 
 /** Segments of an item for eraser intersection — local (unrotated) world pts. */
-export function itemSegments(it: WbItem, items: WbItem[], measure: MeasureFn): number[] {
+export function itemSegments(it: WbItem, items: WbItem[], measure: MeasureFn, zoom = 1): number[] {
   if (it.kind === "stroke") return resolvedPoints(it, items, measure);
-  if (it.kind === "line" || it.kind === "arrow") return connectorRenderPoints(it, items, measure);
+  if (it.kind === "line" || it.kind === "arrow") return connectorRenderPoints(it, items, measure, zoom);
   const f = frameOf(it, measure);
   if (it.kind === "ellipse") {
     const out: number[] = [];
@@ -752,7 +725,7 @@ export function itemSegments(it: WbItem, items: WbItem[], measure: MeasureFn): n
     const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
     return [cx, f.y, f.x + f.w, cy, cx, f.y + f.h, f.x, cy, cx, f.y];
   }
-  const rad = rectRadius(it, f);
+  const rad = rectRadius(it, f, zoom);
   if (rad > 0) {
     // Rounded rect outline as a world-space arc polyline — the eraser's
     // segment test then tracks the curved edge.
@@ -776,7 +749,7 @@ export function itemSegments(it: WbItem, items: WbItem[], measure: MeasureFn): n
 
 /** Eraser touch: segment within `r` of the point, or inside a filled shape. */
 export function eraserHits(it: WbItem, wx: number, wy: number, r: number,
-  measure: MeasureFn, items: WbItem[]): boolean {
+  measure: MeasureFn, items: WbItem[], zoom = 1): boolean {
   const f = frameOf(it, measure);
   const c = frameCenter(f);
   const p = it.angle ? unrot(wx, wy, c.x, c.y, it.angle) : { x: wx, y: wy };
@@ -784,7 +757,7 @@ export function eraserHits(it: WbItem, wx: number, wy: number, r: number,
       p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h) return true;
   if ((it.kind === "ellipse" || it.kind === "diamond") && it.fill >= 0 &&
       hitItem(it, wx, wy, 0, measure, items)) return true;
-  const seg = itemSegments(it, items, measure);
+  const seg = itemSegments(it, items, measure, zoom);
   for (let i = 0; i + 3 < seg.length; i += 2) {
     if (distToSeg(p.x, p.y, seg[i]!, seg[i + 1]!, seg[i + 2]!, seg[i + 3]!) < r + it.size / 2) return true;
   }

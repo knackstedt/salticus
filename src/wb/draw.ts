@@ -504,7 +504,7 @@ export class WbPainter {
   hachure(it: WbItem, f: Frame, seed: string, color: Rgba,
     cross: boolean, lw: number, roughness: number): void {
     const kind = it.kind;
-    const rad = rectRadius(it, f);
+    const rad = rectRadius(it, f, this.zoom);
     // ~8 px on screen at every zoom. Spacing is the sweep's WORLD-unit step,
     // so it must grow as zoom shrinks — the old max(5, 7·z) step went the
     // wrong way (mud zoomed out, sparse zoomed in) and let a big box emit
@@ -664,7 +664,7 @@ export class WbPainter {
         const w = f.w * z, h = f.h * z;
         // Corner radius in WORLD units — rectCorners applies zoom itself, so
         // the stroke outline and the fill round the same amount at every zoom.
-        const radW = rectRadius(it, f);
+        const radW = rectRadius(it, f, this.zoom);
         const radS = radW * z;
         if (fillCA) {
           if (it.fillStyle === "solid") {
@@ -715,7 +715,7 @@ export class WbPainter {
       }
       case "line":
       case "arrow": {
-        const cp = connectorRenderPoints(it, items, this.measure);
+        const cp = connectorRenderPoints(it, items, this.measure, this.zoom);
         if (cp.length < 4) break;
         const sp: number[] = [];
         for (let i = 0; i + 1 < cp.length; i += 2) sp.push(this.w2sX(cp[i]!), this.w2sY(cp[i + 1]!));

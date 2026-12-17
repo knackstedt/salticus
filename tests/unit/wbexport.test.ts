@@ -66,4 +66,17 @@ describe("whiteboard selection export", () => {
     arrow.strokeStyle = "dashed";
     expect(wbSvg(wb, measure)).toContain("stroke-dasharray");
   });
+
+  test("rounded rect exports its configured clamped corner radius", () => {
+    const r: WbItem = {
+      ...rect("round", 0, 0), round: true, rectCornerRadius: 12,
+    };
+    const wb: WbContent = { v: 3, cam: { x: 0, y: 0, zoom: 1 }, items: [r] };
+    expect(wbSvg(wb, measure)).toContain('rx="12"');
+    r.rectCornerRadius = 32;
+    r.h = 60;
+    // SVG uses the zoom=1 vector geometry; small shapes clamp below pill radius.
+    expect(wbSvg(wb, measure)).toContain('rx="20.4"');
+  });
+
 });
