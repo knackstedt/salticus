@@ -223,6 +223,42 @@ class WbPdfPainter {
         this.textItem(it, withAlpha(color, alpha), f);
         break;
       }
+      case "frame": {
+        // Organizational chrome — dashed boundary + name label, whisper fill.
+        fillRect(this.pdf, f.x, f.y, f.w, f.h, [1, 1, 1, 0.06 * alpha]);
+        strokePolyline(this.pdf,
+          [f.x, f.y, f.x + f.w, f.y, f.x + f.w, f.y + f.h, f.x, f.y + f.h, f.x, f.y],
+          Math.max(0.8, lw * 0.8), withAlpha(color, alpha * 0.72), { closed: true, dash: [7, 5] });
+        const label = it.text?.trim() || "Frame";
+        const size = 13;
+        const face = faceFor("inter");
+        const tw = this.measure("inter", size, label, 500, false) + 12;
+        fillRoundedRect(this.pdf, f.x, f.y - 19, tw, 18, 5, withAlpha(this.theme.codeBg, 0.9));
+        drawPdfTextWithFallback(this.pdf, this.cache, face, size, label, this.chain,
+          f.x + 6, f.y - 15, withAlpha(this.theme.text, 0.75), 1, alpha);
+        break;
+      }
+      case "web": {
+        const bytes = it.asset ? this.loadAsset(it.asset) : null;
+        fillRect(this.pdf, f.x, f.y, f.w, f.h, this.theme.codeBg);
+        if (bytes) {
+          const ref = this.pdf.images.register(bytes, it.asset);
+          this.pdf.images.draw(ref, f.x, f.y, f.w, f.h, alpha);
+        } else {
+          const label = it.link ?? "webpage frame";
+          const size = Math.max(9, Math.min(15, f.h * 0.12));
+          const face = faceFor("inter");
+          const shown = label.length > 64 ? label.slice(0, 61) + "…" : label;
+          const tw = this.measure("inter", size, shown, 400, false);
+          drawPdfTextWithFallback(this.pdf, this.cache, face, size, shown, this.chain,
+            f.x + Math.max(8, (f.w - tw) / 2), f.y + f.h / 2 - size * 0.4,
+            withAlpha(this.theme.text, 0.6), 1, alpha);
+        }
+        strokePolyline(this.pdf,
+          [f.x, f.y, f.x + f.w, f.y, f.x + f.w, f.y + f.h, f.x, f.y + f.h, f.x, f.y],
+          lw, strokeC, { closed: true, opacity: alpha });
+        break;
+      }
       case "image": {
         const bytes = it.asset ? this.loadAsset(it.asset) : null;
         if (bytes) {

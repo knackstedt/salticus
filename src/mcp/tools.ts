@@ -164,6 +164,46 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
     },
     {
       def: {
+        name: "wb_insert_web",
+        description: "Insert a web embed into the active whiteboard (automation/test hook). Params: x, y, url?, activate?",
+        inputSchema: { type: "object", properties: {
+          x: { type: "number" }, y: { type: "number" },
+          url: { type: "string" }, activate: { type: "boolean" },
+        }, required: ["x", "y"] },
+      },
+      handler: async (p) => {
+        const surf = wbSurface;
+        if (!surf) return jsonResult({ ok: false, error: "whiteboard not ready" });
+        const it = surf.insertWebAt(Number(p.x) || 0, Number(p.y) || 0,
+          typeof p.url === "string" ? p.url : undefined);
+        if (p.activate) await surf.activateWeb(it);
+        return jsonResult({ ok: true, id: it.id, capturing: surf.webCapturePending(it.id) });
+      },
+    },
+    {
+      def: {
+        name: "wb_web_control",
+        description: "Control whiteboard web embeds (automation/test hook). Params: action (activate|deactivate|refresh|state), id?",
+        inputSchema: { type: "object", properties: {
+          action: { type: "string" }, id: { type: "string" },
+        }, required: ["action"] },
+      },
+      handler: async (p) => {
+        const surf = wbSurface;
+        if (!surf) return jsonResult({ ok: false, error: "whiteboard not ready" });
+        const action = String(p.action);
+        if (action === "state") return jsonResult({ ok: true, ...surf.webDebugState() });
+        const it = surf.getContent().items.find((i) => i.id === p.id && i.kind === "web");
+        if (!it) return jsonResult({ ok: false, error: "web item not found" });
+        if (action === "activate") await surf.activateWeb(it);
+        else if (action === "deactivate") await surf.deactivateWeb();
+        else if (action === "refresh") surf.refreshWebSnapshot(it);
+        else return jsonResult({ ok: false, error: `unknown action ${action}` });
+        return jsonResult({ ok: true, ...surf.webDebugState() });
+      },
+    },
+    {
+      def: {
         name: "board_state",
         description: "Dump kanban board state: columns/cards, scroll, editing, drag, and geometry context.",
         inputSchema: { type: "object", properties: {} },

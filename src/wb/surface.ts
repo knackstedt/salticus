@@ -44,7 +44,9 @@ import {
   type SpanField,
 } from "./richtext";
 import { wbSvg, wbBounds } from "./svg";
-import { WbImageCache, loadAsset, loadAssetBase64, saveImageAsset } from "./assets";
+import { WbImageCache, loadAsset, loadAssetBase64, saveImageAsset, saveAsset } from "./assets";
+import { captureWebshot, normalizeWebUrl, webshotAvailable } from "./webshot";
+import type { WebUiContext, WebUiViewHandle } from "@downdraft/engine/modules/webui";
 import { wbVectorPdfBytes } from "./pdf";
 import { cropRgba, pdfFromRgba } from "./raster";
 import { clipboardGet, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
@@ -63,7 +65,7 @@ import { downloadsDir } from "../app/downloads";
 
 // ── constants ────────────────────────────────────────────────────────────────
 
-type Tool = "select" | "hand" | "pen" | "rect" | "diamond" | "ellipse" | "arrow" | "line" | "text" | "sticky" | "eraser";
+type Tool = "select" | "hand" | "pen" | "rect" | "diamond" | "ellipse" | "arrow" | "line" | "text" | "sticky" | "eraser" | "frame" | "web";
 
 const TOOLS: { id: Tool; num: string }[] = [
   { id: "select", num: "1" },
@@ -76,6 +78,8 @@ const TOOLS: { id: Tool; num: string }[] = [
   { id: "pen", num: "8" },
   { id: "text", num: "9" },
   { id: "sticky", num: "0" },
+  { id: "frame", num: "" },
+  { id: "web", num: "" },
   { id: "eraser", num: "-" },
 ];
 
@@ -85,6 +89,8 @@ const TOOL_TIPS: Record<string, string> = {
   diamond: "Diamond (D)", ellipse: "Ellipse (O)", arrow: "Arrow (A)",
   line: "Line (L)", pen: "Pen (P)", text: "Text (T)", sticky: "Sticky note (S)",
   eraser: "Eraser (E)", undo: "Undo (Ctrl+Z)", redo: "Redo (Ctrl+Shift+Z)",
+  frame: "Frame (F) — group items into a clipped container",
+  web: "Web embed (W) — webpage screenshot / live page",
   image: "Insert image (Ctrl+I)",
   grid: "Toggle grid", zout: "Zoom out", zin: "Zoom in",
   zlabel: "Reset zoom", zfit: "Zoom to fit",
@@ -261,6 +267,17 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   /** In-memory object style copied with Ctrl+Alt+C (Excalidraw-style). */
   private copiedStyle: WbStyleSnapshot | null = null;
 
+  // ── frames + web embeds ──
+  /** Live (interactive) web embed — at most one at a time, Excalidraw-style.
+   *  The browser panel composites screen-space above the canvas; while it
+   *  exists the static snapshot under it is suppressed in drawItem. */
+  private liveWeb: { itemId: string; handle: WebUiViewHandle; rectKey: string } | null = null;
+  /** Web embeds with a capture in flight — shows the placeholder until the
+   *  snapshot asset lands. Keys are item ids. */
+  private webCapturing = new Map<string, number>();
+  /** Engine webui context (null when no browser backend is staged). */
+  private webui: WebUiContext | null = null;
+
   // Clickable UI regions rebuilt per frame.
   private toolRects: { id: string; r: UiRect }[] = [];
   private propRects: { id: string; value: string; r: UiRect }[] = [];
@@ -286,7 +303,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
   onChange: ((c: WbContent) => void) | null = null;
 
-  constructor(private ctx: RendererModuleContext, sharedCache?: RunCache) {
+  constructor(private ctx: RendererModuleContext, sharedCache?: RunCache, webui?: WebUiContext | null) {
+    this.webui = webui ?? null;
     const device = ctx.getDevice();
     this.pass = new GpuTextPass(device, ctx.getFormat());
     this.cache = sharedCache ?? new RunCache(new TextAtlas(device, 2048));
@@ -306,6 +324,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.draft = null;
       this.menu = null;
       this.palettePop = null;
+      void this.deactivateWeb();
     }
     this.framePending = true;
   }
@@ -332,6 +351,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   }
 
   setContent(c: WbContent | null): void {
+    void this.deactivateWeb();
+    this.webCapturing.clear();
     this.wb = normalizeWbContent(c) ?? emptyWhiteboard();
     this.editing = null;
     this.draft = null;
@@ -362,7 +383,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         edgeJumps: i.edgeJumps, flow: i.flow, rectCornerRadius: i.rectCornerRadius,
         font: i.font, fontSize: i.fontSize, nPoints: i.points ? i.points.length / 2 : undefined,
         points: i.points?.map((v) => +v.toFixed(2)),
-        text: i.text, boundText: i.boundText, group: i.group, asset: i.asset,
+        text: i.text, boundText: i.boundText, group: i.group, frameId: i.frameId, asset: i.asset,
         bindStart: i.bindStart, bindEnd: i.bindEnd, link: i.link,
         spans: i.spans, boundSpans: i.boundSpans,
       })),
@@ -492,19 +513,43 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private pruneSelection(): void {
     const ids = new Set(this.wb.items.map((i) => i.id));
     this.selected.forEach(id => { if (!ids.has(id)) this.selected.delete(id); });
+    this.wb.items.forEach(it => {
+      if (it.frameId && !ids.has(it.frameId)) it.frameId = undefined;
+    });
+    if (this.liveWeb && !ids.has(this.liveWeb.itemId)) void this.deactivateWeb();
   }
 
-  /** Selected items, expanded to include group-mates. */
+  /** Selected items, expanded to include group-mates and frame children. */
   private selectionItems(): WbItem[] {
     if (this.selected.size === 0) return [];
     const groups = new Set<string>();
-    this.wb.items.forEach(it => { if (this.selected.has(it.id) && it.group) groups.add(it.group!); });
-    return this.wb.items.filter((i) => this.selected.has(i.id) || (i.group && groups.has(i.group)));
+    const frames = new Set<string>();
+    this.wb.items.forEach(it => {
+      if (!this.selected.has(it.id)) return;
+      if (it.group) groups.add(it.group!);
+      if (it.kind === "frame") frames.add(it.id);
+    });
+    return this.wb.items.filter((i) => this.selected.has(i.id) ||
+      (i.group && groups.has(i.group)) ||
+      (i.frameId && frames.has(i.frameId)));
   }
 
   private hitAt(wx: number, wy: number, tol = 6): WbItem | null {
     for (let i = this.wb.items.length - 1; i >= 0; i--) {
       const it = this.wb.items[i]!;
+      // Frame children can't be hit outside their frame's clip region
+      // (they aren't painted there either). Connectors cross freely.
+      if (it.frameId && it.kind !== "line" && it.kind !== "arrow") {
+        const host = this.frameHostOf(it);
+        if (host) {
+          const hf = frameOf(host, this.measure);
+          if (wx < hf.x || wx > hf.x + hf.w || wy < hf.y || wy > hf.y + hf.h) continue;
+        }
+      }
+      if (it.kind === "frame") {
+        if (this.frameHitAt(it, wx, wy, tol)) return it;
+        continue;
+      }
       const pickTol = it.kind === "ellipse" && it.fill < 0 ? 2 : tol;
       if ((it.kind === "line" || it.kind === "arrow") && it.boundText) {
         const lf = connectorTextLayout(it, this.wb.items, this.measure, this.wb.cam.zoom).frame;
@@ -539,8 +584,14 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   /** Selection box: single item → its (possibly rotated) frame; multi →
    *  combined axis-aligned bounds. */
   private selectionBox(): { f: Frame; angle: number } | null {
-    const sel = this.selectionItems();
+    let sel = this.selectionItems();
     if (sel.length === 0) return null;
+    // A lone selected frame manipulates as itself — resizing a frame must not
+    // scale its children, and the handles belong on the frame's own rect.
+    if (this.selected.size === 1) {
+      const only = this.wb.items.find((i) => this.selected.has(i.id));
+      if (only?.kind === "frame") sel = [only];
+    }
     if (sel.length === 1) return { f: this.localFrame(sel[0]!), angle: sel[0]!.angle };
     // Multi-select box is axis-aligned — aabbOf already resolves bound
     // connector endpoints and applies rotation.
@@ -695,6 +746,10 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
       const wx = this.s2wX(e.clientX);
       const wy = this.s2wY(e.clientY);
+      // Live web embed active: clicks over its panel are consumed by the
+      // webui module upstream, so reaching this handler means the press
+      // landed outside — the Excalidraw deactivation gesture.
+      if (this.liveWeb) void this.deactivateWeb();
       // Middle button always pans; right button opens the context menu.
       if (e.button === 1 || this.spaceHeld || this.tool === "hand") {
         if (e.button !== 2) {
@@ -728,7 +783,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         }
         case "rect":
         case "diamond":
-        case "ellipse": {
+        case "ellipse":
+        case "frame":
+        case "web": {
           let ax = wx, ay = wy;
           if (this.wbGrid && !e.altKey) {
             const g = this.gridSize;
@@ -736,6 +793,14 @@ export class WhiteboardSurface implements ScreenUiCompositor {
             ay = Math.round(ay / g) * g;
           }
           const item = this.newItem(this.tool, ax, ay);
+          if (this.tool === "frame") {
+            item.fill = -1;
+            item.roughness = 0;
+            item.text = `Frame ${this.wb.items.filter((i) => i.kind === "frame").length + 1}`;
+          } else if (this.tool === "web") {
+            item.fill = -1;
+            item.roughness = 0;
+          }
           this.draft = { kind: "shape", item, startWX: ax, startWY: ay, sx0: e.clientX, sy0: e.clientY, moved: false, shift0: e.shiftKey };
           break;
         }
@@ -774,6 +839,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
           const item = this.newItem("sticky", wx - 105, wy - 100);
           item.w = 210; item.h = 200; item.text = ""; item.font = "inter";
           this.wb.items.push(item);
+          this.syncFrameMembership();
           this.openEdit(item, "text", 0, true, snapshot);
           this.toolAfterDraw();
           this.dirty();
@@ -797,7 +863,11 @@ export class WhiteboardSurface implements ScreenUiCompositor {
           // Handles of the current selection win over item picking.
           const h = this.handleAt(e.clientX, e.clientY);
           if (h) {
-            const sel = this.selectionItems();
+            let sel = this.selectionItems();
+            if (this.selected.size === 1) {
+              const only = this.wb.items.find((i) => this.selected.has(i.id));
+              if (only?.kind === "frame") sel = [only];
+            }
             const box = this.selectionBox();
             if (!box) break;
             if (h === "rot") {
@@ -1002,7 +1072,16 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       if (pd && d && !d.moved) {
         this.draft = null;
         const it = this.hitAt(pd.wx, pd.wy) ?? this.containerAt(pd.wx, pd.wy);
-        if (it) this.openEditFor(it); else this.spawnText(pd.wx, pd.wy);
+        if (it?.kind === "web") {
+          // Hybrid activation: static by default, live on double-click.
+          void this.activateWeb(it);
+        } else if (it?.kind === "frame") {
+          this.openFrameRename(it);
+        } else if (it) {
+          this.openEditFor(it);
+        } else {
+          this.spawnText(pd.wx, pd.wy);
+        }
         return;
       }
       if (!d) return;
@@ -1015,6 +1094,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
             this.pushUndo();
             normalizeStroke(d.item!);
             this.wb.items.push(d.item!);
+            this.syncFrameMembership();
             this.dirty();
           }
           break;
@@ -1029,8 +1109,14 @@ export class WhiteboardSurface implements ScreenUiCompositor {
             if (it.h < 0) { it.y += it.h; it.h = -it.h; }
             this.wb.items.push(it);
             this.selected = new Set([it.id]);
+            this.syncFrameMembership();
             this.toolAfterDraw();
             this.dirty();
+            if (it.kind === "web") {
+              // Prompt for the URL immediately — committing the link editor
+              // kicks off the snapshot capture (see commitEdit).
+              this.openEdit(it, "link", 0, true);
+            }
           }
           break;
         }
@@ -1048,6 +1134,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
           this.draft = null;
           if (d.moved) {
             this.pushUndo(d.items0);
+            this.syncFrameMembership();
             this.dirty();
           }
           break;
@@ -1067,6 +1154,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
               }
             });
             this.pushUndo(d.items0);
+            this.syncFrameMembership();
             this.dirty();
           }
           break;
@@ -1234,6 +1322,246 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     if (!this.toolLocked) this.tool = "select";
   }
 
+  // ── structural frames ─────────────────────────────────────────────────────
+
+  /** Full containment test — an item belongs to a frame when its whole AABB
+   *  sits inside the frame rect (Excalidraw semantics). */
+  private frameHostOf(it: WbItem): WbItem | null {
+    if (!it.frameId) return null;
+    const host = this.wb.items.find((i) => i.id === it.frameId && i.kind === "frame");
+    return host ?? null;
+  }
+
+  /** Recompute frame membership geometrically. Runs at drag/commit
+   *  boundaries (not per mousemove): items fully enclosed by a frame become
+   *  its children; children dragged outside drop out. Frames never nest and
+   *  connectors participate (they move with the frame) but are never
+   *  render-clipped, matching Excalidraw's arrow exception. */
+  private syncFrameMembership(): void {
+    const items = this.wb.items;
+    const frames = items.filter((i) => i.kind === "frame");
+    items.forEach(it => {
+      if (it.frameId && !frames.some((f) => f.id === it.frameId)) it.frameId = undefined;
+    });
+    if (!frames.length) return;
+    items.forEach(it => {
+      if (it.kind === "frame") { it.frameId = undefined; return; }
+      const a = this.aabbOf(it);
+      let host: WbItem | null = null;
+      // Topmost frame wins when frames overlap.
+      for (let i = items.length - 1; i >= 0; i--) {
+        const fr = items[i]!;
+        if (fr.kind !== "frame") continue;
+        const ff = frameOf(fr, this.measure);
+        if (a.x >= ff.x + 0.5 && a.y >= ff.y + 0.5 &&
+            a.x + a.w <= ff.x + ff.w - 0.5 && a.y + a.h <= ff.y + ff.h - 0.5) { host = fr; break; }
+      }
+      it.frameId = host?.id;
+    });
+  }
+
+  /** Frames hit-test as chrome, not surfaces: the border band, the name
+   *  label, or anywhere inside when the frame is still empty. Interior
+   *  clicks fall through to the framed content (or the canvas). */
+  private frameHitAt(it: WbItem, wx: number, wy: number, tol: number): boolean {
+    const f = frameOf(it, this.measure);
+    const z = this.wb.cam.zoom;
+    const band = Math.max(6, tol * 2) / z;
+    const inX = wx >= f.x - band && wx <= f.x + f.w + band;
+    const inY = wy >= f.y - band && wy <= f.y + f.h + band;
+    if (!inX || !inY) {
+      // Name label above the top edge.
+      const lh = 20 / z, lw = Math.max(70, (it.text?.length ?? 5) * 8) / z * z;
+      return wx >= f.x - 2 && wx <= f.x + Math.max(70, lw) &&
+        wy >= f.y - lh - 2 && wy <= f.y + 1;
+    }
+    const inner = wx >= f.x + band && wx <= f.x + f.w - band &&
+      wy >= f.y + band && wy <= f.y + f.h - band;
+    if (!inner) return true;
+    const hasChildren = this.wb.items.some((c) => c.frameId === it.id);
+    return !hasChildren;
+  }
+
+  /** Screen-space (logical px) scissor for a frame child — intersection of
+   *  the host frame's rect with the canvas. Null = use the plain canvas
+   *  scissor. Connectors are never clipped (Excalidraw's arrow exception). */
+  private frameClipScissor(it: WbItem): [number, number, number, number] | null {
+    if (!it.frameId || it.kind === "line" || it.kind === "arrow") return null;
+    const host = this.frameHostOf(it);
+    if (!host) return null;
+    const f = frameOf(host, this.measure);
+    const x0 = Math.max(this.rect.x, this.w2sX(f.x));
+    const y0 = Math.max(this.rect.y, this.w2sY(f.y));
+    const x1 = Math.min(this.rect.x + this.rect.w, this.w2sX(f.x + f.w));
+    const y1 = Math.min(this.rect.y + this.rect.h, this.w2sY(f.y + f.h));
+    if (x1 - x0 < 1 || y1 - y0 < 1) return [0, 0, 0, 0];
+    return [x0, y0, x1 - x0, y1 - y0];
+  }
+
+  // ── web embeds ────────────────────────────────────────────────────────────
+
+  /** Buffer-px screen rect of a web item — the webui panel/input space. */
+  private webScreenRectBuf(it: WbItem): { x: number; y: number; w: number; h: number } {
+    const f = frameOf(it, this.measure);
+    const d = this.dpr;
+    return {
+      x: this.w2sX(f.x) * d, y: this.w2sY(f.y) * d,
+      w: Math.max(8, f.w * this.wb.cam.zoom * d), h: Math.max(8, f.h * this.wb.cam.zoom * d),
+    };
+  }
+
+  /** Capture-in-flight probe for the MCP/perf harness. */
+  webCapturePending(id: string): boolean {
+    return this.webCapturing.has(id);
+  }
+
+  /** Web-embed introspection for the MCP harness + perf measurements. */
+  webDebugState(): Record<string, unknown> {
+    const captures: Record<string, number> = {};
+    this.webCapturing.forEach((t, id) => { captures[id] = Math.round(performance.now() - t); });
+    return {
+      webuiAvailable: !!this.webui?.available,
+      webuiBackend: this.webui?.backend ?? null,
+      liveWeb: this.liveWeb ? {
+        itemId: this.liveWeb.itemId,
+        rect: this.liveWeb.handle.rect,
+        status: this.liveWeb.handle.status,
+      } : null,
+      capturing: captures,
+      webItems: this.wb.items.filter((i) => i.kind === "web").map((i) => ({
+        id: i.id, url: i.link, asset: i.asset ?? null,
+      })),
+    };
+  }
+
+  /** Insert a web embed at world coords and kick off the URL prompt. */
+  insertWebAt(wx: number, wy: number, url?: string): WbItem {
+    const snapshot = this.cloneItems();
+    const it = this.newItem("web", wx, wy);
+    it.w = 560; it.h = 340;
+    it.roughness = 0;
+    it.fill = -1;
+    if (url) this.pushUndo(snapshot);
+    this.wb.items.push(it);
+    this.selected = new Set([it.id]);
+    if (url) {
+      const norm = normalizeWebUrl(url);
+      if (norm) {
+        it.link = norm;
+        this.refreshWebSnapshot(it);
+      }
+    } else {
+      // Like sticky/text creation: the edit session owns the undo baseline —
+      // an empty commit removes the item with no history noise.
+      this.openEdit(it, "link", 0, true, snapshot);
+    }
+    this.syncFrameMembership();
+    this.dirty();
+    return it;
+  }
+
+  /** Capture (or re-capture) the static snapshot for a web item. Serialized
+   *  through captureWebshot; the result lands as a regular image asset so
+   *  static embeds render through the atlas at zero per-frame cost. */
+  refreshWebSnapshot(it: WbItem): void {
+    const url = it.link ? normalizeWebUrl(it.link) : null;
+    if (!url) return;
+    if (!webshotAvailable()) {
+      this.showToast("Web capture unavailable — no browser backend staged");
+      return;
+    }
+    if (this.webCapturing.has(it.id)) return;
+    // Capture at the item's CSS size, capped — the asset downscales to the
+    // atlas ceiling anyway, and huge rasters waste browser memory.
+    const cw = Math.min(1024, Math.max(320, it.w));
+    const ch = Math.min(1024, Math.max(240, it.h));
+    const t0 = performance.now();
+    this.webCapturing.set(it.id, t0);
+    this.dirty();
+    void captureWebshot(url, cw, ch).then((res) => {
+      this.webCapturing.delete(it.id);
+      const cur = this.wb.items.find((i) => i.id === it.id);
+      if (!cur || cur.link !== it.link) return;
+      if (res) {
+        cur.asset = saveAsset(res.png);
+        this.dirty();
+      } else {
+        this.showToast("Webpage capture failed");
+        this.dirty();
+      }
+    }).catch(() => {
+      this.webCapturing.delete(it.id);
+      this.dirty();
+    });
+  }
+
+  /** Activate live/interactive mode for a web embed. The panel mounts through
+   *  the engine webui module: input over it is consumed at UI priority (-10)
+   *  before the whiteboard bus handlers, so canvas gestures can't leak
+   *  through — and any click that DOES reach the canvas is outside the panel,
+   *  which is the deactivation signal (see pointerdown). */
+  async activateWeb(it: WbItem): Promise<void> {
+    if (this.liveWeb?.itemId === it.id) return;
+    await this.deactivateWeb();
+    if (!it.link) { this.openLinkEdit(it); return; }
+    if (!this.webui?.available) {
+      this.showToast("Live webpages unavailable — no browser backend staged");
+      return;
+    }
+    const rect = this.webScreenRectBuf(it);
+    const handle = await this.webui.mount({
+      rect, url: normalizeWebUrl(it.link) ?? it.link,
+      interactive: true,
+    });
+    if (!handle) {
+      this.showToast("Live webpage failed to start");
+      return;
+    }
+    this.liveWeb = { itemId: it.id, handle, rectKey: "" };
+    this.selected = new Set([it.id]);
+    this.dirty();
+  }
+
+  async deactivateWeb(): Promise<void> {
+    const lw = this.liveWeb;
+    if (!lw) return;
+    this.liveWeb = null;
+    // Best-effort: refresh the static snapshot from the live session's last
+    // raster would require pulling through the module's own pipeline, so the
+    // prior capture stays. (The user can refresh explicitly.)
+    try { await lw.handle.destroy(); } catch { /* view already gone */ }
+    this.dirty();
+  }
+
+  /** Per-frame panel rect sync — the browser view lives in screen space, so
+   *  pan/zoom/resize must re-project it. Rect changes smaller than a pixel
+   *  are ignored; the browser only re-lays-out when the SIZE changes
+   *  (positions are cheap moves). */
+  private syncLiveWeb(): void {
+    const lw = this.liveWeb;
+    if (!lw) return;
+    const it = this.wb.items.find((i) => i.id === lw.itemId && i.kind === "web");
+    if (!it || !this.active) {
+      void this.deactivateWeb();
+      return;
+    }
+    const r = this.webScreenRectBuf(it);
+    // Fully offscreen → park the panel just beyond the canvas edge (keeps
+    // the session alive; input can't reach it there).
+    const bufW = (this.rect.x + this.rect.w) * this.dpr;
+    const bufH = (this.rect.y + this.rect.h) * this.dpr;
+    let x = r.x, y = r.y;
+    if (x + r.w < 0 || y + r.h < 0 || x > bufW + 2000 || y > bufH + 2000 ||
+        x + r.w < this.rect.x * this.dpr || y + r.h < this.rect.y * this.dpr ||
+        x > bufW || y > bufH) {
+      x = -4000; y = -4000;
+    }
+    const key = `${x | 0},${y | 0},${r.w | 0},${r.h | 0}`;
+    if (key === lw.rectKey) return;
+    lw.rectKey = key;
+    lw.handle.setRect({ x, y, w: r.w, h: r.h });
+  }
+
   // ── keys ────────────────────────────────────────────────────────────────────
 
   private handleKey(e: KeyboardEvent): boolean {
@@ -1245,6 +1573,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       return true;
     }
     if (k === "Escape") {
+      if (this.liveWeb) { void this.deactivateWeb(); return true; }
       if (this.draft?.kind === "linear") { this.cancelLinear(); return true; }
       if (this.palettePop) { this.palettePop = null; return true; }
       if (this.menu) { this.menu = null; return true; }
@@ -1314,6 +1643,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const toolKeys: Record<string, Tool> = {
       v: "select", h: "hand", r: "rect", d: "diamond", o: "ellipse",
       a: "arrow", l: "line", p: "pen", t: "text", s: "sticky", e: "eraser",
+      f: "frame", w: "web",
     };
     const tk = toolKeys[k.toLowerCase()];
     if (tk) { this.tool = tk; return true; }
@@ -1383,6 +1713,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.bindEnds(it);
       this.wb.items.push(it);
       this.selected = new Set([it.id]);
+      this.syncFrameMembership();
       this.toolAfterDraw();
       this.dirty();
     }
@@ -1723,6 +2054,15 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.dirty();
   }
 
+  /** Frame names edit through the floating single-line link editor: the
+   *  text is staged in `link` for the session and committed back to `text`
+   *  (see commitEdit). Contained, and avoids a third editor surface. */
+  private openFrameRename(it: WbItem): void {
+    it.link = it.text ?? "";
+    this.openEdit(it, "link", it.link.length, false);
+    this.dirty();
+  }
+
   /** Follow an item's link: [[Title]] or a bare title opens a doc page;
    *  URLs hand off to the OS browser. */
   private followLink(link: string): void {
@@ -1740,6 +2080,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const item = this.newItem("text", wx, wy);
     item.text = "";
     this.wb.items.push(item);
+    this.syncFrameMembership();
     this.openEdit(item, "text", 0, true, snapshot);
     this.toolAfterDraw();
     this.dirty();
@@ -1759,6 +2100,19 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const curText = item ? ((e.field === "text" ? item.text
       : e.field === "boundText" ? item.boundText : item.link) ?? "") : "";
     const cur = item ? this.editSigOf(item, e.field) : "";
+    if (item && e.field === "link" && item.kind === "frame") {
+      // Frame rename session — the name was staged in `link`.
+      const name = curText.trim();
+      if (name && name !== item.text) {
+        item.text = name;
+        item.link = undefined;
+        this.pushUndo(e.snapshot);
+        this.dirty();
+      } else {
+        item.link = undefined;
+      }
+      return;
+    }
     if (item && e.field === "link" && !curText.trim()) item.link = undefined;
     if (item && !curText.trim() && e.isNew) {
       this.wb.items = this.wb.items.filter((i) => i.id !== e.itemId);
@@ -1769,6 +2123,12 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     if (cur !== e.orig) {
       this.pushUndo(e.snapshot);
       this.dirty();
+      // Web embeds: a fresh/changed URL invalidates the static snapshot —
+      // capture it now. The old asset stays visible until the new one lands.
+      if (item && e.field === "link" && item.kind === "web" && item.link) {
+        item.link = normalizeWebUrl(item.link) ?? item.link;
+        this.refreshWebSnapshot(item);
+      }
     }
   }
 
@@ -2316,6 +2676,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         ? { ...it.bindStart, id: idMap.get(it.bindStart.id)! } : null;
       it.bindEnd = it.bindEnd && idMap.has(it.bindEnd.id)
         ? { ...it.bindEnd, id: idMap.get(it.bindEnd.id)! } : null;
+      // Frame membership survives only when the frame came along.
+      it.frameId = it.frameId && idMap.has(it.frameId) ? idMap.get(it.frameId) : undefined;
       return it;
     });
     this.wb.items.push(...news);
@@ -2340,6 +2702,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       else news[i]!.bindStart = null;
       if (news[i]!.bindEnd && idMap.has(news[i]!.bindEnd!.id)) news[i]!.bindEnd!.id = idMap.get(news[i]!.bindEnd!.id)!;
       else news[i]!.bindEnd = null;
+      const fid = news[i]!.frameId;
+      news[i]!.frameId = fid && idMap.has(fid) ? idMap.get(fid)! : undefined;
       if (sel[i]!.group) news[i]!.group = sel[i]!.group;
     }
     // Regroup duplicates under their own group ids.
@@ -2366,6 +2730,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       if (it.bindEnd && ids.has(it.bindEnd.id)) it.bindEnd = null;
     });
     this.selected.clear();
+    if (this.liveWeb && ids.has(this.liveWeb.itemId)) void this.deactivateWeb();
     this.dirty();
   }
 
@@ -2598,7 +2963,9 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     for (let i = 0; i < d.resizeItems.length; i++) {
       const r = d.resizeItems[i]!;
       const a0 = d.itemsAngle0![i]!;
-      r.it.angle = a0 + delta;
+      // Frames and web embeds are axis-aligned chrome — their content can't
+      // rotate (the browser texture is screen-space), so they stay upright.
+      r.it.angle = (r.it.kind === "frame" || r.it.kind === "web") ? 0 : a0 + delta;
       if (!single) {
         // Rotate the item's frame center about the box center.
         const fc = frameCenter(r.f);
@@ -2687,11 +3054,24 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         entries.push("sep",
           { label: it.kind === "line" || it.kind === "arrow"
               ? (it.boundText ? "Edit label" : "Add label")
+              : it.kind === "frame" ? "Rename frame"
+              : it.kind === "web" ? "Edit embed text"
               : (it.boundText ? "Edit text" : "Add text"),
             key: "Enter", enabled: it.kind !== "image" && it.kind !== "stroke",
-            action: () => this.openEditFor(it) },
-          { label: it.link ? "Edit link…" : "Add link…", enabled: true, action: () => this.openLinkEdit(it) },
+            action: () => it.kind === "frame" ? this.openFrameRename(it) : this.openEditFor(it) },
+          { label: it.kind === "web" ? "Edit URL…" : it.link ? "Edit link…" : "Add link…",
+            enabled: true, action: () => this.openLinkEdit(it) },
         );
+        if (it.kind === "web") {
+          const live = this.liveWeb?.itemId === it.id;
+          entries.push(
+            { label: live ? "Deactivate live page" : "Activate live page",
+              key: "dbl-click", enabled: !live && !!it.link || live,
+              action: () => { if (live) void this.deactivateWeb(); else void this.activateWeb(it); } },
+            { label: "Refresh snapshot", enabled: !!it.link && !live,
+              action: () => this.refreshWebSnapshot(it) },
+          );
+        }
         if (it.link) {
           entries.push(
             { label: "Open link", key: "Ctrl+click", enabled: true, action: () => this.followLink(it.link!) },
@@ -2707,6 +3087,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     } else {
       entries.push(
         { label: "Insert image…", key: "Ctrl+I", enabled: true, action: () => void this.insertImageDialog() },
+        { label: "Insert web embed…", key: "W", enabled: true, action: () => { this.insertWebAt(wx, wy); } },
         { label: "Paste", key: "Ctrl+V", enabled: this.clipboard.length > 0, action: () => this.paste() },
         { label: "Select all", key: "Ctrl+A", enabled: this.wb.items.length > 0, action: () => { this.selected = new Set(this.wb.items.map((i) => i.id)); } },
         "sep",
@@ -3125,8 +3506,24 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const pt = this.painter();
     p.begin();
 
+    // Live web embeds composite in screen space — re-project their rect now
+    // that a frame is guaranteed (input/camera mutations mark frames).
+    this.syncLiveWeb();
+
+    const canvasScissor: [number, number, number, number] =
+      [this.rect.x, this.rect.y, this.rect.w, this.rect.h];
     const ranges: { start: number; end: number; scissor?: [number, number, number, number] }[] =
-      [{ start: 0, end: -1, scissor: [this.rect.x, this.rect.y, this.rect.w, this.rect.h] }];
+      [{ start: 0, end: -1, scissor: canvasScissor }];
+    // Frame-children clip to their host frame: contiguous quad runs sharing
+    // a scissor batch into one range; the scissor switch closes/reopens.
+    let openKey = "canvas";
+    const switchScissor = (sc: [number, number, number, number] | null): void => {
+      const key = sc ? sc.map((v) => v.toFixed(1)).join(",") : "canvas";
+      if (key === openKey) return;
+      ranges[ranges.length - 1]!.end = p.quadCount;
+      ranges.push({ start: p.quadCount, end: -1, scissor: sc ?? canvasScissor });
+      openKey = key;
+    };
 
     p.rect(this.rect.x, this.rect.y, this.rect.w, this.rect.h, hex(t.bg));
 
@@ -3156,12 +3553,17 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       if (this.exportIds && !this.exportIds.has(it.id)) return;
       const f = it.kind === "line" || it.kind === "arrow" ? this.localFrame(it) : frameOf(it, this.measure);
       if (f.x > vx1 || f.x + f.w < vx0 || f.y > vy1 || f.y + f.h < vy0) return;
+      const clip = this.frameClipScissor(it);
+      if (clip && clip[2] < 1) return; // fully clipped away by its frame
+      switchScissor(clip);
       pt.drawItem(it, this.wb.items, {
         edit: this.editing?.itemId === it.id && this.editing.field !== "link"
           ? { field: this.editing.field, caret: this.editing.caret, anchor: this.editing.anchor, blinkOn: this.blinkT % 1 < BLINK_DUTY }
           : undefined,
+        webLive: this.liveWeb?.itemId === it.id,
       });
     });
+    switchScissor(null);
     if (!this.exportClean) {
       // Draft previews.
       if (this.draft?.item) {
@@ -3189,7 +3591,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         p.ellipse(this.cursor.x - 7, this.cursor.y - 7, 14, 14, [c[0], c[1], c[2], 0.35]);
       }
     }
-    ranges[0]!.end = p.quadCount;
+    ranges[ranges.length - 1]!.end = p.quadCount;
 
     // Floating UI (unclipped) — suppressed entirely while exporting.
     if (!this.exportClean) {
@@ -4231,6 +4633,24 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         p.roundedRect(cx - 6, cy - 4, 12, 8, 2, c);
         p.rect(cx - 6, cy, 12, 1.2, hex(t.bgElev));
         break;
+      case "frame": {
+        // Dashed container outline with a name tab — Excalidraw's frame glyph.
+        const bg = hex(t.bgElev);
+        p.roundedRect(cx - 6, cy - 3.5, 12, 9, 1.5, c);
+        p.roundedRect(cx - 4.8, cy - 2.3, 9.6, 6.6, 1, bg);
+        p.rect(cx - 6, cy - 6.5, 6, 2.6, c);
+        break;
+      }
+      case "web": {
+        // Browser window: outline, title bar dot-row, content lines.
+        const bg = hex(t.bgElev);
+        p.roundedRect(cx - 6.5, cy - 5.5, 13, 11, 1.5, c);
+        p.roundedRect(cx - 5.3, cy - 4.3, 10.6, 8.6, 1, bg);
+        p.rect(cx - 5.3, cy - 4.3, 10.6, 2.4, c);
+        p.rect(cx - 4, cy - 0.5, 8, 1.1, c);
+        p.rect(cx - 4, cy + 1.8, 5.5, 1.1, c);
+        break;
+      }
       case "image":
         p.roundedRect(cx - 6, cy - 5, 12, 10, 2, c);
         p.roundedRect(cx - 4.5, cy - 3.5, 9, 7, 1, hex(t.bgElev));
@@ -4258,6 +4678,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    void this.deactivateWeb();
     this.unsubs.forEach(u => u());
     this.imgAtlas.destroy();
     this.pass.destroy();

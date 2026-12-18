@@ -441,6 +441,37 @@ function itemBodySvg(it: WbItem, ctx: SvgRenderContext): string {
     }
     case "text":
       return textItemSvg(it, strokeC, f, measure, theme);
+    case "frame": {
+      // Organizational chrome: whisper fill, dashed boundary, name label.
+      const dash = [7, 5];
+      const bc = withAlpha(color, alpha * 0.72);
+      const body = rectSvg(f.x, f.y, f.w, f.h, [1, 1, 1, 0.06 * alpha])
+        + `<rect x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" fill="none" stroke="${css(bc)}" stroke-width="${n(Math.max(0.8, lw * 0.8))}" stroke-dasharray="${dash[0]} ${dash[1]}"/>`;
+      const label = it.text?.trim() || "Frame";
+      const size = 13;
+      const tw = measure("inter", size, label, 500, false) + 12;
+      return body
+        + rectSvg(f.x, f.y - 19, tw, 18, theme.codeBg, { rx: 5 })
+        + `<text x="${n(f.x + 6)}" y="${n(f.y - 6)}" font-family="${fontFam("inter")}" font-size="${size}" fill="${css(withAlpha(theme.text, 0.75))}" xml:space="preserve">${esc(label)}</text>`;
+    }
+    case "web": {
+      // Static snapshot embeds export exactly like images; the placeholder
+      // carries the URL so an uncaptured embed still means something.
+      const b64 = it.asset && ctx.imgData ? ctx.imgData(it.asset) : null;
+      const border = `<rect x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" fill="none" stroke="${css(strokeC)}" stroke-width="${n(lw)}"/>`;
+      if (b64) {
+        const op = alpha < 0.999 ? ` opacity="${n(alpha)}"` : "";
+        return rectSvg(f.x, f.y, f.w, f.h, theme.codeBg)
+          + `<image x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" href="data:image/png;base64,${b64}"${op}/>`
+          + border;
+      }
+      const label = it.link ?? "webpage frame";
+      const size = Math.max(9, Math.min(15, f.h * 0.12));
+      const tw = measure("inter", size, label, 400, false);
+      return rectSvg(f.x, f.y, f.w, f.h, theme.codeBg)
+        + `<text x="${n(f.x + Math.max(8, (f.w - tw) / 2))}" y="${n(f.y + f.h / 2)}" font-family="${fontFam("inter")}" font-size="${n(size)}" fill="${css(withAlpha(theme.text, 0.6))}" xml:space="preserve">${esc(label.length > 64 ? label.slice(0, 61) + "…" : label)}</text>`
+        + border;
+    }
     case "image": {
       const b64 = it.asset && ctx.imgData ? ctx.imgData(it.asset) : null;
       if (b64) {
@@ -498,6 +529,8 @@ function collectFontKeys(items: WbItem[]): Set<string> {
       });
     }
     if (it.kind === "image" && !it.asset) keys.add("inter:400:normal");
+    if (it.kind === "frame") { keys.add("inter:500:normal"); keys.add("inter:400:normal"); }
+    if (it.kind === "web" && !it.asset) keys.add("inter:400:normal");
   });
   return keys;
 }

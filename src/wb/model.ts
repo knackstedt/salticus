@@ -10,7 +10,7 @@
 
 import { newId } from "../app/store";
 
-export type WbItemKind = "stroke" | "rect" | "diamond" | "ellipse" | "line" | "arrow" | "text" | "sticky" | "image";
+export type WbItemKind = "stroke" | "rect" | "diamond" | "ellipse" | "line" | "arrow" | "text" | "sticky" | "image" | "frame" | "web";
 export type WbFillStyle = "none" | "hachure" | "cross" | "solid";
 export type WbStrokeStyle = "solid" | "double" | "dashed" | "dotted" | "wavy" | "outlined";
 export type WbArrowhead = "none" | "arrow" | "triangle" | "dot";
@@ -137,6 +137,9 @@ export interface WbItem {
   font?: WbFont;
   /** Group membership — grouped items select/move as one. */
   group?: string;
+  /** Structural-frame membership — items fully enclosed by a frame move,
+   *  copy, delete, and clip with it. Frames themselves never nest. */
+  frameId?: string;
   /** Arrowheads on line/arrow endpoints. */
   startArrow?: WbArrowhead;
   endArrow?: WbArrowhead;
@@ -165,8 +168,8 @@ export interface WbCamera {
 }
 
 export interface WbContent {
-  /** Format version — 3 = frame-relative points + styled items with
-   *  inline-text-palette span colors. */
+  /** Format version — 4 = structural frames + webpage embed items (v3 was
+   *  frame-relative points + styled items with inline-text-palette spans). */
   v?: number;
   items: WbItem[];
   cam: WbCamera;
@@ -192,7 +195,7 @@ export function newWbItem(kind: WbItemKind, x: number, y: number, color: number,
 }
 
 export function emptyWhiteboard(): WbContent {
-  return { v: 3, items: [], cam: { x: 0, y: 0, zoom: 1 } };
+  return { v: 4, items: [], cam: { x: 0, y: 0, zoom: 1 } };
 }
 
 const FILL_STYLES: WbFillStyle[] = ["none", "hachure", "cross", "solid"];
@@ -278,6 +281,8 @@ export function normalizeWbItem(raw: Partial<WbItem> & { kind: WbItemKind }, leg
       ? (raw.kind === "sticky" && raw.font === "hand" ? "inter" : raw.font)
       : undefined,
     group: raw.group,
+    frameId: typeof raw.frameId === "string" && raw.frameId && raw.frameId !== raw.id && raw.kind !== "frame"
+      ? raw.frameId : undefined,
     startArrow: ARROWHEADS.includes(raw.startArrow as WbArrowhead) ? raw.startArrow : "none",
     endArrow: ARROWHEADS.includes(raw.endArrow as WbArrowhead) ? raw.endArrow : (raw.kind === "arrow" ? "arrow" : "none"),
     bindStart: raw.bindStart ?? null,
@@ -290,6 +295,8 @@ export function normalizeWbItem(raw: Partial<WbItem> & { kind: WbItemKind }, leg
     asset: raw.asset,
     link: typeof raw.link === "string" && raw.link ? raw.link : undefined,
   };
+  if (it.kind === "frame" || it.kind === "web") it.angle = 0;
+  if (it.kind === "frame" || it.kind === "web") it.angle = 0;
   it.spans = normWbSpans(raw.spans, it.text, legacySpanColors);
   it.boundSpans = normWbSpans(raw.boundSpans, it.boundText, legacySpanColors);
   if (raw.points) it.points = raw.points.slice();
@@ -362,7 +369,7 @@ export function normalizeWbContent(raw: unknown): WbContent {
   const legacy = version < 2;
   const legacySpanColors = version < 3;
   return {
-    v: 3,
+    v: 4,
     items: (c?.items ?? []).map((i) => normalizeWbItem(i as WbItem, legacy, legacySpanColors)),
     cam: c?.cam ? { x: c.cam.x ?? 0, y: c.cam.y ?? 0, zoom: c.cam.zoom ?? 1 } : { x: 0, y: 0, zoom: 1 },
     grid: c?.grid ?? true,
@@ -386,5 +393,5 @@ export function demoWhiteboard(): WbContent {
   arrow.points = [0, 0, 40, 10];
   const spin = mk("rect", 330, 280, 130, 90, 2, { angle: 0.35, boundText: "rotated" });
   const label = mk("text", 60, 310, 0, 0, 0, { size: 18, font: "hand", text: "select, move, snap — V · drag on empty space pans · ctrl+wheel zooms" });
-  return { v: 3, cam: { x: 0, y: 0, zoom: 1 }, items: [sticky, card, orb, gem, arrow, spin, label] };
+  return { v: 4, cam: { x: 0, y: 0, zoom: 1 }, items: [sticky, card, orb, gem, arrow, spin, label] };
 }

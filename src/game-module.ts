@@ -2,6 +2,7 @@ import { AppRenderer } from "@downdraft/engine";
 import type { AppModule } from "@downdraft/engine/app/main";
 import type { RendererModule } from "@downdraft/engine/module/renderer-module";
 import { createHtmlUi } from "@downdraft/engine/modules/html-ui";
+import { createWebUi, type WebUiContext } from "@downdraft/engine/modules/webui";
 import { createAppMcp } from "@downdraft/engine/app/main";
 import { createLogger } from "@downdraft/engine/util/logger";
 import { mountShell } from "./ui/shell";
@@ -25,6 +26,9 @@ const log = createLogger();
 export let editorSurface: EditorSurface | null = null;
 export let kanbanSurface: KanbanSurface | null = null;
 export let wbSurface: WhiteboardSurface | null = null;
+/** Browser-backed UI tier — null until the webui module registers, stays
+ *  null when no backend (CEF/WPE) is staged. Whiteboard web embeds use it. */
+export let webUiCtx: WebUiContext | null = null;
 let pageCtl: (() => void) | null = null;
 let governor: FrameGovernor | null = null;
 
@@ -76,6 +80,16 @@ export const gameModule: AppModule = {
     });
     renderer.useRendererModule(mod);
 
+    // Heavyweight browser tier (CEF/WPE) — powers the whiteboard's live web
+    // embeds. Registers its own compositor + input routing; a no-op when no
+    // backend is staged. Must register before the surfaces module so the
+    // context is capturable at WhiteboardSurface construction.
+    const webuiMod = createWebUi({
+      name: "salticus-webui",
+      build(ui) { webUiCtx = ui; },
+    });
+    renderer.useRendererModule(webuiMod);
+
     // Custom GPU surfaces — drawn beneath the chrome panels. All views share
     // one glyph atlas/run cache so shaped text is reused across surfaces.
     const surfacesModule: RendererModule = {
@@ -86,7 +100,7 @@ export const gameModule: AppModule = {
         const cache = new RunCache(atlas);
         const surf = new EditorSurface(mctx, cache);
         const board = new KanbanSurface(mctx, cache);
-        const wb = new WhiteboardSurface(mctx, cache);
+        const wb = new WhiteboardSurface(mctx, cache, webUiCtx);
         const palette = new PaletteSurface(mctx, cache);
         editorSurface = surf;
         kanbanSurface = board;

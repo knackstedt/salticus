@@ -628,6 +628,9 @@ export class WbPainter {
   drawItem(it: WbItem, items: WbItem[], opts: {
     edit?: { field: "text" | "boundText"; caret: number; anchor: number; blinkOn: boolean };
     isDraft?: boolean;
+    /** Live browser texture is composited separately — suppress the cached
+     *  snapshot under it so a stale frame can't flash through transparent pages. */
+    webLive?: boolean;
   } = {}): void {
     const p = this.pass;
     const z = this.zoom;
@@ -749,6 +752,55 @@ export class WbPainter {
       case "text": {
         const str = opts.edit?.field === "text" ? (it.text ?? "") : (it.text ?? "");
         this.textItem(it, str, opts.edit?.field === "text" ? opts.edit : undefined, color, f);
+        break;
+      }
+      case "frame": {
+        const [sx, sy] = this.s(f.x, f.y);
+        const w = f.w * z, h = f.h * z;
+        // Frames are organizational chrome, not shapes: a whisper-fill plus a
+        // precise dashed boundary, with the name riding above the top edge.
+        p.roundedRect(sx, sy, w, h, Math.min(8, 4 * z), withAlpha(hex(this.t.bgElev), 0.18 * alpha));
+        const bc = withAlpha(hex(this.t.textFaint), 0.72 * alpha);
+        this.styledStroke(rectCorners(f, 0, this), `${it.id}:frame`, true, Math.max(1, 1.25 * z), bc, 0, "dashed");
+        const label = it.text?.trim() || "Frame";
+        const fs = Math.max(6, 13 * z);
+        const face = faceFor("inter", 500);
+        const tw = this.advance(face, fs, label) + 12 * z;
+        const lx = sx, ly = sy - Math.max(15, 19 * z);
+        p.roundedRect(lx, ly, tw, Math.max(14, 18 * z), Math.max(3, 5 * z), withAlpha(hex(this.t.bgElev), 0.9 * alpha));
+        this.text(lx + 6 * z, ly + Math.max(3, 4 * z), face, fs, label, withAlpha(hex(this.t.textDim), alpha));
+        break;
+      }
+      case "web": {
+        const [sx, sy] = this.s(f.x, f.y);
+        const w = f.w * z, h = f.h * z;
+        p.rect(sx, sy, w, h, withAlpha(hex(this.t.codeBg), alpha));
+        if (!opts.webLive) {
+          const img = it.asset ? this.images?.(it.asset) : null;
+          if (img) {
+            p.text(sx, sy, w, h,
+              { region: img.region, atlasSize: img.atlas.size, color: true, tex: img.atlas },
+              [1, 1, 1, alpha]);
+          } else {
+            const c = withAlpha(hex(this.t.textDim), alpha * 0.78);
+            const label = it.link ? "capturing webpage…" : "webpage frame";
+            const url = it.link ?? "no URL";
+            const fs0 = Math.max(8, Math.min(15, 13 * z, h * 0.12));
+            const fs1 = Math.max(7, Math.min(12, 11 * z, h * 0.10));
+            const face = faceFor("inter");
+            const tw0 = this.advance(face, fs0, label);
+            const maxUrl = Math.max(24, w - 24 * z);
+            let shown = url;
+            while (shown.length > 8 && this.advance(face, fs1, shown) > maxUrl) shown = shown.slice(0, -5) + "…";
+            const tw1 = this.advance(face, fs1, shown);
+            this.text(sx + (w - tw0) / 2, sy + h / 2 - fs0 * 1.1, face, fs0, label, c);
+            this.text(sx + (w - tw1) / 2, sy + h / 2 + fs1 * 0.8, face, fs1, shown, withAlpha(c, 0.75));
+          }
+        }
+        // Precise browser-window boundary — unlike sketch shapes, the texture
+        // must terminate on a predictable pixel edge.
+        this.styledStroke(rectCorners(f, 0, this), `${it.id}:web`, true, Math.max(1, 1.4 * z),
+          withAlpha(color, alpha), 0, "solid");
         break;
       }
       case "image": {
