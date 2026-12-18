@@ -479,7 +479,7 @@ export async function wbVectorPdfBytes(wb: WbContent, cache: RunCache,
   theme: WbPdfTheme, loadAsset: (id: string) => Uint8Array | null,
   exportItems: WbItem[] = wb.items, opts: WbVectorPdfOptions = {}): Promise<Uint8Array> {
   const measure = wbExportMeasure(cache);
-  const bounds = wbBounds(exportItems, measure);
+  const bounds = wbBounds(exportItems, measure, wb.items);
   const maxPage = opts.maxPagePt ?? 14000;
   const scale = Math.min(1, maxPage / Math.max(bounds.w, bounds.h, 1));
   const pageW = Math.max(1, bounds.w * scale);

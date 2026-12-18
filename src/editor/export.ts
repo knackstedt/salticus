@@ -26,8 +26,68 @@ const TITLE_FACE = "inter:600:normal";
 const TITLE_PX = 24;
 const PAD_TOP = 28;
 
+export type DocPdfPageSize = "a4" | "letter";
+export type DocPdfOrientation = "portrait" | "landscape";
+export type DocPdfMarginPreset = "narrow" | "normal" | "wide";
+export type DocPdfMode = "vector" | "raster";
+
 export interface DocExportOptions {
+  /** Raster supersampling for PNG output / raster PDF fallback. */
   scale?: number;
+  /** PDF rendering backend. Vector is the default; raster is compatibility output. */
+  mode?: DocPdfMode;
+  pageSize?: DocPdfPageSize;
+  orientation?: DocPdfOrientation;
+  margins?: DocPdfMarginPreset;
+  /** Include the document title header on the first page. */
+  includeTitle?: boolean;
+  /** Emit clickable PDF link annotations in vector mode. */
+  includeLinks?: boolean;
+  /** Embed machine-readable document/diagram source JSON. */
+  includeSource?: boolean;
+  /** Embed referenced image assets as separate PDF file attachments. */
+  includeAssets?: boolean;
+}
+
+export interface DocExportGeometry {
+  pageW: number;
+  pageH: number;
+  pdfW: number;
+  pdfH: number;
+  marginX: number;
+  headerH: number;
+  pageTop: number;
+  pageBottom: number;
+  padBottom: number;
+  includeTitle: boolean;
+}
+
+/** Export geometry in the same logical coordinate system the raster exporter
+ *  has always used. Normal/A4/portrait exactly preserves the legacy layout. */
+export function docExportGeometry(opts?: DocExportOptions): DocExportGeometry {
+  const landscape = opts?.orientation === "landscape";
+  const letter = opts?.pageSize === "letter";
+  const baseW = letter ? 612 : DOC_EXPORT_PDF_W_PT;
+  const baseH = letter ? 792 : DOC_EXPORT_PDF_H_PT;
+  const pdfW = landscape ? baseH : baseW;
+  const pdfH = landscape ? baseW : baseH;
+  const unit = DOC_EXPORT_PDF_W_PT / DOC_EXPORT_PAGE_W;
+  const marginPreset = opts?.margins ?? "normal";
+  const marginX = marginPreset === "narrow" ? 36 : marginPreset === "wide" ? 80 : DOC_EXPORT_MARGIN_X;
+  const marginY = marginPreset === "narrow" ? 36 : marginPreset === "wide" ? 72 : DOC_EXPORT_PAGE_TOP;
+  const includeTitle = opts?.includeTitle ?? true;
+  return {
+    pageW: pdfW / unit,
+    pageH: pdfH / unit,
+    pdfW,
+    pdfH,
+    marginX,
+    headerH: includeTitle ? marginY + 24 : marginY,
+    pageTop: marginY,
+    pageBottom: marginY,
+    padBottom: marginY,
+    includeTitle,
+  };
 }
 
 interface DrawRange {
@@ -280,12 +340,12 @@ function drawBody(canvas: SoftCanvas, doc: Doc, layout: DocLayout, cache: RunCac
   canvas.clearClip();
 }
 
-function drawTitle(canvas: SoftCanvas, cache: RunCache, title: string, theme: EditorTheme, scale: number): void {
+function drawTitle(canvas: SoftCanvas, cache: RunCache, title: string, theme: EditorTheme, scale: number, marginX = DOC_EXPORT_MARGIN_X): void {
   const shown = title || "Untitled";
   const run = cache.getRun(TITLE_FACE, TITLE_PX, shown);
   const ascent = run?.ascent ?? 19;
   const baseline = PAD_TOP - 8 + ascent;
-  drawText(canvas, cache, TITLE_FACE, TITLE_PX, shown, DOC_EXPORT_MARGIN_X, baseline,
+  drawText(canvas, cache, TITLE_FACE, TITLE_PX, shown, marginX, baseline,
     title ? theme.text : theme.textMuted, scale);
 }
 
@@ -293,19 +353,21 @@ function exportScale(opts?: DocExportOptions): number {
   return Math.max(1, Math.min(3, opts?.scale ?? 2));
 }
 
-function layoutForExport(doc: Doc, cache: RunCache, theme: EditorTheme): DocLayout {
-  return new DocLayouter(cache).layout(doc, DOC_EXPORT_PAGE_W - DOC_EXPORT_MARGIN_X * 2, theme);
+function layoutForExport(doc: Doc, cache: RunCache, theme: EditorTheme,
+  geom: DocExportGeometry = docExportGeometry()): DocLayout {
+  return new DocLayouter(cache).layout(doc, geom.pageW - geom.marginX * 2, theme);
 }
 
 export function renderDocPngImage(doc: Doc, cache: RunCache, theme: EditorTheme,
   title: string, opts?: DocExportOptions): RgbaImage {
   const scale = exportScale(opts);
-  const layout = layoutForExport(doc, cache, theme);
-  const logicalH = Math.max(1, DOC_EXPORT_HEADER_H + layout.height + DOC_EXPORT_PAD_BOTTOM);
-  const canvas = new SoftCanvas(DOC_EXPORT_PAGE_W, logicalH, scale, theme.bg);
-  drawTitle(canvas, cache, title, theme, scale);
-  drawBody(canvas, doc, layout, cache, theme, DOC_EXPORT_MARGIN_X, DOC_EXPORT_HEADER_H,
-    { start: 0, end: layout.height }, scale, DOC_EXPORT_PAGE_W, logicalH, DOC_EXPORT_HEADER_H);
+  const geom = docExportGeometry(opts);
+  const layout = layoutForExport(doc, cache, theme, geom);
+  const logicalH = Math.max(1, geom.headerH + layout.height + geom.padBottom);
+  const canvas = new SoftCanvas(geom.pageW, logicalH, scale, theme.bg);
+  if (geom.includeTitle) drawTitle(canvas, cache, title, theme, scale, geom.marginX);
+  drawBody(canvas, doc, layout, cache, theme, geom.marginX, geom.headerH,
+    { start: 0, end: layout.height }, scale, geom.pageW, logicalH, geom.headerH);
   return canvas.image();
 }
 
@@ -348,22 +410,25 @@ export function paginateDocLayout(layout: DocLayout,
 }
 
 function renderPdfPage(doc: Doc, layout: DocLayout, cache: RunCache, theme: EditorTheme,
-  title: string, slice: DocPageSlice, scale: number): RgbaImage {
-  const canvas = new SoftCanvas(DOC_EXPORT_PAGE_W, DOC_EXPORT_PAGE_H, scale, theme.bg);
-  if (slice.first) drawTitle(canvas, cache, title, theme, scale);
-  const bodyTop = slice.first ? DOC_EXPORT_HEADER_H : DOC_EXPORT_PAGE_TOP;
+  title: string, slice: DocPageSlice, scale: number, geom: DocExportGeometry): RgbaImage {
+  const canvas = new SoftCanvas(geom.pageW, geom.pageH, scale, theme.bg);
+  if (slice.first && geom.includeTitle) drawTitle(canvas, cache, title, theme, scale, geom.marginX);
+  const bodyTop = slice.first ? geom.headerH : geom.pageTop;
   const oy = bodyTop - slice.start;
-  drawBody(canvas, doc, layout, cache, theme, DOC_EXPORT_MARGIN_X, oy,
-    { start: slice.start, end: slice.end }, scale, DOC_EXPORT_PAGE_W, DOC_EXPORT_PAGE_H, bodyTop);
+  drawBody(canvas, doc, layout, cache, theme, geom.marginX, oy,
+    { start: slice.start, end: slice.end }, scale, geom.pageW, geom.pageH, bodyTop);
   return canvas.image();
 }
 
 export function renderDocPdfImages(doc: Doc, cache: RunCache, theme: EditorTheme,
   title: string, opts?: DocExportOptions): RgbaImage[] {
   const scale = exportScale(opts);
-  const layout = layoutForExport(doc, cache, theme);
-  return paginateDocLayout(layout).map((slice) =>
-    renderPdfPage(doc, layout, cache, theme, title, slice, scale));
+  const geom = docExportGeometry(opts);
+  const layout = layoutForExport(doc, cache, theme, geom);
+  return paginateDocLayout(layout,
+    geom.pageH - geom.headerH - geom.pageBottom,
+    geom.pageH - geom.pageTop - geom.pageBottom).map((slice) =>
+    renderPdfPage(doc, layout, cache, theme, title, slice, scale, geom));
 }
 
 export function docPngBytes(doc: Doc, cache: RunCache, theme: EditorTheme,
@@ -375,11 +440,14 @@ export function docPngBytes(doc: Doc, cache: RunCache, theme: EditorTheme,
 export function docPdfBytes(doc: Doc, cache: RunCache, theme: EditorTheme,
   title: string, opts?: DocExportOptions): Uint8Array {
   const scale = exportScale(opts);
-  const layout = layoutForExport(doc, cache, theme);
-  const slices = paginateDocLayout(layout);
+  const geom = docExportGeometry(opts);
+  const layout = layoutForExport(doc, cache, theme, geom);
+  const slices = paginateDocLayout(layout,
+    geom.pageH - geom.headerH - geom.pageBottom,
+    geom.pageH - geom.pageTop - geom.pageBottom);
   return pdfFromRgbaPageSource(slices.length,
-    (i) => renderPdfPage(doc, layout, cache, theme, title, slices[i]!, scale), {
-    widthPt: DOC_EXPORT_PDF_W_PT,
-    heightPt: DOC_EXPORT_PDF_H_PT,
+    (i) => renderPdfPage(doc, layout, cache, theme, title, slices[i]!, scale, geom), {
+    widthPt: geom.pdfW,
+    heightPt: geom.pdfH,
   });
 }

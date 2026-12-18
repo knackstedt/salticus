@@ -3578,7 +3578,11 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.exportBusy = true;
     try {
       if (fmt === "svg") {
-        writeFileSync(path, wbSvg(wb, this.measure, loadAssetBase64, exportItems));
+        const tk = tokens(store.getState().theme);
+        writeFileSync(path, wbSvg(wb, this.measure, loadAssetBase64, exportItems, {
+          theme: { bg: hex(tk.bg), text: hex(tk.text), codeBg: hex(tk.codeBg) },
+          textMetrics: (face, size, text) => this.cache.getRun(face, size, text),
+        }));
         if (dest === "copy") {
           if (!clipboardSetFile(path)) { this.showToast("Copy failed: file clipboard unavailable"); return; }
           this.showToast("Copied SVG file");
@@ -3612,7 +3616,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
       // Fit just the exported content into the canvas for one clean frame,
       // then crop tightly to that content's bounds rather than the viewport.
-      const b = wbBounds(exportItems, this.measure);
+      const b = wbBounds(exportItems, this.measure, wb.items);
       const cam0 = { x: wb.cam.x, y: wb.cam.y, zoom: wb.cam.zoom };
       const z = Math.max(0.1, Math.min(4, Math.min(this.rect.w / b.w, this.rect.h / b.h)));
       wb.cam.zoom = z;

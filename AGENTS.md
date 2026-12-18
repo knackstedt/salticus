@@ -184,7 +184,18 @@ engine's capped `dt`.
   backgrounds/rules/markers, link annotations, source JSON attachments, and
   granular bitmap fallback only for emoji/unsupported or unsafe complex-script
   fragments. `src/editor/export.ts` remains the emergency raster PDF fallback;
-  force it with `SALTICUS_RASTER_PDF=1`.
+  force it globally with `SALTICUS_RASTER_PDF=1`.
+- Document context menus expose one direct `Export` row. It opens the
+  editor's unified modal export dialog, whose footer carries the Copy and
+  Save destinations. Options cover PNG/PDF format, A4/Letter,
+  portrait/landscape, narrow/normal/wide margins, PNG scale, first-page
+  title header, link annotations, and source/asset embedding. PDF vector/raster
+  selection is not user-facing: vector is the normal path and raster remains
+  the automatic or `SALTICUS_RASTER_PDF=1` fallback. PNG is continuous image
+  output, so orientation and archival/link controls disable there; scale is
+  PNG-only and disables for PDF. Geometry is centralized in
+  `docExportGeometry` in `src/editor/export.ts`; keep vector and raster
+  pagination on that shared geometry when adding options.
 - Whiteboard PDF export uses `src/wb/pdf.ts`, not framebuffer capture: it
   reproduces runtime rough geometry through `src/wb/rough-geometry.ts`,
   embeds fonts/vector shapes/text/images, attaches selection-scoped source

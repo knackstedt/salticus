@@ -25,10 +25,8 @@ import { normalizeWbContent, type WbContent } from "../wb/model";
 import { collectWbFaceKeys, renderWhiteboardToPdf, wbExportMeasure, type WbPdfTheme } from "../wb/pdf";
 import { wbBounds } from "../wb/svg";
 import {
-  DOC_EXPORT_HEADER_H, DOC_EXPORT_MARGIN_X,
-  DOC_EXPORT_PAGE_H, DOC_EXPORT_PAGE_TOP, DOC_EXPORT_PAGE_W,
-  DOC_EXPORT_PDF_H_PT, DOC_EXPORT_PDF_W_PT,
-  paginateDocLayout, type DocExportOptions, type DocPageSlice,
+  DOC_EXPORT_PAGE_W, DOC_EXPORT_PDF_W_PT,
+  docExportGeometry, paginateDocLayout, type DocExportGeometry, type DocExportOptions, type DocPageSlice,
 } from "./export";
 
 const TITLE_FACE = "inter:600:normal";
@@ -36,8 +34,9 @@ const TITLE_PX = 24;
 const PAD_TOP = 28;
 const UNIT = DOC_EXPORT_PDF_W_PT / DOC_EXPORT_PAGE_W;
 
-function layoutForExport(doc: Doc, cache: RunCache, theme: EditorTheme): DocLayout {
-  return new DocLayouter(cache).layout(doc, DOC_EXPORT_PAGE_W - DOC_EXPORT_MARGIN_X * 2, theme);
+function layoutForExport(doc: Doc, cache: RunCache, theme: EditorTheme,
+  geom: DocExportGeometry): DocLayout {
+  return new DocLayouter(cache).layout(doc, geom.pageW - geom.marginX * 2, theme);
 }
 
 function fallbackChain(cache: RunCache): string[] {
@@ -48,10 +47,10 @@ function addTextFaces(keys: Set<string>, cache: RunCache, face: string, size: nu
   cache.fallbackPieces(face, size, text, fallbackChain(cache)).forEach(p => keys.add(p.face));
 }
 
-function collectFaceKeys(doc: Doc, layout: DocLayout, cache: RunCache, title: string): Set<string> {
+function collectFaceKeys(doc: Doc, layout: DocLayout, cache: RunCache, title: string, includeTitle = true): Set<string> {
   const keys = new Set<string>();
   layout.lines.forEach(line => line.segments.forEach(seg => keys.add(seg.faceKey)));
-  addTextFaces(keys, cache, TITLE_FACE, TITLE_PX, title || "Untitled");
+  if (includeTitle) addTextFaces(keys, cache, TITLE_FACE, TITLE_PX, title || "Untitled");
   doc.blocks.forEach(block => {
     if (block.kind === "number") addTextFaces(keys, cache, "inter:400:normal", 16, `${block.num ?? 1}.`);
   });
@@ -140,13 +139,13 @@ function drawSegment(pdf: PdfContext, cache: RunCache, seg: LaidSegment, block: 
   if (seg.style.strikethrough) rect(pdf, penX, baselineY - seg.run.ascent * 0.32, segW, 1.5, color);
 }
 
-function drawTitle(pdf: PdfContext, cache: RunCache, title: string, theme: EditorTheme): void {
+function drawTitle(pdf: PdfContext, cache: RunCache, title: string, theme: EditorTheme, marginX: number): void {
   const shown = title || "Untitled";
   const run = cache.getRun(TITLE_FACE, TITLE_PX, shown);
   const ascent = run?.ascent ?? 19;
   const baseline = PAD_TOP - 8 + ascent;
   drawPdfTextWithFallback(pdf, cache, TITLE_FACE, TITLE_PX, shown, fallbackChain(cache),
-    DOC_EXPORT_MARGIN_X, baseline, title ? theme.text : theme.textMuted, UNIT);
+    marginX, baseline, title ? theme.text : theme.textMuted, UNIT);
 }
 
 function drawCheckGlyph(pdf: PdfContext, x: number, y: number): void {
@@ -234,7 +233,7 @@ function drawBody(pdf: PdfContext, doc: Doc, layout: DocLayout, cache: RunCache,
       rr(pdf, ox + INDENT - 14, by + 4, 3, lb.height - 8, 1.5, theme.quoteBar);
     } else if (block.kind === "diagram") {
       drawEmbeddedDiagram(pdf, cache, theme, diagrams.find(d => d.block === lb.block),
-        ox, by, pageW - DOC_EXPORT_MARGIN_X * 2, lb.height);
+        ox, by, pageW - ox * 2, lb.height);
     }
   }
 
@@ -263,7 +262,7 @@ function drawBody(pdf: PdfContext, doc: Doc, layout: DocLayout, cache: RunCache,
     if (line.segments.length === 0 && block.kind !== "divider") continue;
 
     if (block.kind === "divider") {
-      rect(pdf, ox, ly + line.height / 2 - 0.5, pageW - DOC_EXPORT_MARGIN_X * 2, 1, theme.divider);
+      rect(pdf, ox, ly + line.height / 2 - 0.5, pageW - ox * 2, 1, theme.divider);
     } else if (block.kind === "bullet" && line.blockFirst) {
       let asc = 0;
       line.segments.forEach((seg) => { asc = Math.max(asc, seg.run.ascent); });
@@ -319,37 +318,44 @@ function emitLinkAnnotations(pdf: PdfContext, doc: Doc, layout: DocLayout,
  *  are re-read for embedding; RunCache intentionally does not retain their
  *  bytes after registration. */
 export async function docVectorPdfBytes(doc: Doc, cache: RunCache, theme: EditorTheme,
-  title: string, _opts?: DocExportOptions): Promise<Uint8Array> {
-  const layout = layoutForExport(doc, cache, theme);
+  title: string, opts?: DocExportOptions): Promise<Uint8Array> {
+  const geom = docExportGeometry(opts);
+  const layout = layoutForExport(doc, cache, theme, geom);
   const diagrams = resolveDiagrams(doc);
-  const slices = paginateDocLayout(layout);
+  const slices = paginateDocLayout(layout,
+    geom.pageH - geom.headerH - geom.pageBottom,
+    geom.pageH - geom.pageTop - geom.pageBottom);
   const pdf = new PdfContext({ title: title || "Untitled", subject: "salticus document" });
   try {
-    const keys = collectFaceKeys(doc, layout, cache, title);
+    const keys = collectFaceKeys(doc, layout, cache, title, geom.includeTitle);
     pdf.fonts.register(await loadFaces(keys));
 
     slices.forEach((slice: DocPageSlice) => {
-      pdf.addPage(DOC_EXPORT_PDF_W_PT, DOC_EXPORT_PDF_H_PT);
-      rect(pdf, 0, 0, DOC_EXPORT_PAGE_W, DOC_EXPORT_PAGE_H, theme.bg);
-      if (slice.first) drawTitle(pdf, cache, title, theme);
-      const bodyTop = slice.first ? DOC_EXPORT_HEADER_H : DOC_EXPORT_PAGE_TOP;
+      pdf.addPage(geom.pdfW, geom.pdfH);
+      rect(pdf, 0, 0, geom.pageW, geom.pageH, theme.bg);
+      if (slice.first && geom.includeTitle) drawTitle(pdf, cache, title, theme, geom.marginX);
+      const bodyTop = slice.first ? geom.headerH : geom.pageTop;
       const oy = bodyTop - slice.start;
-      drawBody(pdf, doc, layout, cache, theme, DOC_EXPORT_MARGIN_X, oy,
-        { start: slice.start, end: slice.end }, DOC_EXPORT_PAGE_W, DOC_EXPORT_PAGE_H, bodyTop, diagrams);
-      emitLinkAnnotations(pdf, doc, layout, DOC_EXPORT_MARGIN_X, oy,
-        { start: slice.start, end: slice.end });
+      drawBody(pdf, doc, layout, cache, theme, geom.marginX, oy,
+        { start: slice.start, end: slice.end }, geom.pageW, geom.pageH, bodyTop, diagrams);
+      if (opts?.includeLinks ?? true) {
+        emitLinkAnnotations(pdf, doc, layout, geom.marginX, oy,
+          { start: slice.start, end: slice.end });
+      }
     });
 
     const embeddedAssets: EmbeddedAssetManifestEntry[] = [];
     const embeddedDiagrams: EmbeddedDiagramManifestEntry[] = [];
     const seenAssets = new Set<string>();
+    const includeAssets = opts?.includeAssets ?? true;
+    const includeSource = opts?.includeSource ?? true;
     diagrams.forEach((diagram) => {
       if (!diagram.wb) return;
       const diagramAssets: EmbeddedAssetManifestEntry[] = [];
       diagram.wb.items.forEach((item) => {
         if (item.kind !== "image" || !item.asset) return;
         let entry = embeddedAssets.find(a => a.id === item.asset);
-        if (!entry && !seenAssets.has(item.asset)) {
+        if (!entry && includeAssets && !seenAssets.has(item.asset)) {
           seenAssets.add(item.asset);
           const bytes = loadAsset(item.asset);
           if (bytes) {
@@ -362,6 +368,7 @@ export async function docVectorPdfBytes(doc: Doc, cache: RunCache, theme: Editor
         if (entry) diagramAssets.push(entry);
       });
       const safeId = diagram.id.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80) || "diagram";
+      if (!includeSource) return;
       const ref = pdf.attachments.attach(
         whiteboardSourceBytes(diagram.wb, diagramAssets, "board"),
         `salticus-diagram-${safeId}.json`,
@@ -369,8 +376,10 @@ export async function docVectorPdfBytes(doc: Doc, cache: RunCache, theme: Editor
         "embedded salticus diagram source");
       embeddedDiagrams.push({ id: diagram.id, file: ref.name });
     });
-    pdf.attachments.attach(documentSourceBytes(doc, embeddedDiagrams, embeddedAssets), "salticus-document.json",
-      "application/vnd.salticus.document+json", "Source", "salticus document source");
+    if (includeSource) {
+      pdf.attachments.attach(documentSourceBytes(doc, embeddedDiagrams, embeddedAssets), "salticus-document.json",
+        "application/vnd.salticus.document+json", "Source", "salticus document source");
+    }
     return await pdf.finish();
   } catch (err) {
     pdf.cleanup();

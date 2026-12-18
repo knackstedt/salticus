@@ -226,6 +226,18 @@ export const FALLBACK_FACES: { key: string; candidates: string[] }[] = [
   },
 ];
 
+/** Path of a bundled face key (family:weight:style), or null when the key
+ *  is not one of the shipped static faces. Exporters use this to embed the
+ *  exact fonts their vector text references. */
+export function bundledFacePath(key: string): string | null {
+  const [famRaw, weightRaw, styleRaw] = key.split(":");
+  const fam = famRaw as FontFamily;
+  const weight = Number(weightRaw);
+  const style = styleRaw as FontStyle;
+  const file = FACE_FILES[fam]?.[weight]?.[style];
+  return file ? join(FONTS_DIR, file) : null;
+}
+
 /** Load registered faces (bytes for harfbuzz + path for ft_shim). Pass a
  *  key set to load only the faces an export actually uses; omit it for the
  *  normal full app registration. */

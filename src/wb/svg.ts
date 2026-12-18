@@ -1,22 +1,33 @@
 // ============================================================================
 // wb/svg.ts — serialize a whiteboard to SVG markup.
 //
-// Clean-stroke export: sketch jitter is a runtime style; the exported vector
-// is precise geometry with the same colors, fills, arrowheads and text.
+// The exporter replays the same deterministic vector geometry as the live
+// renderer (shared through rough-geometry.ts) at canonical zoom 1. Text stays
+// real SVG text and the bundled faces it references are embedded, so the file
+// renders like the app even on machines without Inter/Shantell/JetBrains.
 // ============================================================================
 
+import { readFileSync } from "node:fs";
 import type { Rgba } from "../text/gpu-text";
+import { withAlpha } from "../text/color";
+import { bundledFacePath } from "../text/fonts";
 import type { WbContent, WbItem } from "./model";
 import { wbFontSize } from "./model";
 import {
   frameOf, frameCenter, resolvedPoints, rot,
-  rectRadius, connectorBasePoints, connectorRenderPoints, offsetPolyline,
-  wavyPolyline,
+  rectRadius, connectorBasePoints, connectorRenderPoints,
   type Frame, type MeasureFn,
 } from "./geometry";
 import { STROKE_COLORS, FILL_COLORS, STICKY_COLORS, mdParseLine, mdWrapLine } from "./draw";
 import { INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS } from "../text/format-toolbar";
-import { connectorTextLayout, richLayout, type SpanField } from "./richtext";
+import {
+  connectorTextLayout, lineBaseX, resolveStyle, richLayout, spansOf, textStartY,
+  type RichLine, type RichSeg, type SpanField,
+} from "./richtext";
+import {
+  hachureSegments, roughEllipsePaths, roughStrokePaths, roundedRectCorners,
+  smoothPath, styledStrokePaths, type RoughPath,
+} from "./rough-geometry";
 
 const esc = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -29,8 +40,37 @@ const css = (c: Rgba, mul = 1): string => {
 
 const n = (v: number) => Math.round(v * 100) / 100;
 
+/** Theme colors needed by canvas-matching details (outlined strokes, code
+ *  chips, page backdrop). Values are linear-ish RGBA tuples like the renderer. */
+export interface WbSvgTheme {
+  bg: Rgba;
+  text: Rgba;
+  codeBg: Rgba;
+}
+
+const DARK_THEME: WbSvgTheme = {
+  bg: [0.106, 0.106, 0.106, 1],
+  text: [0.918, 0.918, 0.918, 1],
+  codeBg: [0.094, 0.094, 0.094, 1],
+};
+
+export interface WbSvgOptions {
+  theme?: WbSvgTheme;
+  /** Optional shaped-run metrics. Supplying RunCache.getRun makes sticky
+   *  baselines match the bitmap renderer closely; export still works without it. */
+  textMetrics?: (face: string, sizePx: number, text: string) => { ascent: number } | null;
+  /** Embed the bundled font files referenced by the exported text (default true). */
+  embedFonts?: boolean;
+}
+
+function baseFamily(font: string | undefined): string {
+  if (font === "mono" || font === "jetbrains") return "JetBrains Mono";
+  if (font === "inter") return "Inter";
+  return "Shantell Sans";
+}
+
 function fontFam(font: string | undefined): string {
-  if (font === "mono") return "'JetBrains Mono', monospace";
+  if (font === "mono" || font === "jetbrains") return "'JetBrains Mono', monospace";
   if (font === "inter") return "Inter, system-ui, sans-serif";
   return "'Shantell Sans', 'Segoe Print', cursive";
 }
@@ -69,10 +109,10 @@ function itemAabb(it: WbItem, items: WbItem[], measure: MeasureFn): Frame {
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
-export function wbBounds(items: WbItem[], measure: MeasureFn): Frame {
+export function wbBounds(items: WbItem[], measure: MeasureFn, resolveItems: WbItem[] = items): Frame {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   items.forEach(it => {
-    const b = itemAabb(it, items, measure);
+    const b = itemAabb(it, resolveItems, measure);
     x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y);
     x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h);
   });
@@ -81,238 +121,420 @@ export function wbBounds(items: WbItem[], measure: MeasureFn): Frame {
   return { x: x0 - pad, y: y0 - pad, w: x1 - x0 + pad * 2, h: y1 - y0 + pad * 2 };
 }
 
-function strokeAttrs(it: WbItem): string {
-  const col = STROKE_COLORS[it.color % STROKE_COLORS.length]!;
-  let s = `stroke="${css(col)}" stroke-width="${n(it.size)}" stroke-linecap="round" stroke-linejoin="round"`;
-  if (it.strokeStyle === "dashed") s += ` stroke-dasharray="${n(it.size * 4)},${n(it.size * 3)}"`;
-  if (it.strokeStyle === "dotted") s += ` stroke-dasharray="0.1,${n(it.size * 2.4)}" stroke-linecap="round"`;
-  if ((it.opacity ?? 1) < 0.999) s += ` opacity="${n(it.opacity)}"`;
-  return s;
+// ── vector primitives ────────────────────────────────────────────────────────
+
+function pointsD(pts: number[], closed = false): string {
+  if (pts.length < 2) return "";
+  const parts = [`M ${n(pts[0]!)} ${n(pts[1]!)}`];
+  for (let i = 2; i + 1 < pts.length; i += 2) parts.push(`L ${n(pts[i]!)} ${n(pts[i + 1]!)}`);
+  if (closed) parts.push("Z");
+  return parts.join(" ");
 }
 
-function rotAttr(it: WbItem, f: Frame): string {
-  if (!it.angle) return "";
-  const c = frameCenter(f);
-  return ` transform="rotate(${n(it.angle * 180 / Math.PI)} ${n(c.x)} ${n(c.y)})"`;
+function closedPts(pts: number[]): boolean {
+  return pts.length >= 6 &&
+    Math.abs(pts[0]! - pts[pts.length - 2]!) < 1e-6 &&
+    Math.abs(pts[1]! - pts[pts.length - 1]!) < 1e-6;
 }
 
-function fillSvg(it: WbItem, _f: Frame): string {
-  if (it.fill < 0) return "";
-  const col = FILL_COLORS[it.fill % FILL_COLORS.length]!;
-  if (it.fillStyle === "solid") return `fill="${css(col)}"`;
-  return `fill="url(#hatch-${it.id})"`;
+function strokePathSvg(pts: number[], width: number, color: Rgba,
+  opts: { alpha?: number; dash?: number[] | "dot"; closed?: boolean } = {}): string {
+  if (width <= 0 || pts.length < 2) return "";
+  if (pts.length < 4) {
+    return `<circle cx="${n(pts[0]!)}" cy="${n(pts[1]!)}" r="${n(width / 2)}" fill="${css(color, opts.alpha)}"/>`;
+  }
+  let dash = "";
+  if (opts.dash === "dot") {
+    // A zero-length round-capped dash is a circle; the gap mirrors the PDF
+    // exporter and the live dotted-stroke spacing closely.
+    dash = ` stroke-dasharray="0.01 ${n(Math.max(0.01, width * 1.6))}"`;
+  } else if (opts.dash?.length) {
+    dash = ` stroke-dasharray="${n(Math.max(0.01, opts.dash[0]!))} ${n(Math.max(0.01, opts.dash[1]!))}"`;
+  }
+  const closed = opts.closed ?? closedPts(pts);
+  return `<path d="${pointsD(pts, closed)}" fill="none" stroke="${css(color, opts.alpha)}" stroke-width="${n(width)}" stroke-linecap="round" stroke-linejoin="round"${dash}/>`;
 }
 
-/** Per-item hatch pattern defs (a <pattern> avoids clip-path plumbing). */
-function hatchDef(it: WbItem): string {
-  const col = FILL_COLORS[it.fill % FILL_COLORS.length]!;
-  const c = `stroke="${css(col)}" stroke-width="${n(it.size * 0.55)}"`;
-  const l1 = `<line x1="0" y1="0" x2="8" y2="8" ${c}/>`;
-  const l2 = it.fillStyle === "cross" ? `<line x1="8" y1="0" x2="0" y2="8" ${c}/>` : "";
-  return `<pattern id="hatch-${it.id}" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(0)">${l1}${l2}</pattern>`;
+function fillPathSvg(pts: number[], color: Rgba, alpha = 1): string {
+  if (pts.length < 6) return "";
+  return `<path d="${pointsD(pts, true)}" fill="${css(color, alpha)}"/>`;
 }
 
-function arrowheadSvg(kind: string | undefined, tipX: number, tipY: number, ang: number,
-  lw: number, color: string, tr = ""): string {
+function rectSvg(x: number, y: number, w: number, h: number, fill: Rgba,
+  opts: { rx?: number; alpha?: number; stroke?: Rgba; strokeWidth?: number } = {}): string {
+  if (w <= 0 || h <= 0) return "";
+  const rx = opts.rx ? ` rx="${n(opts.rx)}"` : "";
+  const stroke = opts.stroke ? ` stroke="${css(opts.stroke)}" stroke-width="${n(opts.strokeWidth ?? 1)}"` : "";
+  return `<rect x="${n(x)}" y="${n(y)}" width="${n(w)}" height="${n(h)}"${rx} fill="${css(fill, opts.alpha)}"${stroke}/>`;
+}
+
+function ellipseSvg(f: Frame, fill: Rgba, alpha = 1): string {
+  return `<ellipse cx="${n(f.x + f.w / 2)}" cy="${n(f.y + f.h / 2)}" rx="${n(Math.max(0.1, f.w / 2))}" ry="${n(Math.max(0.1, f.h / 2))}" fill="${css(fill, alpha)}"/>`;
+}
+
+function roughPathsSvg(paths: RoughPath[], color: Rgba): string {
+  return paths.map(p => strokePathSvg(p.pts, p.width, color, {
+    alpha: p.alpha,
+    dash: p.dash,
+    closed: closedPts(p.pts),
+  })).join("");
+}
+
+function styledSvg(pts: number[], seed: string, closed: boolean, width: number,
+  color: Rgba, roughness: number, style: WbItem["strokeStyle"], theme: WbSvgTheme): string {
+  const s = styledStrokePaths(pts, seed, closed, width, roughness, style);
+  return roughPathsSvg(s.paths, color) + (s.outlinedInner ? roughPathsSvg(s.outlinedInner, theme.bg) : "");
+}
+
+function hachureSvg(it: WbItem, f: Frame, color: Rgba, width: number): string {
+  return hachureSegments(it, f, it.id, it.fillStyle === "cross", it.roughness)
+    .map(seg => strokePathSvg(seg, width, color))
+    .join("");
+}
+
+function arrowheadSvg(kind: string | undefined, tipX: number, tipY: number, segAngle: number,
+  width: number, color: Rgba, roughness: number): string {
   if (!kind || kind === "none") return "";
-  const L = 14 + lw * 2;
-  const back = (a: number): [number, number] =>
-    [tipX - Math.cos(a) * L, tipY - Math.sin(a) * L];
-  const [lx, ly] = back(ang - 0.42), [rx, ry] = back(ang + 0.42);
-  if (kind === "dot") return `<circle cx="${n(tipX)}" cy="${n(tipY)}" r="${n(lw + 3)}" fill="${color}"${tr}/>`;
-  if (kind === "triangle") return `<polygon points="${n(tipX)},${n(tipY)} ${n(lx)},${n(ly)} ${n(rx)},${n(ry)}" fill="${color}"${tr}/>`;
-  return `<polyline points="${n(lx)},${n(ly)} ${n(tipX)},${n(tipY)} ${n(rx)},${n(ry)}" fill="none" stroke="${color}" stroke-width="${n(lw)}" stroke-linecap="round" stroke-linejoin="round"${tr}/>`;
+  const len = Math.min(22 + width * 3, 60);
+  if (kind === "dot") {
+    return `<circle cx="${n(tipX)}" cy="${n(tipY)}" r="${n(Math.max(width * 1.7, 2.5))}" fill="${css(color)}"/>`;
+  }
+  const a0 = segAngle + Math.PI - 0.42;
+  const a1 = segAngle + Math.PI + 0.42;
+  const hx0 = tipX + Math.cos(a0) * len, hy0 = tipY + Math.sin(a0) * len;
+  const hx1 = tipX + Math.cos(a1) * len, hy1 = tipY + Math.sin(a1) * len;
+  if (kind === "triangle") return fillPathSvg([tipX, tipY, hx0, hy0, hx1, hy1], color);
+  return roughPathsSvg(roughStrokePaths([hx0, hy0, tipX, tipY, hx1, hy1],
+    `ah${tipX.toFixed(1)},${tipY.toFixed(1)}`, false, width, roughness), color);
 }
 
-function pointsAttr(pts: number[]): string {
-  const pp: string[] = [];
-  for (let i = 0; i + 1 < pts.length; i += 2) pp.push(`${n(pts[i]!)},${n(pts[i + 1]!)}`);
-  return pp.join(" ");
+// ── text ─────────────────────────────────────────────────────────────────────
+
+function faceMeasure(measure: MeasureFn, face: string, px: number, str: string): number {
+  const [famRaw, weightRaw, style] = face.split(":");
+  const fam = famRaw === "jetbrains" ? "mono" : famRaw === "hand" ? "hand" : "inter";
+  return measure(fam, px, str, Number(weightRaw) || 400, style === "italic");
 }
 
-/** Connector stroke markup. SVG export is a static frame: flowing strokes
- *  keep their shape/pattern but not their animation phase. */
-function connectorStrokeSvg(ptsIn: number[], it: WbItem, tr: string): string {
-  const col = STROKE_COLORS[it.color % STROKE_COLORS.length]!;
-  const strokeCol = css(col);
-  const op = (it.opacity ?? 1) < 0.999 ? ` opacity="${n(it.opacity)}"` : "";
-  const line = (pts: number[], width: number, color: string, dash = ""): string =>
-    `<polyline points="${pointsAttr(pts)}" fill="none" stroke="${color}" stroke-width="${n(width)}" stroke-linecap="round" stroke-linejoin="round"${dash}${op}${tr}/>`;
-  if (it.strokeStyle === "double") {
-    const thin = Math.max(0.7, it.size * 0.48);
-    const gap = Math.max(1.8, it.size * 1.1);
-    return line(offsetPolyline(ptsIn, gap), thin, strokeCol) + line(offsetPolyline(ptsIn, -gap), thin, strokeCol);
+function segColor(seg: RichSeg, it: WbItem, color: Rgba, theme: WbSvgTheme): Rgba {
+  if (seg.r.c !== undefined) {
+    return withAlpha(INLINE_TEXT_COLORS[seg.r.c % INLINE_TEXT_COLORS.length]!, it.opacity ?? 1);
   }
-  if (it.strokeStyle === "wavy") {
-    const pts = wavyPolyline(ptsIn, Math.max(1.8, it.size * 0.9), Math.max(18, it.size * 7));
-    return line(pts, it.size, strokeCol);
-  }
-  if (it.strokeStyle === "outlined") {
-    return line(ptsIn, it.size * 1.7, strokeCol) + line(ptsIn, Math.max(0.5, it.size * 0.78), "#ffffff");
-  }
-  if (it.strokeStyle === "dashed") {
-    return line(ptsIn, it.size, strokeCol, ` stroke-dasharray="${n(it.size * 4)},${n(it.size * 3)}"`);
-  }
-  if (it.strokeStyle === "dotted") {
-    return line(ptsIn, it.size, strokeCol, ` stroke-dasharray="0.1,${n(it.size * 2.4)}"`);
-  }
-  return line(ptsIn, it.size, strokeCol);
+  if (seg.r.code) return withAlpha(theme.text, it.opacity ?? 1);
+  return color;
 }
 
-function textLinesSvg(it: WbItem, f: Frame, measure: MeasureFn, tr = "", items: WbItem[] = [it]): string {
-  const str = it.kind === "sticky" || it.kind === "text" ? (it.text ?? "") : (it.boundText ?? "");
+function richLineSvg(line: RichLine, baseX: number, lineTop: number,
+  it: WbItem, color: Rgba, theme: WbSvgTheme): string {
+  const itemA = it.opacity ?? 1;
+  const backs: string[] = [];
+  line.segs.forEach(seg => {
+    if (!seg.str) return;
+    const x0 = baseX + seg.x;
+    if (seg.r.code) {
+      backs.push(rectSvg(x0 - 4, lineTop + line.h * 0.1, seg.w + 8, line.h * 0.8,
+        theme.codeBg, { rx: Math.min(5, line.h * 0.2), alpha: itemA }));
+    }
+    if (seg.r.h !== undefined) {
+      const hi = INLINE_HIGHLIGHT_COLORS[seg.r.h % INLINE_HIGHLIGHT_COLORS.length]!;
+      backs.push(rectSvg(x0, lineTop + line.h * 0.12, seg.w, line.h * 0.76, hi, { alpha: itemA }));
+    }
+  });
+  const baseline = lineTop + line.h * 0.71;
+  const spans: string[] = [];
+  const decorations: string[] = [];
+  line.segs.forEach(seg => {
+    if (!seg.str) return;
+    const col = segColor(seg, it, color, theme);
+    const x0 = baseX + seg.x;
+    const attrs = [
+      `x="${n(x0)}"`,
+      `font-family="${fontFam(seg.r.font)}"`,
+      `font-size="${n(seg.r.px)}"`,
+      `fill="${css(col)}"`,
+    ];
+    if (seg.r.weight !== 400) attrs.push(`font-weight="${seg.r.weight}"`);
+    if (seg.r.ital) attrs.push('font-style="italic"');
+    spans.push(`<tspan ${attrs.join(" ")}>${esc(seg.str)}</tspan>`);
+    const thick = Math.max(1, seg.r.px * 0.055);
+    if (seg.r.u) {
+      decorations.push(rectSvg(x0, baseline + Math.max(1, seg.r.px * 0.07), seg.w, thick, col));
+    }
+    if (seg.r.s) {
+      decorations.push(rectSvg(x0, baseline - seg.r.px * 0.30 - thick / 2, seg.w, thick, col));
+    }
+  });
+  return backs.join("")
+    + `<text y="${n(baseline)}" xml:space="preserve">${spans.join("")}</text>`
+    + decorations.join("");
+}
+
+function containerTextSvg(it: WbItem, str: string, color: Rgba, f: Frame,
+  measure: MeasureFn, theme: WbSvgTheme): string {
+  const field: SpanField = it.kind === "sticky" ? "text" : "boundText";
+  if (!str) return "";
+  const lay = richLayout(it, field, measure);
+  const startY = textStartY(it, field, f, lay);
+  return lay.lines.map(line =>
+    richLineSvg(line, lineBaseX(it, field, f, line, lay), startY + line.y, it, color, theme)
+  ).join("");
+}
+
+function boundTextSvg(it: WbItem, items: WbItem[], measure: MeasureFn, theme: WbSvgTheme): string {
+  const str = it.boundText ?? "";
+  if (!str) return "";
+  if (it.kind !== "rect" && it.kind !== "diamond" && it.kind !== "ellipse" &&
+      it.kind !== "line" && it.kind !== "arrow") return "";
+  const color = withAlpha(STROKE_COLORS[it.color % STROKE_COLORS.length]!, it.opacity ?? 1);
+  if (it.kind === "line" || it.kind === "arrow") {
+    const label = connectorTextLayout(it, items, measure, 1);
+    return rectSvg(label.frame.x, label.frame.y, label.frame.w, label.frame.h,
+      [1, 1, 1, 0.82 * (it.opacity ?? 1)], { rx: 6 })
+      + containerTextSvg(label.item, str, color, label.frame, measure, theme);
+  }
+  return containerTextSvg(it, str, color, frameOf(it, measure), measure, theme);
+}
+
+function textItemSvg(it: WbItem, color: Rgba, f: Frame, measure: MeasureFn, theme: WbSvgTheme): string {
+  const lay = richLayout(it, "text", measure);
+  return lay.lines.map(line => richLineSvg(line, f.x, f.y + line.y, it, color, theme)).join("");
+}
+
+function stickyTextSvg(it: WbItem, color: Rgba, f: Frame, measure: MeasureFn,
+  metrics?: WbSvgOptions["textMetrics"]): string {
+  const str = it.text ?? "";
   if (!str) return "";
   const fs = wbFontSize(it);
-  const col = it.kind === "sticky" ? "rgb(30,30,34)" : css(STROKE_COLORS[it.color % STROKE_COLORS.length]!);
-  const fam = fontFam(it.font ?? (it.kind === "sticky" ? "inter" : "hand"));
-
-  if (it.kind === "sticky") {
-    // Markdown-styled: headings, bullets, inline bold/italic/code.
-    const maxW = Math.max(24, f.w * 0.9 - 10);
-    const mf = (_face: string, pxW: number, s: string) => s.length * pxW * 0.52;
-    let wy = f.y + 26;
-    const parts: string[] = [];
-    str.split("\n").forEach(raw => {
-      const src = mdParseLine(raw, it.font);
-      const vis = mdWrapLine(src, it.font, fs, maxW, mf);
-      vis.forEach(vl => {
-        const px = fs * vl.sizeMul;
-        let inner = "";
-        vl.segs.forEach(seg => {
-          const w700 = seg.face.includes(":700"), ital = seg.face.includes(":italic");
-          const mono = seg.face.startsWith("jetbrains");
-          inner += `<tspan${w700 ? ' font-weight="700"' : ""}${ital ? ' font-style="italic"' : ""}${mono ? ` font-family="${fontFam("mono")}"` : ""}>${esc(seg.str)}</tspan>`;
-        });
-        parts.push(`<text x="${n(f.x + 12 + vl.indent)}" y="${n(wy + px * 0.82)}" font-size="${n(px)}" fill="${col}">${inner || " "}</text>`);
-        wy += px * 1.25;
+  const maxW = Math.max(24, f.w * 0.9 - 10);
+  const x0 = f.x + 12;
+  let wy = f.y + 26;
+  const out: string[] = [];
+  str.split("\n").forEach(raw => {
+    const src = mdParseLine(raw, it.font);
+    const vlines = mdWrapLine(src, it.font, fs, maxW,
+      (face, px, s) => faceMeasure(measure, face, px, s));
+    vlines.forEach(vl => {
+      const pxW = fs * vl.sizeMul;
+      let wx = x0 + vl.indent;
+      const bmpTop = wy + (pxW * 1.25 - pxW) * 0.35;
+      vl.segs.forEach(seg => {
+        const text = seg.str || " ";
+        const size = Math.max(5, pxW);
+        const ascent = metrics?.(seg.face, size, text)?.ascent ?? pxW * 0.82;
+        const [famRaw, weightRaw, style] = seg.face.split(":");
+        const attrs = [
+          `x="${n(wx)}"`, `y="${n(bmpTop + ascent)}"`,
+          `font-family="${fontFam(famRaw === "jetbrains" ? "mono" : famRaw === "hand" ? "hand" : "inter")}"`,
+          `font-size="${n(pxW)}"`, `fill="${css(color)}"`, 'xml:space="preserve"',
+        ];
+        if ((Number(weightRaw) || 400) !== 400) attrs.push(`font-weight="${Number(weightRaw) || 400}"`);
+        if (style === "italic") attrs.push('font-style="italic"');
+        out.push(`<text ${attrs.join(" ")}>${esc(text)}</text>`);
+        wx += faceMeasure(measure, seg.face, pxW, seg.str);
       });
+      wy += pxW * 1.25;
     });
-    return `<g font-family="${fam}"${tr}>${parts.join("")}</g>`;
-  }
-
-  const field: SpanField = it.kind === "text" ? "text" : "boundText";
-  const label = field === "boundText" && (it.kind === "line" || it.kind === "arrow")
-    ? connectorTextLayout(it, items, measure) : null;
-  const layoutItem = label?.item ?? it;
-  const lf = label?.frame ?? f;
-  const lay = label?.lay ?? richLayout(layoutItem, field, measure);
-  const isBound = it.kind !== "text";
-  const wy0 = it.kind === "text" ? lf.y
-    : lf.y + Math.max(8, (lf.h - lay.textH) / 2);
-  const parts: string[] = [];
-  lay.lines.forEach(l => {
-    const wx = isBound ? lf.x + lf.w / 2 - l.w / 2 : lf.x + lay.padX;
-    const baseline = wy0 + l.y + l.h * 0.71;
-    const backs: string[] = [];
-    let inner = "";
-    l.segs.forEach(seg => {
-      if (!seg.str) return;
-      const st = seg.st;
-      const x = wx + seg.x;
-      if (st?.m) {
-        backs.push(`<rect x="${n(x - 4)}" y="${n(wy0 + l.y + l.h * 0.1)}" width="${n(seg.w + 8)}" height="${n(l.h * 0.8)}" rx="${n(Math.min(5, l.h * 0.2))}" fill="rgba(127,127,127,0.18)"/>`);
-      }
-      if (typeof st?.h === "number") {
-        const hc = INLINE_HIGHLIGHT_COLORS[st.h % INLINE_HIGHLIGHT_COLORS.length]!;
-        backs.push(`<rect x="${n(x)}" y="${n(wy0 + l.y + l.h * 0.12)}" width="${n(seg.w)}" height="${n(l.h * 0.76)}" fill="${css(hc)}"/>`);
-      }
-      const attrs: string[] = [`x="${n(x)}"`];
-      if (st?.b) attrs.push('font-weight="700"');
-      if (seg.r.ital) attrs.push('font-style="italic"');
-      const deco = [st?.u ? "underline" : "", st?.s ? "line-through" : ""].filter(Boolean).join(" ");
-      if (deco) attrs.push(`text-decoration="${deco}"`);
-      if (typeof st?.c === "number") attrs.push(`fill="${css(INLINE_TEXT_COLORS[st.c % INLINE_TEXT_COLORS.length]!)}"`);
-      if (st?.px) attrs.push(`font-size="${n(st.px)}"`);
-      if (st?.m) attrs.push(`font-family="${fontFam("mono")}"`);
-      else if (st?.f) attrs.push(`font-family="${fontFam(st.f)}"`);
-      inner += `<tspan ${attrs.join(" ")}>${esc(seg.str)}</tspan>`;
-    });
-    parts.push(`${backs.join("")}<text y="${n(baseline)}" font-size="${n(fs)}" fill="${col}">${inner || " "}</text>`);
   });
-  const plate = label
-    ? `<rect x="${n(lf.x)}" y="${n(lf.y)}" width="${n(lf.w)}" height="${n(lf.h)}" rx="${n(Math.min(8, lf.h / 3))}" fill="rgba(255,255,255,0.82)"/>`
-    : "";
-  return `<g font-family="${fam}"${tr}>${plate}${parts.join("")}</g>`;
+  return out.join("");
 }
 
-export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
-  imgData?: (asset: string) => string | null): string {
+// ── items ────────────────────────────────────────────────────────────────────
+
+interface SvgRenderContext {
+  items: WbItem[];
+  measure: MeasureFn;
+  theme: WbSvgTheme;
+  metrics?: WbSvgOptions["textMetrics"];
+  imgData?: (asset: string) => string | null;
+}
+
+function itemBodySvg(it: WbItem, ctx: SvgRenderContext): string {
+  const { measure, theme } = ctx;
+  const color = STROKE_COLORS[it.color % STROKE_COLORS.length]!;
+  const fillC = it.fill >= 0 ? FILL_COLORS[it.fill % FILL_COLORS.length]! : null;
+  const alpha = it.opacity ?? 1;
+  const strokeC = withAlpha(color, alpha);
+  const fillCA = fillC ? withAlpha(fillC, alpha) : null;
   const f = frameOf(it, measure);
-  const st = strokeAttrs(it);
-  const tr = rotAttr(it, f);
-  const strokeCol = css(STROKE_COLORS[it.color % STROKE_COLORS.length]!);
+  const lw = Math.max(0.8, it.size * 0.55);
+
   switch (it.kind) {
     case "stroke": {
-      const pts = resolvedPoints(it, items, measure);
-      const pp: string[] = [];
-      for (let i = 0; i + 1 < pts.length; i += 2) pp.push(`${n(pts[i]!)},${n(pts[i + 1]!)}`);
-      return `<polyline points="${pp.join(" ")}" fill="none" ${st}${tr}/>`;
+      const pts = smoothPath(resolvedPoints(it, ctx.items, measure));
+      const width = Math.max(0.8, it.size * 0.5);
+      const dash = it.strokeStyle === "dashed"
+        ? [Math.max(6, lw * 4.5), Math.max(4, lw * 3)]
+        : it.strokeStyle === "dotted" ? "dot" as const : undefined;
+      return strokePathSvg(pts, width, strokeC, { dash });
     }
     case "rect": {
-      const rx = rectRadius(it, f);
-      return `<rect x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" rx="${n(rx)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f, measure, tr, items);
+      const rad = rectRadius(it, f, 1);
+      let out = "";
+      if (fillCA) {
+        if (it.fillStyle === "solid") out += rectSvg(f.x, f.y, f.w, f.h, fillCA, { rx: rad > 1 ? rad : 0 });
+        else out += hachureSvg(it, f, withAlpha(fillCA, 0.8), lw * 0.6);
+      }
+      out += styledSvg(roundedRectCorners(f, rad), it.id, true, lw, strokeC, it.roughness, it.strokeStyle, theme);
+      return out + boundTextSvg(it, ctx.items, measure, theme);
     }
     case "diamond": {
-      const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
-      return `<polygon points="${n(cx)},${n(f.y)} ${n(f.x + f.w)},${n(cy)} ${n(cx)},${n(f.y + f.h)} ${n(f.x)},${n(cy)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f, measure, tr, items);
+      const corners = [
+        f.x + f.w / 2, f.y,
+        f.x + f.w, f.y + f.h / 2,
+        f.x + f.w / 2, f.y + f.h,
+        f.x, f.y + f.h / 2,
+      ];
+      let out = "";
+      if (fillCA) {
+        if (it.fillStyle === "solid") out += fillPathSvg(corners, fillCA);
+        else out += hachureSvg(it, f, withAlpha(fillCA, 0.8), lw * 0.6);
+      }
+      out += styledSvg(corners, it.id, true, lw, strokeC, it.roughness, it.strokeStyle, theme);
+      return out + boundTextSvg(it, ctx.items, measure, theme);
     }
     case "ellipse": {
-      return `<ellipse cx="${n(f.x + f.w / 2)}" cy="${n(f.y + f.h / 2)}" rx="${n(f.w / 2)}" ry="${n(f.h / 2)}" ${fillSvg(it, f)} ${st}${tr}/>`
-        + textLinesSvg(it, f, measure, tr, items);
+      let out = "";
+      if (fillCA) {
+        if (it.fillStyle === "solid") out += ellipseSvg(f, fillCA);
+        else out += hachureSvg(it, f, withAlpha(fillCA, 0.8), lw * 0.6);
+      }
+      if (it.strokeStyle === "solid") {
+        out += roughPathsSvg(roughEllipsePaths(f, it.id, lw, it.roughness), strokeC);
+      } else {
+        const count = Math.max(36, Math.min(240, Math.ceil(Math.PI * (f.w + f.h) / 24)));
+        const ring: number[] = [];
+        for (let i = 0; i <= count; i++) {
+          const a = (i / count) * Math.PI * 2;
+          ring.push(f.x + f.w / 2 + Math.cos(a) * f.w / 2, f.y + f.h / 2 + Math.sin(a) * f.h / 2);
+        }
+        out += styledSvg(ring, it.id, true, lw, strokeC, it.roughness, it.strokeStyle, theme);
+      }
+      return out + boundTextSvg(it, ctx.items, measure, theme);
     }
     case "line":
     case "arrow": {
-      const pts = connectorRenderPoints(it, items, measure);
-      let s = connectorStrokeSvg(pts, it, tr);
-      const np = pts.length / 2;
-      if (np >= 2) {
-        const ea = Math.atan2(pts[np * 2 - 1]! - pts[np * 2 - 3]!, pts[np * 2 - 2]! - pts[np * 2 - 4]!);
-        s += arrowheadSvg(it.endArrow ?? (it.kind === "arrow" ? "arrow" : "none"),
-          pts[np * 2 - 2]!, pts[np * 2 - 1]!, ea, it.size, strokeCol, tr);
-        const sa = Math.atan2(pts[1]! - pts[3]!, pts[0]! - pts[2]!);
-        s += arrowheadSvg(it.startArrow, pts[0]!, pts[1]!, sa, it.size, strokeCol, tr);
+      const cp = connectorRenderPoints(it, ctx.items, measure, 1);
+      let out = "";
+      if (cp.length >= 4) {
+        const routed = it.arrowRoute === "bezier" || it.arrowRoute === "grid";
+        out += styledSvg(cp, it.id, false, lw, strokeC, routed ? 0 : it.roughness, it.strokeStyle, theme);
+        const head = it.kind === "arrow" ? (it.endArrow ?? "arrow") : it.endArrow;
+        const tail = it.kind === "arrow" ? (it.startArrow ?? "none") : it.startArrow;
+        const drawHead = (kind: WbItem["endArrow"], tipX: number, tipY: number, a: number) => {
+          if (!kind || kind === "none") return "";
+          if (it.strokeStyle === "outlined") {
+            return arrowheadSvg(kind, tipX, tipY, a, lw * 1.55, strokeC, it.roughness)
+              + arrowheadSvg(kind, tipX, tipY, a, Math.max(0.45, lw * 0.72), withAlpha(theme.bg, alpha), it.roughness);
+          }
+          return arrowheadSvg(kind, tipX, tipY, a, lw, strokeC, it.roughness);
+        };
+        if (head && head !== "none") {
+          const a = Math.atan2(cp[cp.length - 1]! - cp[cp.length - 3]!, cp[cp.length - 2]! - cp[cp.length - 4]!);
+          out += drawHead(head, cp[cp.length - 2]!, cp[cp.length - 1]!, a);
+        }
+        if (tail && tail !== "none") {
+          const a = Math.atan2(cp[1]! - cp[3]!, cp[0]! - cp[2]!);
+          out += drawHead(tail, cp[0]!, cp[1]!, a);
+        }
       }
-      return s + textLinesSvg(it, f, measure, tr, items);
-    }
-    case "image": {
-      const b64 = it.asset && imgData ? imgData(it.asset) : null;
-      if (b64) {
-        const op = (it.opacity ?? 1) < 0.999 ? ` opacity="${n(it.opacity)}"` : "";
-        return `<image x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" href="data:image/png;base64,${b64}"${op}${tr}/>`;
-      }
-      return `<rect x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" fill="none" stroke="${strokeCol}" stroke-width="${n(it.size)}" stroke-dasharray="6,4"${tr}/>`
-        + `<text x="${n(f.x + f.w / 2)}" y="${n(f.y + f.h / 2)}" font-size="${n(Math.min(18, f.h * 0.4))}" fill="${strokeCol}" text-anchor="middle">image</text>`;
+      return out + boundTextSvg(it, ctx.items, measure, theme);
     }
     case "text":
-      return `<g${tr}>${textLinesSvg(it, f, measure)}</g>`;
+      return textItemSvg(it, strokeC, f, measure, theme);
+    case "image": {
+      const b64 = it.asset && ctx.imgData ? ctx.imgData(it.asset) : null;
+      if (b64) {
+        const op = alpha < 0.999 ? ` opacity="${n(alpha)}"` : "";
+        return `<image x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" href="data:image/png;base64,${b64}"${op}/>`;
+      }
+      const c = withAlpha(color, alpha * 0.7);
+      const label = it.asset ? "image" : "missing image";
+      const size = Math.max(9, Math.min(18, 14, f.h * 0.4));
+      const tw = measure("inter", size, label, 400, false);
+      return roughPathsSvg(roughStrokePaths(roundedRectCorners(f, 0), it.id, true, lw, 1,
+        [Math.max(6, lw * 4.5), Math.max(4, lw * 3)]), c)
+        + `<text x="${n(f.x + (f.w - tw) / 2)}" y="${n(f.y + f.h / 2 + size * 0.35)}" font-family="${fontFam("inter")}" font-size="${n(size)}" fill="${css(c)}" xml:space="preserve">${esc(label)}</text>`;
+    }
     case "sticky": {
       const bg = STICKY_COLORS[it.fill >= 0 ? it.fill % STICKY_COLORS.length : 0]!;
-      return `<rect x="${n(f.x)}" y="${n(f.y)}" width="${n(f.w)}" height="${n(f.h)}" rx="7" fill="${css(bg)}" stroke="rgba(0,0,0,0.15)" stroke-width="1"${tr}/>`
-        + `<g${tr}>${textLinesSvg(it, f, measure)}</g>`;
+      return rectSvg(f.x + 3, f.y + 5, f.w, f.h, [0, 0, 0, 0.35], { rx: 7 })
+        + rectSvg(f.x, f.y, f.w, f.h, bg, { rx: 7 })
+        + roughPathsSvg(roughStrokePaths(roundedRectCorners(f, 6), it.id, true, Math.max(1, 1.2), 1),
+          [0.96, 0.96, 0.96, 0.4])
+        + rectSvg(f.x, f.y, f.w, Math.min(f.h, 26), [1, 1, 1, 0.06], { rx: 7 })
+        + stickyTextSvg(it, [0.94, 0.94, 0.94, 0.95], f, measure, ctx.metrics);
     }
   }
   return "";
 }
 
+export function itemSvg(it: WbItem, items: WbItem[], measure: MeasureFn,
+  imgData?: (asset: string) => string | null, opts: WbSvgOptions = {}): string {
+  const f = frameOf(it, measure);
+  const c = frameCenter(f);
+  const tr = it.angle ? ` transform="rotate(${n(it.angle * 180 / Math.PI)} ${n(c.x)} ${n(c.y)})"` : "";
+  const body = itemBodySvg(it, {
+    items, measure,
+    theme: opts.theme ?? DARK_THEME,
+    metrics: opts.textMetrics,
+    imgData,
+  });
+  return `<g${tr}>${body}</g>`;
+}
+
+// ── embedded fonts ───────────────────────────────────────────────────────────
+
+function collectFontKeys(items: WbItem[]): Set<string> {
+  const keys = new Set<string>();
+  const addRich = (it: WbItem, field: SpanField) => {
+    spansOf(it, field).forEach(sp => keys.add(resolveStyle(it, sp.st).face));
+  };
+  items.forEach(it => {
+    if (it.kind === "text") addRich(it, "text");
+    if (it.boundText) addRich(it, "boundText");
+    if (it.kind === "sticky") {
+      (it.text ?? "").split("\n").forEach(raw => {
+        mdParseLine(raw, it.font).segs.forEach(seg => keys.add(seg.face));
+      });
+    }
+    if (it.kind === "image" && !it.asset) keys.add("inter:400:normal");
+  });
+  return keys;
+}
+
+function fontFaceCss(keys: Set<string>): string {
+  const blocks: string[] = [];
+  [...keys].sort().forEach(key => {
+    const path = bundledFacePath(key);
+    if (!path) return;
+    try {
+      const [famRaw, weightRaw, styleRaw] = key.split(":");
+      const family = baseFamily(famRaw === "jetbrains" ? "mono" : famRaw);
+      const b64 = readFileSync(path).toString("base64");
+      blocks.push(`@font-face{font-family:'${family}';font-weight:${Number(weightRaw) || 400};font-style:${styleRaw === "italic" ? "italic" : "normal"};src:url(data:font/ttf;base64,${b64}) format('truetype');}`);
+    } catch { /* missing staged font — viewers will use their local fallback */ }
+  });
+  return blocks.join("\n");
+}
+
 /** Full SVG document for the whiteboard contents (cropped to content + pad). */
 export function wbSvg(wb: WbContent, measure: MeasureFn,
-  imgData?: (asset: string) => string | null, exportItems: WbItem[] = wb.items): string {
-  const b = wbBounds(exportItems, measure);
-  const defs: string[] = [];
+  imgData?: (asset: string) => string | null, exportItems: WbItem[] = wb.items,
+  opts: WbSvgOptions = {}): string {
+  const theme = opts.theme ?? DARK_THEME;
+  const b = wbBounds(exportItems, measure, wb.items);
   const body: string[] = [];
   exportItems.forEach(it => {
-    if (it.fill >= 0 && it.fillStyle !== "solid" && it.kind !== "sticky") defs.push(hatchDef(it));
     // Bindings still resolve against the full board even when the connected
     // shapes themselves are outside the exported subset.
-    body.push(itemSvg(it, wb.items, measure, imgData));
+    body.push(itemSvg(it, wb.items, measure, imgData, { ...opts, theme }));
   });
+  const fonts = opts.embedFonts === false ? "" : fontFaceCss(collectFontKeys(exportItems));
   return [
     `<?xml version="1.0" encoding="UTF-8"?>`,
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${n(b.x)} ${n(b.y)} ${n(b.w)} ${n(b.h)}" width="${n(b.w)}" height="${n(b.h)}">`,
-    `<rect x="${n(b.x)}" y="${n(b.y)}" width="${n(b.w)}" height="${n(b.h)}" fill="#ffffff"/>`,
-    defs.length ? `<defs>${defs.join("")}</defs>` : "",
+    fonts ? `<style>${fonts}</style>` : "",
+    `<rect x="${n(b.x)}" y="${n(b.y)}" width="${n(b.w)}" height="${n(b.h)}" fill="${css(theme.bg)}"/>`,
     ...body,
     `</svg>`,
   ].join("\n");

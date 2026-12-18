@@ -9,10 +9,11 @@ mock.module("../../src/text/fonts", () => ({
   FALLBACK_FACES: [],
   EMOJI_FACE: "emoji:400:normal",
   loadFaces: async () => [],
+  bundledFacePath: (key: string) => key.startsWith("inter:") ? new URL("../../assets/fonts/Inter-Regular.ttf", import.meta.url).pathname : null,
   faceKey: () => "f",
 }));
 
-const { paginateDocLayout, DOC_EXPORT_PAGE_H, DOC_EXPORT_HEADER_H, DOC_EXPORT_PAGE_BOTTOM } = await import("../../src/editor/export");
+const { paginateDocLayout, docExportGeometry, DOC_EXPORT_PAGE_H, DOC_EXPORT_HEADER_H, DOC_EXPORT_PAGE_BOTTOM } = await import("../../src/editor/export");
 const { cropRgba, pdfFromRgbaPages } = await import("../../src/app/raster");
 const { PdfContext } = await import("../../src/pdf/core");
 const { whiteboardSourceBytes } = await import("../../src/pdf/source");
@@ -83,6 +84,34 @@ describe("raster/PDF helpers", () => {
     expect(m).not.toBeNull();
     expect(text.slice(Number(m![1]), Number(m![1]) + 4)).toBe("xref");
     expect(text.endsWith("%%EOF")).toBe(true);
+  });
+});
+
+
+describe("document PDF export geometry options", () => {
+  test("defaults preserve the legacy A4 portrait layout", () => {
+    const g = docExportGeometry();
+    expect(g.pageW).toBeCloseTo(794, 0);
+    expect(g.pageH).toBeCloseTo(1123, 0);
+    expect(g.pdfW).toBeCloseTo(595.28, 2);
+    expect(g.pdfH).toBeCloseTo(841.89, 2);
+    expect(g.marginX).toBe(56);
+    expect(g.headerH).toBe(72);
+    expect(g.pageTop).toBe(48);
+    expect(g.pageBottom).toBe(48);
+    expect(g.includeTitle).toBe(true);
+  });
+
+  test("letter landscape and margin presets change pagination geometry", () => {
+    const g = docExportGeometry({ pageSize: "letter", orientation: "landscape", margins: "narrow", includeTitle: false });
+    expect(g.pdfW).toBe(792);
+    expect(g.pdfH).toBe(612);
+    expect(g.pageW).toBeGreaterThan(g.pageH);
+    expect(g.marginX).toBe(36);
+    expect(g.headerH).toBe(36);
+    expect(g.pageTop).toBe(36);
+    expect(g.pageBottom).toBe(36);
+    expect(g.includeTitle).toBe(false);
   });
 });
 

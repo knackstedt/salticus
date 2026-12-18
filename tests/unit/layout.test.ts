@@ -17,6 +17,7 @@ mock.module("../../src/text/fonts", () => ({
   FALLBACK_FACES: [],
   EMOJI_FACE: "emoji:400:normal",
   loadFaces: async () => [],
+  bundledFacePath: (key: string) => key.startsWith("inter:") ? new URL("../../assets/fonts/Inter-Regular.ttf", import.meta.url).pathname : null,
   faceKey: () => "f",
 }));
 const { DocLayouter } = await import("../../src/editor/layout");

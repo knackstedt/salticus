@@ -34,7 +34,7 @@ import { openPageByTitle, pinTab, renamePage } from "../app/actions";
 import { downdraft } from "@downdraft/engine/app/main";
 import { downloadsDir } from "../app/downloads";
 import { clipboardGetRich, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
-import { docPdfBytes, docPngBytes, renderDocPngImage } from "./export";
+import { docPdfBytes, docPngBytes, renderDocPngImage, type DocExportOptions } from "./export";
 import { docVectorPdfBytes } from "./pdfexport";
 import { createLogger } from "@downdraft/engine/util/logger";
 import {
@@ -154,6 +154,40 @@ const MENU_SEP_H = 9;
 const MENU_PAD = 6;
 const SUB_W = 204;
 
+// ── Unified export dialog ───────────────────────────────────────────────────
+
+type ExportDialogControl = {
+  id: string;
+  label: string;
+  rect: EditorRect;
+  row: number;
+  disabled?: boolean;
+};
+
+interface ExportDialogState {
+  format: "pdf" | "png";
+  options: DocExportOptions;
+  selected: number;
+  t0: number;
+}
+
+const EXPORT_DIALOG_W = 430;
+const EXPORT_DIALOG_H = 390;
+
+function defaultExportOptions(): DocExportOptions {
+  return {
+    mode: "vector",
+    pageSize: "a4",
+    orientation: "portrait",
+    margins: "normal",
+    scale: 2,
+    includeTitle: true,
+    includeLinks: true,
+    includeSource: true,
+    includeAssets: true,
+  };
+}
+
 export class EditorSurface implements ScreenUiCompositor {
   order = -10;
   private pass: GpuTextPass;
@@ -225,6 +259,10 @@ export class EditorSurface implements ScreenUiCompositor {
   private ctxMenu: CtxMenuState | null = null;
   /** Bottom-center export status pill. */
   private toast: { text: string; t: number } | null = null;
+  /** Modal export options dialog. */
+  private exportDialog: ExportDialogState | null = null;
+  private lastExportOptions: DocExportOptions = defaultExportOptions();
+  private lastExportFormat: "pdf" | "png" = "pdf";
   /** Block under the pointer — drives the gutter drag grip (-1 = none). */
   private hoverBlock = -1;
   /** Grip hit rect — set during render, like slash.rect. */
@@ -300,7 +338,7 @@ export class EditorSurface implements ScreenUiCompositor {
   setActive(a: boolean): void {
     if (this.active === a) return;
     this.active = a;
-    if (!a) { this.focused = false; this.slash = null; this.hideToolbar(); this.ctxMenu = null; this.blockDrag = null; this.hoverBlock = -1; }
+    if (!a) { this.focused = false; this.slash = null; this.hideToolbar(); this.ctxMenu = null; this.exportDialog = null; this.blockDrag = null; this.hoverBlock = -1; }
     this.dirty = true; // damage gate: the activation transition needs a frame
   }
 
@@ -467,14 +505,29 @@ export class EditorSurface implements ScreenUiCompositor {
     this.unsubs.push(bus.onPointerDown((e, ctrl) => {
       e = this.loc(e);
       this.scrollDrag = false;
+      // The export-options dialog is modal: it consumes every pointer down
+      // in the window while open; backdrop clicks dismiss it.
+      if (this.exportDialog) {
+        ctrl.stopPropagation();
+        const hit = this.exportDialogHit(e.clientX, e.clientY);
+        if (hit) {
+          const { controls } = this.exportDialogLayout();
+          const idx = controls.findIndex(c => c.id === hit.id);
+          if (idx >= 0) this.exportDialog.selected = idx;
+          this.activateExportDialogControl(hit.id);
+        } else {
+          const { panel } = this.exportDialogLayout();
+          if (!inside(e.clientX, e.clientY, panel)) this.closeExportDialog();
+        }
+        return;
+      }
       // Context menu eats its own clicks first.
       if (this.ctxMenu) {
         const m = this.ctxMenu;
         if (m.subOpen && m.subRect && inside(e.clientX, e.clientY, m.subRect)) {
           ctrl.stopPropagation();
           const idx = Math.floor((e.clientY - m.subRect.y - MENU_PAD) / MENU_ROW_H);
-          const item = SLASH_ITEMS[idx];
-          if (item) this.applyTurnInto(item.kind);
+          this.activateSubmenuEntry(m, idx);
           return;
         }
         if (m.rect && inside(e.clientX, e.clientY, m.rect)) {
@@ -482,7 +535,7 @@ export class EditorSurface implements ScreenUiCompositor {
           const hit = this.menuRowAt(m, e.clientY);
           const row = hit >= 0 ? m.rows[hit]! : null;
           if (row && !("sep" in row) && !row.disabled) {
-            if (row.id === "turn") { m.subOpen = true; m.subIndex = 0; m.index = hit; }
+            if (row.id === "turn") this.openSubmenu(m, hit);
             else this.ctxAction(row.id);
           }
           return;
@@ -734,6 +787,7 @@ export class EditorSurface implements ScreenUiCompositor {
 
     this.unsubs.push(bus.onWheel((e, ctrl) => {
       e = this.loc(e);
+      if (this.exportDialog) { ctrl.stopPropagation(); return; }
       if (!inRect(e.clientX, e.clientY)) return;
       ctrl.stopPropagation();
       this.scrollTarget = clamp(this.scrollTarget + e.deltaY, 0, this.maxScroll());
@@ -746,6 +800,10 @@ export class EditorSurface implements ScreenUiCompositor {
       if (this.blockDrag && e.key === "Escape") {
         this.blockDrag = null;
         ctrl.stopPropagation();
+        return;
+      }
+      if (this.exportDialog && this.active) {
+        if (this.handleExportDialogKey(e)) ctrl.stopPropagation();
         return;
       }
       if (!this.focused || !this.active) return;
@@ -970,10 +1028,7 @@ export class EditorSurface implements ScreenUiCompositor {
       { id: "duplicate", label: "Duplicate" },
       { id: "delete", label: "Delete" },
       { sep: true },
-      { id: "exportPng", label: "Save as PNG" },
-      { id: "copyPng", label: "Copy as PNG" },
-      { id: "exportPdf", label: "Save as PDF" },
-      { id: "copyPdf", label: "Copy as PDF" },
+      { id: "export", label: "Export" },
     ] : [
       { id: "turn", label: "Turn into", hint: "›" },
       { sep: true },
@@ -984,10 +1039,7 @@ export class EditorSurface implements ScreenUiCompositor {
       { sep: true },
       { id: "delete", label: "Delete" },
       { sep: true },
-      { id: "exportPng", label: "Save as PNG" },
-      { id: "copyPng", label: "Copy as PNG" },
-      { id: "exportPdf", label: "Save as PDF" },
-      { id: "copyPdf", label: "Copy as PDF" },
+      { id: "export", label: "Export" },
     ];
     // Initial highlight lands on the first actionable row.
     let index = 0;
@@ -1017,6 +1069,17 @@ export class EditorSurface implements ScreenUiCompositor {
     return -1;
   }
 
+  private openSubmenu(m: CtxMenuState, row: number): void {
+    m.subOpen = true;
+    m.subIndex = 0;
+    m.index = row;
+  }
+
+  private activateSubmenuEntry(m: CtxMenuState, index: number): void {
+    const item = SLASH_ITEMS[index];
+    if (item) this.applyTurnInto(item.kind);
+  }
+
   private ctxMenuHover(x: number, y: number): void {
     const m = this.ctxMenu;
     if (!m) return;
@@ -1032,6 +1095,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const row = m.rows[hit]!;
       // Hovering the "Turn into" row opens its submenu; anything else closes it.
       m.subOpen = !("sep" in row) && row.id === "turn";
+      if (m.subOpen) m.subIndex = Math.min(m.subIndex, SLASH_ITEMS.length - 1);
     }
   }
 
@@ -1048,10 +1112,7 @@ export class EditorSurface implements ScreenUiCompositor {
       case "cut": this.copy(true); return;
       case "copy": this.copy(false); return;
       case "paste": this.paste(); return;
-      case "exportPng": this.exportDoc("png", "save"); return;
-      case "copyPng": this.exportDoc("png", "copy"); return;
-      case "exportPdf": this.exportDoc("pdf", "save"); return;
-      case "copyPdf": this.exportDoc("pdf", "copy"); return;
+      case "export": this.openExportDialog(); return;
       case "delete": {
         if (this.selRange()) { this.deleteSelection(); return; }
         this.mutate("delete");
@@ -1977,6 +2038,252 @@ export class EditorSurface implements ScreenUiCompositor {
     this.inserted();
   }
 
+  // ── Unified export options dialog ─────────────────────────────────────────
+
+  private exportControlDisabled(id: string, d: ExportDialogState | null = this.exportDialog): boolean {
+    if (!d) return false;
+    const png = d.format === "png";
+    const archival = id === "toggle:links" || id === "toggle:source" || id === "toggle:assets";
+    if (!png && id.startsWith("scale:")) return true;
+    if (png && (id.startsWith("orientation:") || archival)) return true;
+    return false;
+  }
+
+  private exportDialogLayout(): { panel: EditorRect; controls: ExportDialogControl[] } {
+    const w = Math.min(EXPORT_DIALOG_W, Math.max(380, this.rect.w - 40));
+    const h = Math.min(EXPORT_DIALOG_H, Math.max(380, this.rect.h - 32));
+    const panel = {
+      x: this.rect.x + (this.rect.w - w) / 2,
+      y: this.rect.y + (this.rect.h - h) / 2,
+      w, h,
+    };
+    const controls: ExportDialogControl[] = [];
+    const rowY = [54, 83, 112, 141, 170];
+    const controlX = panel.x + 106;
+    const controlW = panel.x + panel.w - 16 - controlX;
+    const addSegments = (row: number, y: number, entries: [string, string][]) => {
+      const gap = 4;
+      const cw = (controlW - gap * (entries.length - 1)) / entries.length;
+      entries.forEach(([id, label], i) => {
+        controls.push({
+          id, label, row,
+          disabled: this.exportControlDisabled(id),
+          rect: { x: controlX + i * (cw + gap), y: panel.y + y, w: cw, h: 24 },
+        });
+      });
+    };
+    addSegments(0, rowY[0]!, [["format:pdf", "PDF"], ["format:png", "PNG"]]);
+    addSegments(1, rowY[1]!, [["size:a4", "A4"], ["size:letter", "Letter"]]);
+    addSegments(2, rowY[2]!, [["orientation:portrait", "Portrait"], ["orientation:landscape", "Landscape"]]);
+    addSegments(3, rowY[3]!, [["margins:narrow", "Narrow"], ["margins:normal", "Normal"], ["margins:wide", "Wide"]]);
+    addSegments(4, rowY[4]!, [["scale:1", "1×"], ["scale:2", "2×"], ["scale:3", "3×"]]);
+    const toggles: [string, number][] = [
+      ["toggle:title", 220], ["toggle:links", 247], ["toggle:source", 274], ["toggle:assets", 301],
+    ];
+    toggles.forEach(([id, y], row) => {
+      controls.push({
+        id, label: id, row: row + 5,
+        disabled: this.exportControlDisabled(id),
+        rect: { x: panel.x + panel.w - 62, y: panel.y + y, w: 46, h: 24 },
+      });
+    });
+    const by = panel.y + panel.h - 42;
+    controls.push({ id: "cancel", label: "Cancel", row: 10, rect: { x: panel.x + panel.w - 206, y: by, w: 62, h: 30 } });
+    controls.push({ id: "copy", label: "Copy", row: 10, rect: { x: panel.x + panel.w - 138, y: by, w: 62, h: 30 } });
+    controls.push({ id: "save", label: "Save", row: 10, rect: { x: panel.x + panel.w - 70, y: by, w: 54, h: 30 } });
+    return { panel, controls };
+  }
+
+  private openExportDialog(): void {
+    this.ctxMenu = null;
+    this.slash = null;
+    this.hideToolbar();
+    this.exportDialog = {
+      format: this.lastExportFormat,
+      options: { ...this.lastExportOptions, mode: "vector" },
+      selected: 0,
+      t0: this.time,
+    };
+    this.exportDialog.selected = this.exportDialogLayout().controls.length - 1;
+    this.dirty = true;
+  }
+
+  private closeExportDialog(): void {
+    this.exportDialog = null;
+    this.dirty = true;
+  }
+
+  private activateExportDialogControl(id: string): void {
+    const d = this.exportDialog;
+    if (!d) return;
+    const opts = d.options;
+    if (id === "cancel") { this.closeExportDialog(); return; }
+    const control = this.exportDialogLayout().controls.find(c => c.id === id);
+    if (control?.disabled) return;
+    if (id === "copy" || id === "save") {
+      const finalOpts: DocExportOptions = { ...opts };
+      const fmt = d.format;
+      this.lastExportOptions = { ...finalOpts };
+      this.lastExportFormat = fmt;
+      this.closeExportDialog();
+      void this.exportDoc(fmt, id, finalOpts);
+      return;
+    }
+    const [kind, value] = id.split(":");
+    if (kind === "format") d.format = value as ExportDialogState["format"];
+    else if (kind === "size") opts.pageSize = value as DocExportOptions["pageSize"];
+    else if (kind === "orientation") opts.orientation = value as DocExportOptions["orientation"];
+    else if (kind === "margins") opts.margins = value as DocExportOptions["margins"];
+    else if (kind === "scale") opts.scale = Number(value) || 2;
+    else if (id === "toggle:title") opts.includeTitle = !(opts.includeTitle ?? true);
+    else if (id === "toggle:links") opts.includeLinks = !(opts.includeLinks ?? true);
+    else if (id === "toggle:source") opts.includeSource = !(opts.includeSource ?? true);
+    else if (id === "toggle:assets") opts.includeAssets = !(opts.includeAssets ?? true);
+    const controls = this.exportDialogLayout().controls;
+    if (controls[d.selected]?.disabled) d.selected = controls.length - 1;
+    this.dirty = true;
+  }
+
+  private exportDialogHit(x: number, y: number): ExportDialogControl | null {
+    if (!this.exportDialog) return null;
+    const { controls } = this.exportDialogLayout();
+    for (let i = 0; i < controls.length; i++) {
+      const c = controls[i]!;
+      if (inside(x, y, c.rect)) return c;
+    }
+    return null;
+  }
+
+  private handleExportDialogKey(e: KeyboardEvent): boolean {
+    const d = this.exportDialog;
+    if (!d) return false;
+    const { controls } = this.exportDialogLayout();
+    const k = e.key;
+    if (k === "Escape") { this.closeExportDialog(); return true; }
+    if ((e.ctrlKey || e.metaKey) && k === "Enter") { this.activateExportDialogControl("save"); return true; }
+    if (k === "Tab" || k === "ArrowDown" || k === "ArrowRight" || k === "ArrowUp" || k === "ArrowLeft") {
+      const dir = k === "ArrowUp" || k === "ArrowLeft" || (k === "Tab" && e.shiftKey) ? -1 : 1;
+      for (let n = 1; n <= controls.length; n++) {
+        const next = (d.selected + dir * n + controls.length) % controls.length;
+        if (!controls[next]?.disabled) { d.selected = next; break; }
+      }
+      this.dirty = true;
+      return true;
+    }
+    if (k === "Enter" || k === " ") {
+      const c = controls[d.selected];
+      if (c) this.activateExportDialogControl(c.id);
+      return true;
+    }
+    return true;
+  }
+
+  private exportControlActive(c: ExportDialogControl, d: ExportDialogState): boolean {
+    const opts = d.options;
+    const [kind, value] = c.id.split(":");
+    if (kind === "format") return d.format === value;
+    if (kind === "size") return (opts.pageSize ?? "a4") === value;
+    if (kind === "orientation") return (opts.orientation ?? "portrait") === value;
+    if (kind === "margins") return (opts.margins ?? "normal") === value;
+    if (kind === "scale") return String(opts.scale ?? 2) === value;
+    return false;
+  }
+
+  private uiText(p: GpuTextPass, text: string, x: number, y: number,
+    size: number, color: Rgba, face = "inter:400:normal"): number {
+    const chunk = this.cache.getChunk(face, size, text);
+    if (!chunk?.region) return 0;
+    p.text(x, y, chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, color);
+    return chunk.w;
+  }
+
+  private renderExportDialog(p: GpuTextPass, t: EditorTheme): void {
+    const d = this.exportDialog;
+    if (!d) return;
+    const { panel, controls } = this.exportDialogLayout();
+    const opts = d.options;
+    p.rect(this.rect.x, this.rect.y, this.rect.w, this.rect.h, [0, 0, 0, 0.32]);
+    const e = this.animationsOn ? easeOutCubic(clamp01((this.time - d.t0) / POP_DUR)) : 1;
+    const dy = (1 - e) * 5;
+    const alpha = (c: Rgba): Rgba => [c[0], c[1], c[2], c[3] * e];
+    const mul = (c: Rgba, f: number): Rgba => [c[0], c[1], c[2], c[3] * f];
+    const dark = t.toolbarBg[0] < 0.5;
+    const panelBg: Rgba = dark ? [0x29 / 255, 0x29 / 255, 0x29 / 255, 0.99] : [1, 1, 1, 0.99];
+    const hairline: Rgba = dark ? [0x38 / 255, 0x38 / 255, 0x38 / 255, 1] : [0xe1 / 255, 0xe1 / 255, 0xe1 / 255, 1];
+    const inset: Rgba = dark ? [0x2c / 255, 0x2c / 255, 0x2c / 255, 1] : [0, 0, 0, 0.035];
+    const activeFill: Rgba = dark ? [0x36 / 255, 0x36 / 255, 0x36 / 255, 1] : [0, 0, 0, 0.075];
+    const focusFill: Rgba = [t.selection[0], t.selection[1], t.selection[2], 0.16];
+    const accentFill: Rgba = [t.caret[0], t.caret[1], t.caret[2], 0.15];
+    const x = panel.x, y = panel.y + dy, w = panel.w, h = panel.h;
+
+    p.roundedRect(x + 2, y + 4, w, h, 9, alpha([0, 0, 0, dark ? 0.32 : 0.14]));
+    p.roundedRect(x - 1, y - 1, w + 2, h + 2, 9, alpha(hairline));
+    p.roundedRect(x, y, w, h, 8, alpha(panelBg));
+
+    this.uiText(p, "Export document", x + 16, y + 14, 13, alpha(t.text), "inter:600:normal");
+    p.rect(x + 12, y + 42, w - 24, 1, alpha(hairline));
+
+    const labels = ["Format", "Page size", "Orientation", "Margins", "PNG scale"];
+    const rowY = [54, 83, 112, 141, 170];
+    labels.forEach((label, row) => {
+      this.uiText(p, label, x + 16, y + rowY[row]! + 6, 12, alpha(t.textMuted), "inter:500:normal");
+    });
+
+    controls.forEach((c, index) => {
+      if (c.id === "cancel" || c.id === "copy" || c.id === "save" || c.id.startsWith("toggle:")) return;
+      const rx = c.rect.x;
+      const ry = c.rect.y + dy;
+      const selected = index === d.selected;
+      const active = this.exportControlActive(c, d);
+      if (selected) p.roundedRect(rx - 2, ry - 2, c.rect.w + 4, c.rect.h + 4, 7, alpha(focusFill));
+      p.roundedRect(rx, ry, c.rect.w, c.rect.h, 5,
+        alpha(c.disabled ? mul(inset, 0.45) : active ? activeFill : inset));
+      const tw = this.cache.getRun("inter:500:normal", 12, c.label)?.advance ?? c.label.length * 7;
+      const color = c.disabled ? mul(t.textMuted, 0.48) : active ? t.text : t.textMuted;
+      this.uiText(p, c.label, rx + (c.rect.w - tw) / 2, ry + 6, 12, alpha(color), "inter:500:normal");
+    });
+
+    p.rect(x + 12, y + 208, w - 24, 1, alpha(hairline));
+    controls.forEach((c, index) => {
+      if (!c.id.startsWith("toggle:")) return;
+      const rx = c.rect.x;
+      const ry = c.rect.y + dy;
+      const selected = index === d.selected;
+      const on = c.id === "toggle:title" ? (opts.includeTitle ?? true)
+        : c.id === "toggle:links" ? (opts.includeLinks ?? true)
+        : c.id === "toggle:source" ? (opts.includeSource ?? true)
+        : (opts.includeAssets ?? true);
+      const label = c.id === "toggle:title" ? "Document title header"
+        : c.id === "toggle:links" ? "Clickable links"
+        : c.id === "toggle:source" ? "Embed source JSON"
+        : "Embed image assets";
+      if (selected) p.roundedRect(rx - 2, ry - 1, c.rect.w + 4, c.rect.h + 2, 6, alpha(focusFill));
+      this.uiText(p, label, x + 16, ry + 6, 12,
+        alpha(c.disabled ? mul(t.textMuted, 0.48) : t.text), "inter:500:normal");
+      const bx = x + w - 62;
+      p.roundedRect(bx, ry + 1, 46, 22, 5,
+        alpha(c.disabled ? mul(inset, 0.45) : on ? activeFill : inset));
+      const state = on ? "On" : "Off";
+      const sw = this.cache.getRun("inter:500:normal", 11, state)?.advance ?? state.length * 6.5;
+      this.uiText(p, state, bx + (46 - sw) / 2, ry + 6, 11,
+        alpha(c.disabled ? mul(t.textMuted, 0.45) : on ? t.text : t.textMuted), "inter:500:normal");
+    });
+
+    p.rect(x + 12, y + h - 52, w - 24, 1, alpha(hairline));
+    const buttons = controls.slice(-3);
+    buttons.forEach((c) => {
+      const rx = c.rect.x, ry = c.rect.y + dy;
+      const index = controls.indexOf(c);
+      const isSave = c.id === "save";
+      if (index === d.selected) p.roundedRect(rx - 2, ry - 2, c.rect.w + 4, c.rect.h + 4, 7, alpha(focusFill));
+      p.roundedRect(rx, ry, c.rect.w, c.rect.h, 5,
+        alpha(isSave ? accentFill : inset));
+      const tw = this.cache.getRun("inter:500:normal", 12, c.label)?.advance ?? c.label.length * 7;
+      this.uiText(p, c.label, rx + (c.rect.w - tw) / 2, ry + 8, 12,
+        alpha(isSave ? t.caret : t.textMuted), "inter:500:normal");
+    });
+  }
+
   // ── Export ────────────────────────────────────────────────────────────────
 
   private showToast(text: string): void {
@@ -1984,19 +2291,23 @@ export class EditorSurface implements ScreenUiCompositor {
     this.ctx.requestFrame();
   }
 
-  /** Software-render the whole document at an A4-like column width. PNG is a
-   *  continuous image; PDF paginates the same layout at line boundaries.
-   *  Saving writes to ~/Downloads; copying PNG places real image data on the
-   *  clipboard, while PDF is copied as its exported file object. */
-  private async exportDoc(fmt: "png" | "pdf", dest: "save" | "copy"): Promise<void> {
+  /** Software-render the whole document through the shared export geometry.
+   *  PNG is a continuous image; PDF paginates the same layout at line
+   *  boundaries. Saving writes to ~/Downloads; copying PNG places real image
+   *  data on the clipboard, while PDF is copied as its exported file object. */
+  private async exportDoc(fmt: "png" | "pdf", dest: "save" | "copy", opts?: DocExportOptions): Promise<void> {
     if (!this.cache.ready) { this.showToast("Export needs fonts to finish loading"); return; }
     const title = this.titleText() || "Untitled";
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
     const safe = title.trim().replace(/[\\/:*?"<>|]/g, "").replace(/\s+/g, "-").slice(0, 64) || "document";
     const path = join(downloadsDir(), `${safe}-${stamp}.${fmt}`);
+    // PNG is a continuous image: orientation is meaningless because only the
+    // page width participates in its layout, so ignore any PDF-only landscape
+    // choice left over in the unified dialog.
+    const effectiveOpts = fmt === "png" && opts ? { ...opts, orientation: "portrait" as const } : opts;
     try {
       if (dest === "copy" && fmt === "png") {
-        const img = renderDocPngImage(this.doc, this.cache, this.theme, title);
+        const img = renderDocPngImage(this.doc, this.cache, this.theme, title, effectiveOpts);
         if (!clipboardSetImage(img.w, img.h, img.data)) {
           this.showToast("Copy failed: image clipboard unavailable");
           return;
@@ -2006,17 +2317,17 @@ export class EditorSurface implements ScreenUiCompositor {
       }
       let bytes: Uint8Array;
       if (fmt === "png") {
-        bytes = docPngBytes(this.doc, this.cache, this.theme, title);
-      } else if (process.env.SALTICUS_RASTER_PDF === "1") {
-        bytes = docPdfBytes(this.doc, this.cache, this.theme, title);
+        bytes = docPngBytes(this.doc, this.cache, this.theme, title, effectiveOpts);
+      } else if ((opts?.mode ?? "vector") === "raster" || process.env.SALTICUS_RASTER_PDF === "1") {
+        bytes = docPdfBytes(this.doc, this.cache, this.theme, title, opts);
       } else {
         try {
-          bytes = await docVectorPdfBytes(this.doc, this.cache, this.theme, title);
+          bytes = await docVectorPdfBytes(this.doc, this.cache, this.theme, title, opts);
         } catch (err) {
           // Vector export should be the normal path, but never strand the
           // user without a PDF if a font/asset edge case defeats it.
           log.warn("export", `vector PDF failed, using raster fallback: ${String(err)}`);
-          bytes = docPdfBytes(this.doc, this.cache, this.theme, title);
+          bytes = docPdfBytes(this.doc, this.cache, this.theme, title, opts);
         }
       }
       writeFileSync(path, bytes);
@@ -2181,10 +2492,11 @@ export class EditorSurface implements ScreenUiCompositor {
       const m = this.ctxMenu;
       if (k === "Escape") { this.ctxMenu = null; return true; }
       if (m.subOpen) {
-        if (k === "ArrowDown") { m.subIndex = (m.subIndex + 1) % SLASH_ITEMS.length; return true; }
-        if (k === "ArrowUp") { m.subIndex = (m.subIndex - 1 + SLASH_ITEMS.length) % SLASH_ITEMS.length; return true; }
+        const count = SLASH_ITEMS.length;
+        if (k === "ArrowDown") { m.subIndex = (m.subIndex + 1) % count; return true; }
+        if (k === "ArrowUp") { m.subIndex = (m.subIndex - 1 + count) % count; return true; }
         if (k === "ArrowLeft") { m.subOpen = false; return true; }
-        if (k === "Enter" || k === "Tab") { this.applyTurnInto(SLASH_ITEMS[m.subIndex]!.kind); return true; }
+        if (k === "Enter" || k === "Tab") { this.activateSubmenuEntry(m, m.subIndex); return true; }
         return true;
       }
       if (k === "ArrowDown" || k === "ArrowUp") {
@@ -2199,7 +2511,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (k === "ArrowRight" || k === "Enter" || k === "Tab") {
         const row = m.rows[m.index];
         if (row && !("sep" in row) && !row.disabled) {
-          if (row.id === "turn") { m.subOpen = true; m.subIndex = 0; }
+          if (row.id === "turn") this.openSubmenu(m, m.index);
           else if (k !== "ArrowRight") this.ctxAction(row.id);
         }
         return true;
@@ -2577,6 +2889,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (this.slash && this.time - this.slash.t0 < POP_DUR) return true;
     if (this.toolbar && this.time - this.toolbar.t0 < POP_DUR) return true;
     if (this.ctxMenu && this.time - this.ctxMenu.t0 < POP_DUR) return true;
+    if (this.exportDialog && this.time - this.exportDialog.t0 < POP_DUR) return true;
     if (this.toast && this.time - this.toast.t < 3) return true;
     if (this.time - this.scrollActiveT < 1.3) return true; // scrollbar fadeout
     return false;
@@ -2730,6 +3043,7 @@ export class EditorSurface implements ScreenUiCompositor {
     this.renderToolbar(p, t);
     this.renderScrollbar(p, t);
     this.renderCtxMenu(p, t);
+    this.renderExportDialog(p, t);
     this.renderToast(p, t);
 
     p.renderRanges(pass, surfaceW, surfaceH, this.atlas, this.time, [
@@ -3114,11 +3428,12 @@ export class EditorSurface implements ScreenUiCompositor {
 
     // "Turn into" submenu — same block-type list as the slash menu.
     if (!m.subOpen) { m.subRect = null; return; }
-    const turnIdx = m.rows.findIndex(r => !("sep" in r) && r.id === "turn");
+    const parentIdx = m.rows.findIndex(r => !("sep" in r) && r.id === "turn");
+    const items = SLASH_ITEMS;
     const sw = SUB_W;
-    const sh = SLASH_ITEMS.length * rowH + MENU_PAD * 2;
+    const sh = items.length * rowH + MENU_PAD * 2;
     const sx = x + w + 2 + sw > this.rect.x + this.rect.w - 4 ? x - sw - 2 : x + w + 2;
-    const sy = clamp(this.menuRowTop(m, Math.max(0, turnIdx)) + dy - 2,
+    const sy = clamp(this.menuRowTop(m, Math.max(0, parentIdx)) + dy - 2,
       this.rect.y + 4, Math.max(this.rect.y + 4, this.rect.y + this.rect.h - sh - 4));
     m.subRect = { x: sx, y: sy, w: sw, h: sh };
     if (t.toolbarBg[0] > 0.5) {
@@ -3126,8 +3441,8 @@ export class EditorSurface implements ScreenUiCompositor {
     }
     p.roundedRect(sx, sy, sw, sh, 8, fade(t.toolbarBg));
     const curKind = this.doc.blocks[clamp(m.pos.block, 0, Math.max(0, this.doc.blocks.length - 1))]?.kind;
-    for (let i = 0; i < SLASH_ITEMS.length; i++) {
-      const item = SLASH_ITEMS[i]!;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
       const iy = sy + MENU_PAD + i * rowH;
       if (i === m.subIndex) {
         p.roundedRect(sx + 4, iy, sw - 8, rowH, 5,
@@ -3138,7 +3453,7 @@ export class EditorSurface implements ScreenUiCompositor {
         p.text(sx + 12, iy + (rowH - label.h) / 2 + 1, label.w, label.h,
           { region: label.region, atlasSize: this.atlas.size }, fade(t.text));
       }
-      // Dot marks the target block's current kind.
+      // Dot marks the target block's current kind in the type submenu.
       if (item.kind === curKind) {
         p.roundedRect(sx + sw - 18, iy + rowH / 2 - 3, 6, 6, 3, fade(t.caret));
       }
