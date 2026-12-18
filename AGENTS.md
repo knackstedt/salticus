@@ -146,7 +146,9 @@ engine's capped `dt`.
   in release builds (v0.1.0/v0.1.1 shipped broken).
 - `src/text/run-cache.ts` — `fallbackPieces()` splits text by which chain
   face covers it (harfbuzz `.notdef` detection, RTL-aware `missingRanges`);
-  `getChunk()` prefers CBDT color bitmaps when present. The atlas may be null
+  `getChunk()` prefers CBDT color bitmaps when present and tiles bitmaps too
+  wide/tall for the glyph atlas into `pieces` — render through
+  `drawTextChunk` rather than reading `.region` directly. The atlas may be null
   only for CPU/export instances, in which case GPU-atlas access is skipped and
   callers must use `renderChunkPixels`; interactive editor/chrome surfaces
   still require a real atlas. `FaceDef.data` is

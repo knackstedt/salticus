@@ -7,7 +7,7 @@
 // emission, dashed polylines, clipped hatching, and convex scanline fills.
 // ============================================================================
 
-import { fragmentCorners, type GpuTextPass, type Rgba } from "../text/gpu-text";
+import { drawTextChunk, fragmentCorners, type GpuTextPass, type Rgba } from "../text/gpu-text";
 import type { RunCache } from "../text/run-cache";
 import { hex, withAlpha } from "../text/color";
 import { INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS } from "../text/format-toolbar";
@@ -319,9 +319,8 @@ export class WbPainter {
     const scale = this.pixelScale;
     const rasterSize = sizePx * scale;
     const chunk = this.cache.getChunk(face, rasterSize, str);
-    if (chunk?.region) {
-      this.pass.text(this.snapPx(penX), this.snapPx(y), chunk.w / scale, chunk.h / scale,
-        { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
+    if (chunk?.pieces.length) {
+      drawTextChunk(this.pass, this.atlas, chunk, this.snapPx(penX), this.snapPx(y), color, scale);
     }
     return (this.cache.getRun(face, rasterSize, str)?.advance ?? 0) / scale;
   }
@@ -355,10 +354,9 @@ export class WbPainter {
       if (/^\u200D+$/.test(p.text)) return;
       const rasterSize = size * scale;
       const chunk = this.cache.getChunk(p.face, rasterSize, p.text);
-      if (chunk?.region) {
-        this.pass.text(this.snapPx(penX), this.snapPx(baselineY - chunk.baselineInBitmap / scale),
-          chunk.w / scale, chunk.h / scale,
-          { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
+      if (chunk?.pieces.length) {
+        drawTextChunk(this.pass, this.atlas, chunk, this.snapPx(penX),
+          this.snapPx(baselineY - chunk.baselineInBitmap / scale), color, scale);
       }
       penX += (this.cache.getRun(p.face, rasterSize, p.text)?.advance ?? 0) / scale;
     });

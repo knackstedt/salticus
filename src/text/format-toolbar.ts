@@ -6,7 +6,7 @@
 // hit-state; these renderers return the geometry they produced for hit tests.
 // ============================================================================
 
-import type { GpuTextPass, Rgba } from "./gpu-text";
+import { drawTextChunk, type GpuTextPass, type Rgba } from "./gpu-text";
 import type { RunCache } from "./run-cache";
 import type { TextAtlas } from "./atlas";
 
@@ -136,7 +136,7 @@ function drawInkLabel(pass: GpuTextPass, cache: RunCache, atlas: TextAtlas,
   r: UiRect, face: string, size: number, text: string, color: Rgba):
   { gx: number; gy: number; iw: number; ih: number } | null {
   const label = cache.getChunk(face, size, text);
-  if (!label?.region) return null;
+  if (!label || !label.pieces.length) return null;
   const ink = cache.getInkBounds(face, size, text);
   const iw = ink?.w ?? label.w;
   const ih = ink?.h ?? label.h;
@@ -144,8 +144,7 @@ function drawInkLabel(pass: GpuTextPass, cache: RunCache, atlas: TextAtlas,
   const iy = ink?.y ?? 0;
   const tx = r.x + (r.w - iw) / 2 - ix;
   const ty = r.y + (r.h - ih) / 2 - iy;
-  pass.text(tx, ty, label.w, label.h,
-    { region: label.region, atlasSize: atlas.size }, color);
+  drawTextChunk(pass, atlas, label, tx, ty, color);
   return { gx: tx + ix, gy: ty + iy, iw, ih };
 }
 

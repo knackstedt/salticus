@@ -115,7 +115,7 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
         const chain = FALLBACK_FACES.map(f => f.key).filter(k => surf.runCache.hasFace(k));
         return jsonResult({
           ok: true,
-          chunk: ch ? { w: ch.w, h: ch.h, region: !!ch.region, bib: ch.baselineInBitmap } : null,
+          chunk: ch ? { w: ch.w, h: ch.h, region: !!ch.region, pieces: ch.pieces.length, bib: ch.baselineInBitmap } : null,
           run: run ? { advance: run.advance, ascent: run.ascent, descent: run.descent } : null,
           faces: chain,
           pieces: surf.runCache.fallbackPieces(face, size, text, chain),

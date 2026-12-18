@@ -8,7 +8,7 @@
 // ============================================================================
 
 import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engine/module/renderer-module";
-import { GpuTextPass, type Rgba } from "../text/gpu-text";
+import { GpuTextPass, drawTextChunk, type Rgba } from "../text/gpu-text";
 import { RunCache } from "../text/run-cache";
 import { TextAtlas } from "../text/atlas";
 import { tokens } from "../app/theme";
@@ -204,9 +204,8 @@ export class PaletteSurface implements ScreenUiCompositor {
 
   private text(x: number, y: number, face: string, size: number, str: string, color: Rgba): void {
     const chunk = this.cache.getChunk(face, size, str);
-    if (!chunk || !chunk.region) return;
-    this.pass.text(Math.round(x), Math.round(y), chunk.w, chunk.h,
-      { region: chunk.region, atlasSize: this.atlas.size }, color);
+    if (!chunk || !chunk.pieces.length) return;
+    drawTextChunk(this.pass, this.atlas, chunk, Math.round(x), Math.round(y), color);
   }
 
   private measure(face: string, size: number, str: string): number {

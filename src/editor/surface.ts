@@ -18,7 +18,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engine/module/renderer-module";
-import { GpuTextPass, fragmentCorners, type Rgba } from "../text/gpu-text";
+import { GpuTextPass, drawTextChunk, fragmentCorners, type Rgba } from "../text/gpu-text";
 import { TextAtlas } from "../text/atlas";
 import { RunCache } from "../text/run-cache";
 import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment, type LineBias } from "./layout";
@@ -2194,8 +2194,8 @@ export class EditorSurface implements ScreenUiCompositor {
   private uiText(p: GpuTextPass, text: string, x: number, y: number,
     size: number, color: Rgba, face = "inter:400:normal"): number {
     const chunk = this.cache.getChunk(face, size, text);
-    if (!chunk?.region) return 0;
-    p.text(x, y, chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, color);
+    if (!chunk || !chunk.pieces.length) return 0;
+    drawTextChunk(p, this.atlas, chunk, x, y, color);
     return chunk.w;
   }
 
@@ -3118,12 +3118,12 @@ export class EditorSurface implements ScreenUiCompositor {
     const segW = Math.abs((co[seg.end] ?? 0) - (co[seg.start] ?? 0));
 
     const chunk = this.cache.getChunk(seg.faceKey, seg.sizePx, text);
-    if (chunk?.region) {
+    if (chunk?.pieces.length) {
       // Snap the quad origin to whole pixels — a coverage-atlas blit is
       // sharpest when it lands on integer device pixels.
       const imgX = Math.round(ox + seg.x);
       const imgY = Math.round(baselineY - chunk.baselineInBitmap);
-      p.text(imgX, imgY, chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size, color: chunk.color }, color);
+      drawTextChunk(p, this.atlas, chunk, imgX, imgY, color);
     }
 
     const penX = ox + seg.x;
@@ -3150,8 +3150,8 @@ export class EditorSurface implements ScreenUiCompositor {
     const y = this.rect.y + this.rect.h - 52;
     p.roundedRect(x, y, w, h, 13, [0, 0, 0, 0.55 * a]);
     const chunk = this.cache.getChunk(face, 12, this.toast.text);
-    if (chunk?.region) {
-      p.text(x + 13, y + 7, chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, [1, 1, 1, 0.92 * a]);
+    if (chunk?.pieces.length) {
+      drawTextChunk(p, this.atlas, chunk, x + 13, y + 7, [1, 1, 1, 0.92 * a]);
     }
     if (this.toast.progress !== undefined) {
       const bw = w - 20;
@@ -3188,9 +3188,9 @@ export class EditorSurface implements ScreenUiCompositor {
     const textTop = this.rect.y + PAD_TOP - 8;
     const baseline = textTop + ascent;
     const color = title ? t.text : t.textMuted;
-    if (chunk?.region) {
-      p.text(Math.round(this.rect.x + PAD_X), Math.round(baseline - chunk.baselineInBitmap),
-        chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, color);
+    if (chunk?.pieces.length) {
+      drawTextChunk(p, this.atlas, chunk, Math.round(this.rect.x + PAD_X),
+        Math.round(baseline - chunk.baselineInBitmap), color);
     }
 
     if (this.caret.block !== TITLE_BLOCK || !this.focused) return;
@@ -3216,11 +3216,11 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!empty || !this.layout?.lines.length) return;
     const hint = "Type '/' for commands, or just start writing";
     const chunk = this.cache.getChunk("inter:400:normal", 15, hint);
-    if (!chunk?.region) return;
+    if (!chunk || !chunk.pieces.length) return;
     const line = this.layout.lines[0]!;
     const baseline = oy + line.baseline;
-    p.text(Math.round(ox), Math.round(baseline - chunk.baselineInBitmap),
-      chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, t.textMuted);
+    drawTextChunk(p, this.atlas, chunk, Math.round(ox),
+      Math.round(baseline - chunk.baselineInBitmap), t.textMuted);
   }
 
   private drawMarker(blockIdx: number, line: { baseline: number; blockFirst: boolean }, ox: number, oy: number, p: GpuTextPass): void {
@@ -3228,9 +3228,9 @@ export class EditorSurface implements ScreenUiCompositor {
     const block = this.doc.blocks[blockIdx]!;
     const label = `${block.num ?? 1}.`;
     const chunk = this.cache.getChunk("inter:400:normal", 16, label);
-    if (chunk?.region) {
-      p.text(ox + INDENT - 9 - chunk.w, line.baseline + oy - chunk.baselineInBitmap,
-        chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, this.theme.bulletColor);
+    if (chunk?.pieces.length) {
+      drawTextChunk(p, this.atlas, chunk, ox + INDENT - 9 - chunk.w,
+        line.baseline + oy - chunk.baselineInBitmap, this.theme.bulletColor);
     }
   }
 
@@ -3302,12 +3302,12 @@ export class EditorSurface implements ScreenUiCompositor {
         p.roundedRect(x + 4, iy, w - 8, itemH, 6, fade([0.30, 0.42, 0.75, 0.35]));
       }
       const label = this.cache.getChunk("inter:500:normal", 14, item.label);
-      if (label?.region) {
-        p.text(x + 12, iy + 4, label.w, label.h, { region: label.region, atlasSize: this.atlas.size }, fade(t.text));
+      if (label?.pieces.length) {
+        drawTextChunk(p, this.atlas, label, x + 12, iy + 4, fade(t.text));
       }
       const hint = this.cache.getChunk("inter:400:normal", 12, item.hint);
-      if (hint?.region) {
-        p.text(x + w - hint.w - 12, iy + 9, hint.w, hint.h, { region: hint.region, atlasSize: this.atlas.size }, fade(t.textMuted));
+      if (hint?.pieces.length) {
+        drawTextChunk(p, this.atlas, hint, x + w - hint.w - 12, iy + 9, fade(t.textMuted));
       }
     }
   }
@@ -3471,15 +3471,14 @@ export class EditorSurface implements ScreenUiCompositor {
         ? [t.textMuted[0], t.textMuted[1], t.textMuted[2], 0.45 * e]
         : fade(t.text);
       const label = this.cache.getChunk("inter:400:normal", 13, row.label);
-      if (label?.region) {
-        p.text(x + 12, ry + (rowH - label.h) / 2 + 1, label.w, label.h,
-          { region: label.region, atlasSize: this.atlas.size }, color);
+      if (label?.pieces.length) {
+        drawTextChunk(p, this.atlas, label, x + 12, ry + (rowH - label.h) / 2 + 1, color);
       }
       if (row.hint) {
         const hint = this.cache.getChunk("inter:400:normal", 11, row.hint);
-        if (hint?.region) {
-          p.text(x + w - hint.w - 12, ry + (rowH - hint.h) / 2 + 1, hint.w, hint.h,
-            { region: hint.region, atlasSize: this.atlas.size }, fade(t.textMuted));
+        if (hint?.pieces.length) {
+          drawTextChunk(p, this.atlas, hint, x + w - hint.w - 12,
+            ry + (rowH - hint.h) / 2 + 1, fade(t.textMuted));
         }
       }
       ry += rowH;
@@ -3508,9 +3507,9 @@ export class EditorSurface implements ScreenUiCompositor {
           fade([t.selection[0], t.selection[1], t.selection[2], 0.35]));
       }
       const label = this.cache.getChunk("inter:400:normal", 13, item.label);
-      if (label?.region) {
-        p.text(sx + 12, iy + (rowH - label.h) / 2 + 1, label.w, label.h,
-          { region: label.region, atlasSize: this.atlas.size }, fade(t.text));
+      if (label?.pieces.length) {
+        drawTextChunk(p, this.atlas, label, sx + 12,
+          iy + (rowH - label.h) / 2 + 1, fade(t.text));
       }
       // Dot marks the target block's current kind in the type submenu.
       if (item.kind === curKind) {

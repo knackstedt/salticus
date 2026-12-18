@@ -212,7 +212,7 @@ export function canReorderPage(id: string, targetId: string): boolean {
   return target.parentId === null || (target.parentId !== id && !parentChainIncludes(s.pages, target.parentId, id));
 }
 
-function movePageToIndex(id: string, parentId: string | null, index: number): boolean {
+function movePageToIndex(id: string, parentId: string | null, index: number, opts: { expandParent?: boolean } = {}): boolean {
   const s = store.getState();
   const page = s.pages[id];
   if (!page || page.deleted) return false;
@@ -248,6 +248,10 @@ function movePageToIndex(id: string, parentId: string | null, index: number): bo
     writeList(sourceParentId, sourceAfter);
     writeList(parentId, destAfter);
   }
+  if (opts.expandParent && parentId !== null) {
+    const parent = pages[parentId];
+    if (parent) pages[parentId] = { ...parent, expanded: true };
+  }
   pages[id] = { ...page, parentId, updatedAt: Date.now() };
   store.setState({ pages, rootOrder });
   return true;
@@ -276,7 +280,7 @@ function offerReorderUndo(pageId: string, parentId: string | null, index: number
   (reorderUndoTimer as unknown as { unref?: () => void }).unref?.();
 }
 
-export function reorderPage(id: string, targetId: string, position: "before" | "after"): boolean {
+export function reorderPage(id: string, targetId: string, position: "before" | "after" | "inside"): boolean {
   if (!canReorderPage(id, targetId)) return false;
   const s = store.getState();
   const page = s.pages[id]!;
@@ -285,13 +289,21 @@ export function reorderPage(id: string, targetId: string, position: "before" | "
   const sourceBefore = orderedIds(s, sourceParentId);
   const sourceIndex = sourceBefore.indexOf(id);
   if (sourceIndex < 0) return false;
-  const sameList = sourceParentId === target.parentId;
-  const sourceAfter = sourceBefore.filter((x) => x !== id);
-  const destBase = sameList ? sourceAfter : orderedIds(s, target.parentId).filter((x) => x !== id);
-  const targetIndex = destBase.indexOf(targetId);
-  if (targetIndex < 0) return false;
-  const insertIndex = targetIndex + (position === "after" ? 1 : 0);
-  if (!movePageToIndex(id, target.parentId, insertIndex)) return false;
+  let destParentId: string | null;
+  let insertIndex: number;
+  if (position === "inside") {
+    destParentId = targetId;
+    insertIndex = orderedIds(s, targetId).filter((x) => x !== id).length;
+  } else {
+    destParentId = target.parentId;
+    const sameList = sourceParentId === target.parentId;
+    const sourceAfter = sourceBefore.filter((x) => x !== id);
+    const destBase = sameList ? sourceAfter : orderedIds(s, target.parentId).filter((x) => x !== id);
+    const targetIndex = destBase.indexOf(targetId);
+    if (targetIndex < 0) return false;
+    insertIndex = targetIndex + (position === "after" ? 1 : 0);
+  }
+  if (!movePageToIndex(id, destParentId, insertIndex, { expandParent: position === "inside" })) return false;
   offerReorderUndo(id, sourceParentId, sourceIndex);
   return true;
 }

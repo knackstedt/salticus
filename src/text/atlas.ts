@@ -53,6 +53,7 @@ export class TextAtlas {
   alloc(w: number, h: number): AtlasRegion | null {
     if (w <= 0 || h <= 0) return null;
     const aw = w + 2, ah = h + 2;
+    if (aw > this.size || ah > this.size) return null;
     // Best-fit shelf: shortest shelf that still fits the height.
     let best: Shelf | null = null;
     for (const s of this.shelves) {
@@ -73,7 +74,7 @@ export class TextAtlas {
   }
 
   /** Upload premultiplied RGBA coverage into an allocated region. */
-  upload(region: AtlasRegion, data: Uint8Array): void {
+  upload(region: AtlasRegion, data: Uint8Array, srcW = region.w, srcX = 0, srcY = 0): void {
     const w = region.w;
     const h = region.h;
     const ow = w + 2, oh = h + 2;
@@ -83,7 +84,8 @@ export class TextAtlas {
     this.padded.fill(0, 0, need);
     for (let row = 0; row < h; row++) {
       const dst = (row + 1) * bpr + 4;
-      this.padded.set(data.subarray(row * w * 4, (row + 1) * w * 4), dst);
+      const src = ((srcY + row) * srcW + srcX) * 4;
+      this.padded.set(data.subarray(src, src + w * 4), dst);
       // Clamp-style gutter: replicate edge texels (and corners below) rather
       // than leaving zeroes, so scaled image edges don't fade either.
       this.padded.set(this.padded.slice(dst, dst + 4), (row + 1) * bpr);

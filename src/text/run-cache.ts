@@ -49,11 +49,18 @@ export interface RunShape {
   baselineInBitmap: number;
 }
 
+export interface ChunkPiece {
+  region: AtlasRegion;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface ChunkBitmap {
-  /** Atlas region (null for blank text — advance only). Region dims are the
-   *  native bitmap size; `w`/`h` are the LOGICAL draw size — for color
-   *  bitmap strikes the region is upscaled and the GPU stretch is free AA. */
+  /** Single-piece atlas region (null for blank text and tiled chunks). */
   region: AtlasRegion | null;
+  pieces: ChunkPiece[];
   /** Draw dims in px. */
   w: number;
   h: number;
@@ -374,7 +381,7 @@ export class RunCache {
     const atlas = this.atlas;
     if (!atlas) return null;
     if (hit) {
-      if (hit.region && hit.region.generation !== atlas.generation) {
+      if (hit.pieces.some(part => part.region.generation !== atlas.generation)) {
         this.chunks.delete(ck);
       } else {
         this.touch(ck);
@@ -387,23 +394,19 @@ export class RunCache {
     const raster = this.rasterizeChunk(face, size, text, baseline);
     const bmp = raster.bmp;
     if (!bmp || bmp.width === 0 || bmp.height === 0) {
-      const empty: ChunkBitmap = { region: null, w: 0, h: 0, baselineInBitmap: baseline };
+      const empty: ChunkBitmap = { region: null, pieces: [], w: 0, h: 0, baselineInBitmap: baseline };
       this.chunks.set(ck, empty);
       this.touch(ck);
       return empty;
     }
-    let region = atlas.alloc(bmp.width, bmp.height);
-    if (!region) {
-      atlas.reset();
-      region = atlas.alloc(bmp.width, bmp.height);
-      if (!region) {
-        log.warn("run-cache", `chunk too large for atlas: ${bmp.width}x${bmp.height}`);
-        return null;
-      }
+    const upload = this.uploadChunkBitmap(atlas, bmp, raster.drawW, raster.drawH);
+    if (!upload) {
+      log.warn("run-cache", `chunk too large for atlas: ${bmp.width}x${bmp.height}`);
+      return null;
     }
-    atlas.upload(region, bmp.data);
     const chunk: ChunkBitmap = {
-      region,
+      region: upload.region,
+      pieces: upload.pieces,
       w: raster.drawW,
       h: raster.drawH,
       baselineInBitmap: raster.baselineInBitmap,
@@ -413,6 +416,51 @@ export class RunCache {
     this.touch(ck);
     this.evictIfNeeded();
     return chunk;
+  }
+
+  private uploadChunkBitmap(atlas: TextAtlas, bmp: { data: Uint8Array; width: number; height: number },
+    drawW: number, drawH: number): { region: AtlasRegion | null; pieces: ChunkPiece[] } | null {
+    const maxTile = atlas.size - 2;
+    if (maxTile <= 0) return null;
+    const xs: { x: number; w: number }[] = [];
+    const ys: { y: number; h: number }[] = [];
+    for (let x = 0; x < bmp.width; x += maxTile) {
+      xs.push({ x, w: Math.min(maxTile, bmp.width - x) });
+    }
+    for (let y = 0; y < bmp.height; y += maxTile) {
+      ys.push({ y, h: Math.min(maxTile, bmp.height - y) });
+    }
+    type Tile = { region: AtlasRegion; x: number; y: number; w: number; h: number };
+    const allocate = (): Tile[] | null => {
+      const tiles: Tile[] = [];
+      for (let yi = 0; yi < ys.length; yi++) {
+        for (let xi = 0; xi < xs.length; xi++) {
+          const xspan = xs[xi]!, yspan = ys[yi]!;
+          const region = atlas.alloc(xspan.w, yspan.h);
+          if (!region) return null;
+          tiles.push({ region, x: xspan.x, y: yspan.y, w: xspan.w, h: yspan.h });
+        }
+      }
+      return tiles;
+    };
+    let tiles = allocate();
+    if (!tiles) {
+      atlas.reset();
+      tiles = allocate();
+      if (!tiles) atlas.reset();
+    }
+    if (!tiles) return null;
+    tiles.forEach(t => atlas.upload(t.region, bmp.data, bmp.width, t.x, t.y));
+    const sx = drawW / bmp.width;
+    const sy = drawH / bmp.height;
+    const pieces = tiles.map(t => ({
+      region: t.region,
+      x: t.x * sx,
+      y: t.y * sy,
+      w: t.w * sx,
+      h: t.h * sy,
+    }));
+    return { region: pieces.length === 1 ? pieces[0]!.region : null, pieces };
   }
 
   getInkBounds(face: string, sizePx: number, text: string): InkBounds | null {

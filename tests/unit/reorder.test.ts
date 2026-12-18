@@ -70,6 +70,48 @@ describe("navigation reorder", () => {
     expect(store.getState().pages.a!.children).toEqual(["x", "y", "z"]);
   });
 
+  test("drops onto a childless page as a direct child and undo restores it", () => {
+    seed({ roots: ["a", "b", "c"] });
+    expect(reorderPage("c", "b", "inside")).toBe(true);
+    let s = store.getState();
+    expect(s.rootOrder).toEqual(["a", "b"]);
+    expect(s.pages.b!.children).toEqual(["c"]);
+    expect(s.pages.c!.parentId).toBe("b");
+    undoPageReorder();
+    s = store.getState();
+    expect(s.rootOrder).toEqual(["a", "b", "c"]);
+    expect(s.pages.b!.children).toEqual([]);
+    expect(s.pages.c!.parentId).toBeNull();
+  });
+
+  test("drops onto a parent append after existing children", () => {
+    seed({ roots: ["a", "b"], children: { a: ["x"] } });
+    expect(reorderPage("b", "a", "inside")).toBe(true);
+    expect(store.getState().pages.a!.children).toEqual(["x", "b"]);
+    expect(store.getState().pages.b!.parentId).toBe("a");
+  });
+
+  test("dropping into a collapsed parent expands it", () => {
+    seed({ roots: ["a", "b"], children: { a: ["x"] } });
+    const s0 = store.getState();
+    store.setState({ pages: { ...s0.pages, a: { ...s0.pages.a!, expanded: false } } });
+    expect(reorderPage("b", "a", "inside")).toBe(true);
+    expect(store.getState().pages.a!.expanded).toBe(true);
+  });
+
+  test("dropping an existing child onto its parent moves it to the end", () => {
+    seed({ roots: ["a"], children: { a: ["x", "y"] } });
+    expect(reorderPage("x", "a", "inside")).toBe(true);
+    expect(store.getState().pages.a!.children).toEqual(["y", "x"]);
+  });
+
+  test("rejects dropping a page onto its own descendant", () => {
+    seed({ roots: ["a"], children: { a: ["x"], x: ["y"] } });
+    expect(reorderPage("a", "y", "inside")).toBe(false);
+    expect(store.getState().pages.a!.parentId).toBeNull();
+    expect(store.getState().pages.x!.children).toEqual(["y"]);
+  });
+
   test("rejects drops that would make a page a sibling inside its own subtree", () => {
     seed({ roots: ["a", "b"], children: { a: ["x"], x: ["y"] } });
     expect(canReorderPage("a", "x")).toBe(false);

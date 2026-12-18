@@ -187,8 +187,8 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     }
     // No .sc-panel here — the menu is a transparent full-window overlay, so
     // only the .sc-menu card itself paints (its backdrop is event-only).
-    menu.setRect({ x: 0, y: 0, w: s.windowW, h: s.windowH }, s.dpr);
     menu.setInnerHtml("#ctxroot", ctxMenuMarkup(s, pageId, kind, sx, sy));
+    menu.setRect({ x: 0, y: 0, w: s.windowW, h: s.windowH }, s.dpr);
     menuOpen = true;
   };
 
@@ -200,7 +200,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     renamePage(renamingId, renamingDraft.trim());
   };
 
-  type NavDrop = { targetId: string; position: "before" | "after" };
+  type NavDrop = { targetId: string; position: "before" | "after" | "inside" };
   type NavRect = { x: number; y: number; w: number; h: number };
   interface NavDrag {
     id: string;
@@ -265,7 +265,9 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]!;
       if (y >= row.r.y - 1 && y <= row.r.y + row.r.h + 1) {
-        hit = { targetId: row.id, position: y < row.r.y + row.r.h / 2 ? "before" : "after" };
+        const edge = Math.max(4, Math.floor(row.r.h * 0.25));
+        const position = y < row.r.y + edge ? "before" : y > row.r.y + row.r.h - edge ? "after" : "inside";
+        hit = { targetId: row.id, position };
         break;
       }
     }

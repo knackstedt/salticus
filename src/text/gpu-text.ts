@@ -10,6 +10,7 @@
 
 import shaderSource from "./text.wgsl?raw" with { type: "text" };
 import { TextAtlas, type AtlasRegion } from "./atlas";
+import type { ChunkBitmap } from "./run-cache";
 
 export const KIND_TEXT = 0;
 export const KIND_RECT = 1;
@@ -51,6 +52,14 @@ const FLOATS_PER_INSTANCE = 20; // 5 × vec4f
 const INITIAL_CAPACITY = 2048;
 
 export type Rgba = [number, number, number, number];
+
+export function drawTextChunk(pass: GpuTextPass, atlas: TextAtlas, chunk: ChunkBitmap,
+  x: number, y: number, color: Rgba, scale = 1): void {
+  chunk.pieces.forEach(part => {
+    pass.text(x + part.x / scale, y + part.y / scale, part.w / scale, part.h / scale,
+      { region: part.region, atlasSize: atlas.size, color: chunk.color }, color);
+  });
+}
 
 export interface RunQuadSrc {
   region: AtlasRegion;

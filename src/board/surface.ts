@@ -8,7 +8,7 @@
 // ============================================================================
 
 import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engine/module/renderer-module";
-import { GpuTextPass, type Rgba } from "../text/gpu-text";
+import { GpuTextPass, drawTextChunk, type Rgba } from "../text/gpu-text";
 import { RunCache } from "../text/run-cache";
 import { TextAtlas } from "../text/atlas";
 import { tokens } from "../app/theme";
@@ -473,11 +473,11 @@ export class KanbanSurface implements ScreenUiCompositor {
    *  pixel-snapped for crispness. */
   private text(x: number, y: number, face: string, size: number, str: string, color: Rgba): void {
     const chunk = this.cache.getChunk(face, size, str);
-    if (!chunk || !chunk.region) return;
+    if (!chunk || !chunk.pieces.length) return;
     const run = this.cache.getRun(face, size, str);
     const baseline = y + (run?.ascent ?? size * 0.8);
-    this.pass.text(Math.round(x), Math.round(baseline - chunk.baselineInBitmap),
-      chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, color);
+    drawTextChunk(this.pass, this.atlas, chunk,
+      Math.round(x), Math.round(baseline - chunk.baselineInBitmap), color);
   }
 
   private measure(face: string, size: number, str: string): number {

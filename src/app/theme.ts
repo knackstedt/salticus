@@ -107,6 +107,7 @@ body { background: transparent; color: ${t.text}; font-family: 'Inter'; font-siz
   border-radius: 1px; background: ${t.accent}; }
 .sc-item[data-drop="before"] .drop-line { display: block; top: -1px; }
 .sc-item[data-drop="after"] .drop-line { display: block; bottom: -1px; }
+.sc-item[data-drop="inside"] { background: ${t.accentSoft}; color: ${t.accentText}; }
 .sc-btn[data-active="true"] { background: ${t.bgActive}; color: ${t.text}; }
 
 .sc-section { font-size: 11px; font-weight: 600; color: ${t.textFaint};
