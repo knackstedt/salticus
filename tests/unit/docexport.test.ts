@@ -14,7 +14,7 @@ mock.module("../../src/text/fonts", () => ({
 }));
 
 const { paginateDocLayout, docExportGeometry, DOC_EXPORT_PAGE_H, DOC_EXPORT_HEADER_H, DOC_EXPORT_PAGE_BOTTOM } = await import("../../src/editor/export");
-const { cropRgba, pdfFromRgbaPages } = await import("../../src/app/raster");
+const { cropRgba, pdfFromRgbaPages, pdfFromRgbaPageSource } = await import("../../src/app/raster");
 const { PdfContext } = await import("../../src/pdf/core");
 const { whiteboardSourceBytes } = await import("../../src/pdf/source");
 const { encodePNG } = await import("@downdraft/platform-native");
@@ -84,6 +84,15 @@ describe("raster/PDF helpers", () => {
     expect(m).not.toBeNull();
     expect(text.slice(Number(m![1]), Number(m![1]) + 4)).toBe("xref");
     expect(text.endsWith("%%EOF")).toBe(true);
+  });
+
+  test("pdfFromRgbaPageSource reports each compressed page", () => {
+    const img = { w: 2, h: 2, data: new Uint8Array(16).fill(255) };
+    const seen: [number, number][] = [];
+    pdfFromRgbaPageSource(2, () => img, { widthPt: 10, heightPt: 20 }, (page, pages) => {
+      seen.push([page, pages]);
+    });
+    expect(seen).toEqual([[1, 2], [2, 2]]);
   });
 });
 

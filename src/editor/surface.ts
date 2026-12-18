@@ -34,7 +34,8 @@ import { openPageByTitle, pinTab, renamePage } from "../app/actions";
 import { downdraft } from "@downdraft/engine/app/main";
 import { downloadsDir } from "../app/downloads";
 import { clipboardGetRich, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
-import { docPdfBytes, docPngBytes, renderDocPngImage, type DocExportOptions } from "./export";
+import { docPdfBytes, docPngBytes, renderDocPngImage, type DocExportOptions, type DocExportProgress } from "./export";
+import { DocPdfExportClient } from "./pdf-export-client";
 import { docVectorPdfBytes } from "./pdfexport";
 import { createLogger } from "@downdraft/engine/util/logger";
 import {
@@ -258,7 +259,8 @@ export class EditorSurface implements ScreenUiCompositor {
   // ── Context menu + block drag ─────────────────────────────────────────────
   private ctxMenu: CtxMenuState | null = null;
   /** Bottom-center export status pill. */
-  private toast: { text: string; t: number } | null = null;
+  private toast: { text: string; t: number; progress?: number; sticky?: boolean } | null = null;
+  private pdfExporter: DocPdfExportClient | null = null;
   /** Modal export options dialog. */
   private exportDialog: ExportDialogState | null = null;
   private lastExportOptions: DocExportOptions = defaultExportOptions();
@@ -287,7 +289,7 @@ export class EditorSurface implements ScreenUiCompositor {
     this.pass = new GpuTextPass(device, ctx.getFormat());
     this.ownsCache = !sharedCache;
     this.cache = sharedCache ?? new RunCache(new TextAtlas(device, 2048));
-    this.atlas = this.cache.atlas;
+    this.atlas = this.cache.atlas!;
     this.layouter = new DocLayouter(this.cache);
     this.theme = darkTheme();
     this.installInput();
@@ -2291,6 +2293,65 @@ export class EditorSurface implements ScreenUiCompositor {
     this.ctx.requestFrame();
   }
 
+  private showExportProgress(progress: DocExportProgress): void {
+    const label = progress.phase === "preparing" ? "Preparing PDF export"
+      : progress.phase === "layout" ? "Laying out PDF"
+      : progress.phase === "fonts" ? "Embedding PDF fonts"
+      : progress.phase === "rendering" ? "Rendering PDF pages"
+      : progress.phase === "embedding" ? "Embedding PDF attachments"
+      : "Compressing PDF";
+    const page = progress.page && progress.pages ? ` ${progress.page}/${progress.pages}` : "";
+    const pct = Math.round(clamp01(progress.progress) * 100);
+    this.toast = {
+      text: `${label}${page} — ${pct}%`,
+      t: this.time,
+      progress: clamp01(progress.progress),
+      sticky: true,
+    };
+    this.ctx.requestFrame();
+  }
+
+  private pdfExportClient(): DocPdfExportClient {
+    if (!this.pdfExporter) this.pdfExporter = new DocPdfExportClient();
+    return this.pdfExporter;
+  }
+
+  private async exportPdfBytesMain(title: string, opts: DocExportOptions | undefined,
+    report: (progress: DocExportProgress) => void): Promise<Uint8Array> {
+    if ((opts?.mode ?? "vector") === "raster" || process.env.SALTICUS_RASTER_PDF === "1") {
+      return docPdfBytes(this.doc, this.cache, this.theme, title, opts, report);
+    }
+    try {
+      return await docVectorPdfBytes(this.doc, this.cache, this.theme, title, opts, report);
+    } catch (err) {
+      log.warn("export", `vector PDF failed, using raster fallback: ${String(err)}`);
+      return docPdfBytes(this.doc, this.cache, this.theme, title, opts, report);
+    }
+  }
+
+  private async exportPdfBytes(title: string, opts: DocExportOptions | undefined): Promise<Uint8Array> {
+    const report = (progress: DocExportProgress) => this.showExportProgress(progress);
+    report({ phase: "preparing", progress: 0 });
+    const forceRaster = (opts?.mode ?? "vector") === "raster" || process.env.SALTICUS_RASTER_PDF === "1";
+    try {
+      const result = await this.pdfExportClient().export({
+        doc: this.doc,
+        theme: this.theme,
+        title,
+        options: opts,
+        forceRaster,
+      }, report);
+      if (result.fallbackError) {
+        log.warn("export", `vector PDF failed in worker, using raster fallback: ${result.fallbackError}`);
+      }
+      return result.bytes;
+    } catch (err) {
+      if (this.disposed) throw err;
+      log.warn("export", `PDF worker failed, using main-thread fallback: ${String(err)}`);
+      return this.exportPdfBytesMain(title, opts, report);
+    }
+  }
+
   /** Software-render the whole document through the shared export geometry.
    *  PNG is a continuous image; PDF paginates the same layout at line
    *  boundaries. Saving writes to ~/Downloads; copying PNG places real image
@@ -2318,17 +2379,8 @@ export class EditorSurface implements ScreenUiCompositor {
       let bytes: Uint8Array;
       if (fmt === "png") {
         bytes = docPngBytes(this.doc, this.cache, this.theme, title, effectiveOpts);
-      } else if ((opts?.mode ?? "vector") === "raster" || process.env.SALTICUS_RASTER_PDF === "1") {
-        bytes = docPdfBytes(this.doc, this.cache, this.theme, title, opts);
       } else {
-        try {
-          bytes = await docVectorPdfBytes(this.doc, this.cache, this.theme, title, opts);
-        } catch (err) {
-          // Vector export should be the normal path, but never strand the
-          // user without a PDF if a font/asset edge case defeats it.
-          log.warn("export", `vector PDF failed, using raster fallback: ${String(err)}`);
-          bytes = docPdfBytes(this.doc, this.cache, this.theme, title, opts);
-        }
+        bytes = await this.exportPdfBytes(title, effectiveOpts);
       }
       writeFileSync(path, bytes);
       if (dest === "copy") {
@@ -2890,7 +2942,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (this.toolbar && this.time - this.toolbar.t0 < POP_DUR) return true;
     if (this.ctxMenu && this.time - this.ctxMenu.t0 < POP_DUR) return true;
     if (this.exportDialog && this.time - this.exportDialog.t0 < POP_DUR) return true;
-    if (this.toast && this.time - this.toast.t < 3) return true;
+    if (this.toast && (this.toast.sticky || this.time - this.toast.t < 3)) return true;
     if (this.time - this.scrollActiveT < 1.3) return true; // scrollbar fadeout
     return false;
   }
@@ -3084,21 +3136,28 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   /** Bottom-center status pill (export confirmations, etc.). */
-  private renderToast(p: GpuTextPass, _t: EditorTheme): void {
+  private renderToast(p: GpuTextPass, t: EditorTheme): void {
     if (!this.toast) return;
     const age = this.time - this.toast.t;
-    const a = Math.max(0, Math.min(1, 3 - age / 0.9));
+    const a = this.toast.sticky ? 1 : Math.max(0, Math.min(1, 3 - age / 0.9));
     if (a <= 0) return;
     const face = "inter:400:normal";
     const run = this.cache.getRun(face, 12, this.toast.text);
     const tw = run?.advance ?? this.toast.text.length * 7;
     const w = Math.min(this.rect.w - 24, tw + 26);
+    const h = this.toast.progress === undefined ? 26 : 31;
     const x = this.rect.x + (this.rect.w - w) / 2;
     const y = this.rect.y + this.rect.h - 52;
-    p.roundedRect(x, y, w, 26, 13, [0, 0, 0, 0.55 * a]);
+    p.roundedRect(x, y, w, h, 13, [0, 0, 0, 0.55 * a]);
     const chunk = this.cache.getChunk(face, 12, this.toast.text);
     if (chunk?.region) {
-      p.text(x + 13, y + 8, chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, [1, 1, 1, 0.92 * a]);
+      p.text(x + 13, y + 7, chunk.w, chunk.h, { region: chunk.region, atlasSize: this.atlas.size }, [1, 1, 1, 0.92 * a]);
+    }
+    if (this.toast.progress !== undefined) {
+      const bw = w - 20;
+      const fill = bw * clamp01(this.toast.progress);
+      p.roundedRect(x + 10, y + h - 6, bw, 2, 1, [1, 1, 1, 0.16 * a]);
+      p.roundedRect(x + 10, y + h - 6, fill, 2, 1, [t.caret[0], t.caret[1], t.caret[2], 0.85 * a]);
     }
   }
 
@@ -3462,6 +3521,8 @@ export class EditorSurface implements ScreenUiCompositor {
 
   dispose(): void {
     this.disposed = true;
+    this.pdfExporter?.terminate();
+    this.pdfExporter = null;
     this.unsubs.forEach((u) => u());
     this.unsubs = [];
     this.textInputUnsub?.();

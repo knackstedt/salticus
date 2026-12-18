@@ -102,7 +102,7 @@ export class RunCache {
   private lru = new Map<string, number>();
   private tick = 0;
 
-  constructor(readonly atlas: TextAtlas) {}
+  constructor(readonly atlas: TextAtlas | null) {}
 
   get ready(): boolean {
     return this.ft.available && this.shaper.ready;
@@ -371,8 +371,10 @@ export class RunCache {
     const size = Math.max(1, Math.round(sizePx));
     const ck = `c|${face}@${size}\x00${text}`;
     const hit = this.chunks.get(ck);
+    const atlas = this.atlas;
+    if (!atlas) return null;
     if (hit) {
-      if (hit.region && hit.region.generation !== this.atlas.generation) {
+      if (hit.region && hit.region.generation !== atlas.generation) {
         this.chunks.delete(ck);
       } else {
         this.touch(ck);
@@ -390,16 +392,16 @@ export class RunCache {
       this.touch(ck);
       return empty;
     }
-    let region = this.atlas.alloc(bmp.width, bmp.height);
+    let region = atlas.alloc(bmp.width, bmp.height);
     if (!region) {
-      this.atlas.reset();
-      region = this.atlas.alloc(bmp.width, bmp.height);
+      atlas.reset();
+      region = atlas.alloc(bmp.width, bmp.height);
       if (!region) {
         log.warn("run-cache", `chunk too large for atlas: ${bmp.width}x${bmp.height}`);
         return null;
       }
     }
-    this.atlas.upload(region, bmp.data);
+    atlas.upload(region, bmp.data);
     const chunk: ChunkBitmap = {
       region,
       w: raster.drawW,

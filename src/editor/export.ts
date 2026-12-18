@@ -49,6 +49,17 @@ export interface DocExportOptions {
   includeAssets?: boolean;
 }
 
+export type DocExportProgressPhase = "preparing" | "layout" | "fonts" | "rendering" | "embedding" | "compressing";
+
+export interface DocExportProgress {
+  phase: DocExportProgressPhase;
+  progress: number;
+  page?: number;
+  pages?: number;
+}
+
+export type DocExportProgressReporter = (progress: DocExportProgress) => void;
+
 export interface DocExportGeometry {
   pageW: number;
   pageH: number;
@@ -438,16 +449,20 @@ export function docPngBytes(doc: Doc, cache: RunCache, theme: EditorTheme,
 }
 
 export function docPdfBytes(doc: Doc, cache: RunCache, theme: EditorTheme,
-  title: string, opts?: DocExportOptions): Uint8Array {
+  title: string, opts?: DocExportOptions, report?: DocExportProgressReporter): Uint8Array {
+  report?.({ phase: "layout", progress: 0.04 });
   const scale = exportScale(opts);
   const geom = docExportGeometry(opts);
   const layout = layoutForExport(doc, cache, theme, geom);
   const slices = paginateDocLayout(layout,
     geom.pageH - geom.headerH - geom.pageBottom,
     geom.pageH - geom.pageTop - geom.pageBottom);
+  report?.({ phase: "rendering", progress: 0.12, page: 0, pages: slices.length });
   return pdfFromRgbaPageSource(slices.length,
     (i) => renderPdfPage(doc, layout, cache, theme, title, slices[i]!, scale, geom), {
     widthPt: geom.pdfW,
     heightPt: geom.pdfH,
+  }, (page, pages) => {
+    report?.({ phase: "rendering", progress: 0.12 + 0.8 * (page / pages), page, pages });
   });
 }

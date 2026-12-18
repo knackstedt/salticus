@@ -290,7 +290,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const device = ctx.getDevice();
     this.pass = new GpuTextPass(device, ctx.getFormat());
     this.cache = sharedCache ?? new RunCache(new TextAtlas(device, 2048));
-    this.atlas = this.cache.atlas;
+    this.atlas = this.cache.atlas!;
     // Images get their own (larger) atlas so photos don't evict glyph runs.
     const imgSize = Math.min(4096, device.limits?.maxTextureDimension2D ?? 4096);
     this.imgAtlas = new TextAtlas(device, imgSize);

@@ -146,7 +146,10 @@ engine's capped `dt`.
   in release builds (v0.1.0/v0.1.1 shipped broken).
 - `src/text/run-cache.ts` — `fallbackPieces()` splits text by which chain
   face covers it (harfbuzz `.notdef` detection, RTL-aware `missingRanges`);
-  `getChunk()` prefers CBDT color bitmaps when present. `FaceDef.data` is
+  `getChunk()` prefers CBDT color bitmaps when present. The atlas may be null
+  only for CPU/export instances, in which case GPU-atlas access is skipped and
+  callers must use `renderChunkPixels`; interactive editor/chrome surfaces
+  still require a real atlas. `FaceDef.data` is
   dropped at registration (harfbuzz copies into its WASM heap, ft_shim
   reads `path`); only faces with real color strikes retain bytes inside
   their `CbdtFont` (~50 MB of system Noto faces freed). Two shapers exist:
@@ -185,6 +188,16 @@ engine's capped `dt`.
   granular bitmap fallback only for emoji/unsupported or unsafe complex-script
   fragments. `src/editor/export.ts` remains the emergency raster PDF fallback;
   force it globally with `SALTICUS_RASTER_PDF=1`.
+- Document PDF generation runs in `src/editor/pdf-export-worker.ts` through
+  the per-editor `DocPdfExportClient` (`src/editor/pdf-export-client.ts`). The
+  worker owns a CPU-only `RunCache` (constructed with a null atlas), performs
+  vector generation plus any raster fallback off the UI thread, and posts
+  throttled phase/page progress. `src/editor/surface.ts` shows those events as
+  a sticky toast with a progress bar and replaces it with the completion or
+  failure toast. Transport/worker failure falls back to the prior main-thread
+  exporter rather than losing the export, except when the surface is already
+  being disposed. The worker is reused warm across exports and terminated with
+  the editor surface; `SALTICUS_RASTER_PDF=1` still forces raster.
 - Document context menus expose one direct `Export` row. It opens the
   editor's unified modal export dialog, whose footer carries the Copy and
   Save destinations. Options cover PNG/PDF format, A4/Letter,

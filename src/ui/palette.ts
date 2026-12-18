@@ -55,7 +55,7 @@ export class PaletteSurface implements ScreenUiCompositor {
     const device = ctx.getDevice();
     this.pass = new GpuTextPass(device, ctx.getFormat());
     this.cache = sharedCache ?? new RunCache(new TextAtlas(device, 2048));
-    this.atlas = this.cache.atlas;
+    this.atlas = this.cache.atlas!;
     this.installInput();
     this.refresh();
   }

@@ -33,7 +33,7 @@ function rgbDeflate(img: RgbaImage): Uint8Array {
 
 const pdfNum = (v: number) => Math.round(v * 100) / 100;
 
-function buildPdf(pageCount: number, imageAt: (index: number) => RgbaImage, pageSize?: PdfPageSize): Uint8Array {
+function buildPdf(pageCount: number, imageAt: (index: number) => RgbaImage, pageSize?: PdfPageSize, onPage?: (page: number, pages: number) => void): Uint8Array {
   if (pageCount <= 0) throw new Error("pdf export needs at least one image");
   const enc = new TextEncoder();
   const objects: { id: number; parts: Uint8Array[] }[] = [];
@@ -67,6 +67,7 @@ function buildPdf(pageCount: number, imageAt: (index: number) => RgbaImage, page
         parts: [enc.encode(`${contentId} 0 obj\n<< /Length ${enc.encode(stream).length} >>\nstream\n${stream}endstream\nendobj\n`)],
       },
     );
+    onPage?.(i + 1, pageCount);
   }
 
   objects.unshift(
@@ -108,8 +109,9 @@ export function pdfFromRgbaPages(images: RgbaImage[], pageSize?: PdfPageSize): U
 /** Callback-backed variant: rendering each page inside the PDF loop lets raw
  *  page bitmaps be garbage-collected after their compressed stream is built. */
 export function pdfFromRgbaPageSource(pageCount: number,
-  imageAt: (index: number) => RgbaImage, pageSize?: PdfPageSize): Uint8Array {
-  return buildPdf(pageCount, imageAt, pageSize);
+  imageAt: (index: number) => RgbaImage, pageSize?: PdfPageSize,
+  onPage?: (page: number, pages: number) => void): Uint8Array {
+  return buildPdf(pageCount, imageAt, pageSize, onPage);
 }
 
 /** Minimal single-page PDF embedding an RGBA image. */

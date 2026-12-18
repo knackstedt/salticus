@@ -27,6 +27,7 @@ import { wbBounds } from "../wb/svg";
 import {
   DOC_EXPORT_PAGE_W, DOC_EXPORT_PDF_W_PT,
   docExportGeometry, paginateDocLayout, type DocExportGeometry, type DocExportOptions, type DocPageSlice,
+  type DocExportProgressReporter,
 } from "./export";
 
 const TITLE_FACE = "inter:600:normal";
@@ -318,19 +319,22 @@ function emitLinkAnnotations(pdf: PdfContext, doc: Doc, layout: DocLayout,
  *  are re-read for embedding; RunCache intentionally does not retain their
  *  bytes after registration. */
 export async function docVectorPdfBytes(doc: Doc, cache: RunCache, theme: EditorTheme,
-  title: string, opts?: DocExportOptions): Promise<Uint8Array> {
+  title: string, opts?: DocExportOptions, report?: DocExportProgressReporter): Promise<Uint8Array> {
+  report?.({ phase: "layout", progress: 0.04 });
   const geom = docExportGeometry(opts);
   const layout = layoutForExport(doc, cache, theme, geom);
   const diagrams = resolveDiagrams(doc);
   const slices = paginateDocLayout(layout,
     geom.pageH - geom.headerH - geom.pageBottom,
     geom.pageH - geom.pageTop - geom.pageBottom);
+  report?.({ phase: "fonts", progress: 0.12, page: 0, pages: slices.length });
   const pdf = new PdfContext({ title: title || "Untitled", subject: "salticus document" });
   try {
     const keys = collectFaceKeys(doc, layout, cache, title, geom.includeTitle);
     pdf.fonts.register(await loadFaces(keys));
+    report?.({ phase: "rendering", progress: 0.2, page: 0, pages: slices.length });
 
-    slices.forEach((slice: DocPageSlice) => {
+    slices.forEach((slice: DocPageSlice, pageIndex: number) => {
       pdf.addPage(geom.pdfW, geom.pdfH);
       rect(pdf, 0, 0, geom.pageW, geom.pageH, theme.bg);
       if (slice.first && geom.includeTitle) drawTitle(pdf, cache, title, theme, geom.marginX);
@@ -342,8 +346,15 @@ export async function docVectorPdfBytes(doc: Doc, cache: RunCache, theme: Editor
         emitLinkAnnotations(pdf, doc, layout, geom.marginX, oy,
           { start: slice.start, end: slice.end });
       }
+      report?.({
+        phase: "rendering",
+        progress: 0.2 + 0.58 * ((pageIndex + 1) / slices.length),
+        page: pageIndex + 1,
+        pages: slices.length,
+      });
     });
 
+    report?.({ phase: "embedding", progress: 0.82, page: slices.length, pages: slices.length });
     const embeddedAssets: EmbeddedAssetManifestEntry[] = [];
     const embeddedDiagrams: EmbeddedDiagramManifestEntry[] = [];
     const seenAssets = new Set<string>();
@@ -380,6 +391,7 @@ export async function docVectorPdfBytes(doc: Doc, cache: RunCache, theme: Editor
       pdf.attachments.attach(documentSourceBytes(doc, embeddedDiagrams, embeddedAssets), "salticus-document.json",
         "application/vnd.salticus.document+json", "Source", "salticus document source");
     }
+    report?.({ phase: "compressing", progress: 0.92, page: slices.length, pages: slices.length });
     return await pdf.finish();
   } catch (err) {
     pdf.cleanup();
