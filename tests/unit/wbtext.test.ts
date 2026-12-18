@@ -216,7 +216,7 @@ describe("normalizeWbItem spans", () => {
         text: "ab", spans: [{ text: "a", st: { c: 1, m: true, h: 7 } }, { text: "b", st: { c: 26 } }],
       }],
     });
-    expect(wb.v).toBe(3);
+    expect(wb.v).toBe(4);
     expect(wb.items[0]!.spans).toEqual([
       S("a", { c: 6, m: true, h: 7 }),
       S("b", { c: 28 }),
