@@ -22,6 +22,13 @@
 - `bun draft dev --no-hmr` runs the entry directly without the dev shell.
 - HMR restarts can crash the Bun host; a clean restart is the reliable
   recovery.
+- html-ui chrome (sidebar/topbar/ctxmenu) rasters through the Blitz OSR
+  cdylib. `OsrDoc.create failed` at boot + blank chrome = the staged
+  `libdowndraft_blitz_osr.so` predates the JS FFI spec (probe order prefers
+  the crate's `dist/linux-x64/` over `target/release/`). Fix: rebuild+restage
+  in the engine repo with `node scripts/build-native.mjs --pkg=downdraft-blitz-osr`
+  (diagnose with `node scripts/check-native-symbols.mjs`). Same recipe applies
+  to any engine cdylib when an FFI commit lands without a native rebuild.
 
 ## Verification
 
