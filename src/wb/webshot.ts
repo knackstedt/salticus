@@ -62,17 +62,38 @@ async function captureNow(url: string, cssW: number, cssH: number): Promise<Webs
   }
   if (!ok) return null;
   try {
-    // Wait for document readiness. eval() round-trips through the page's
-    // main world — interactive is enough (complete waits on every subresource).
+    // Readiness: the native load event (is_loading → false) is the primary
+    // signal — it doesn't depend on the page's JS thread answering evals.
+    // Redirect chains (google.com → www./consent.) re-enter loading, so the
+    // LAST load event is the one that counts; eval polling is a fallback
+    // only, and every eval is timeout-wrapped — an unanswered eval must
+    // never hang the capture (CEF drops evals on navigation-crazy pages).
+    let loaded = false;
+    const unmsg = b.onMessage(id, (payload) => {
+      if ((payload as { __load?: unknown })?.__load) loaded = true;
+    });
+    const evalWithTimeout = async (js: string, ms: number): Promise<unknown> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          b.eval(id, js),
+          new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error("eval timeout")), ms); timer.unref?.(); }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
     const deadline = t0 + 9000;
     let ready = false;
     while (performance.now() < deadline) {
+      if (loaded) { ready = true; break; }
       try {
-        const rs = await b.eval(id, "document.readyState");
+        const rs = await evalWithTimeout("document.readyState", 1200);
         if (rs === "complete" || rs === "interactive") { ready = true; break; }
-      } catch { /* page context not up yet */ }
+      } catch { /* page context not up yet / eval unanswered */ }
       await sleep(140);
     }
+    unmsg();
     if (!ready) log.warn("webshot", `readiness timeout for ${url}`);
     // Settle: fonts/images/first paint. Cheap insurance for a static shot.
     await sleep(650);
