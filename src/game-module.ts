@@ -100,6 +100,24 @@ export const gameModule: AppModule = {
       name: "salticus-webui",
       build(ui) { webUiCtx = ui; },
     });
+    // Engine ≤0.13.4 registered the webui compositor without takeDirty();
+    // AppRenderer treats a missing damage signal as always-dirty, which keeps
+    // the whole app rendering at display rate even when no browser panel is
+    // mounted. Newer engines report granular damage themselves — only fill
+    // the missing signal, never replace it.
+    const registerWebUi = webuiMod.register.bind(webuiMod);
+    webuiMod.register = (mctx) => {
+      const registerCompositor = mctx.registerUiCompositor;
+      registerWebUi({
+        ...mctx,
+        registerUiCompositor: registerCompositor
+          ? (c) => {
+            if (!c.takeDirty) c.takeDirty = () => c.hasContent();
+            return registerCompositor(c);
+          }
+          : undefined,
+      });
+    };
     renderer.useRendererModule(webuiMod);
 
     // Custom GPU surfaces — drawn beneath the chrome panels. All views share

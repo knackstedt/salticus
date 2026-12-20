@@ -184,6 +184,15 @@ never sleeps — exponential lerps must snap to their target or they report
 "animating" forever. `tick`/`update` clocks use wall-clock deltas, not the
 engine's capped `dt`.
 
+Engine ≤0.13.4's webui compositor omitted `takeDirty()`, which AppRenderer
+treats as always-dirty and therefore pins the whole app at display rate even
+with no browser panel mounted. `src/game-module.ts` carries a compatibility
+shim that only fills the missing signal; upstream engines with granular
+webui damage reporting are left untouched. If the loop is hot while idle,
+inspect `__ddDamageStats` over MCP — `skipped`/`idleTicks` should advance
+and `rendered` should only move on input, blink, animation, or the safety
+mark.
+
 ## Text pipeline map
 
 - `src/text/fonts.ts` — bundled faces + `FALLBACK_FACES` ordered chain
