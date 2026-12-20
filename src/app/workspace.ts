@@ -203,6 +203,7 @@ export function savePageContent(id: string, content: PageContent): void {
     const s = store.getState();
     const p = s.pages[id];
     if (p) store.setState({ pages: { ...s.pages, [id]: { ...p, updatedAt: Date.now() } } });
+    emitPageSaved(id);
   } catch (e) {
     log.warn("workspace", `page ${id} save failed: ${e}`);
     store.setState({ saveIndicator: "error" });
@@ -214,6 +215,22 @@ export function deletePageFile(id: string): void {
   try {
     if (existsSync(pagePath(id))) unlinkSync(pagePath(id));
   } catch { /* best-effort */ }
+}
+
+// ── Save/change events (plugin extraction pipelines subscribe here) ────────
+
+const saveListeners = new Set<(pageId: string) => void>();
+
+/** Fires after a page's content file is persisted. */
+export function onPageSaved(cb: (pageId: string) => void): () => void {
+  saveListeners.add(cb);
+  return () => saveListeners.delete(cb);
+}
+
+function emitPageSaved(id: string): void {
+  saveListeners.forEach((cb) => {
+    try { cb(id); } catch (e) { log.warn("workspace", `save listener failed: ${e}`); }
+  });
 }
 
 function flushMeta(): void {

@@ -17,6 +17,7 @@ import { TextAtlas } from "./text/atlas";
 import { loadFaces } from "./text/fonts";
 import { initWorkspace, installAutosave, flushNow } from "./app/workspace";
 import { installBuiltinDocTypes } from "./app/doctypes";
+import { pluginHost } from "./plugins/core/host";
 import { installPageController } from "./app/page-controller";
 import { FrameGovernor } from "./app/frame-governor";
 import { clipboardGetRich, clipboardSet } from "./app/clipboard";
@@ -74,6 +75,11 @@ export const gameModule: AppModule = {
       log.warn("game", `workspace init failed: ${e}`);
     }
     const unsubAutosave = installAutosave();
+
+    // Plugin host — discovery + activation is async but plugins self-integrate
+    // through the registry, so boot doesn't block on it. Failures quarantine
+    // per-plugin rather than breaking startup.
+    void pluginHost.start({ dev: ctx.isDev }).catch((e) => log.warn("game", `plugin host start failed: ${e}`));
 
     const mod = createHtmlUi({
       name: "salticus-ui",
@@ -177,6 +183,7 @@ export const gameModule: AppModule = {
       },
       dispose() {
         store.setState({ running: false });
+        void pluginHost.shutdown();
       },
     };
   },
