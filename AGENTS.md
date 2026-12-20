@@ -72,21 +72,16 @@
   world→screen (buffer px) every render in `syncLiveWeb`; culled panels
   park at (-4000,-4000). MCP hooks: `wb_insert_web`, `wb_web_control`
   (activate/deactivate/refresh/state).
-- **webui backend staging (this machine)**: the npm package ships the
-  Rust source but the cdylib comes from the engine repo build. Staged:
-  `packages/platform-native/native/linux-x64/libdowndraft_webui_cef.so` +
-  `downdraft_cef_helper` (copied from `~/Pivot/source/apophis/downdraft-
-  engine/target/release`) plus symlinks `cef` + `libcef.so`/`icudtl.dat`/
-  `libvk_swiftshader.so`/`libvulkan.so.1` → the vendored CEF tree
-  (`libraries/webui/vendor/cef/154.0.34/cef_linux_x86_64`). The same
-  symlinks+helper were added to the bun cache package
-  `~/.bun/install/cache/@downdraft/native-linux-x64@0.12.0@@@1/lib/`
-  because `resolveNativeLibrary` currently probes there first — after a
-  version bump re-stage or fix upstream packaging (the artifacts tarball
-  `downdraft-webui-cef/` already carries the correct payload). RUNPATH is
-  `$ORIGIN`, so libcef.so must sit next to the cdylib. Without this
-  staging, embeds degrade gracefully: capture/live report "unavailable"
-  toasts and static placeholders render.
+- **webui backend packaging**: salticus depends on `@downdraft/webui-cef`,
+  whose Linux optional package carries `libdowndraft_webui_cef.so`,
+  `downdraft_cef_helper`, `libcef.so`, and the Chromium resources under
+  `node_modules/@downdraft/native-webui-cef-linux-x64/lib/` (or the arm64
+  equivalent). A normal `bun install` is sufficient — do not copy cdylibs or
+  symlink the engine repo's vendored CEF tree into `node_modules` anymore.
+  `DD_WEBUI_CEF_DIR`/`DD_WEBUI_CEF_LIB` are only for deliberately testing a
+  custom engine checkout. Without the optional package, embeds degrade
+  gracefully: capture/live report "unavailable" toasts and static placeholders
+  render.
 - Content format is v4; frames/webs export in both SVG (`src/wb/svg.ts`)
   and vector PDF (`src/wb/pdf.ts`) — snapshots embed as images,
   placeholders carry the URL.
