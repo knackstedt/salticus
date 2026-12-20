@@ -16,14 +16,36 @@ import { createLogger } from "@downdraft/engine/util/logger";
 import { newId, store, type PageMeta } from "./store";
 import { type Doc } from "../editor/model";
 import { demoDoc } from "./demo-doc";
+import { extractTextForType } from "./doctypes";
 
 const log = createLogger();
 
+/** Page content envelope. v2 (`{v:2,type,data}`) is the canonical write
+ *  format — the payload shape is owned by the document-type registry, so
+ *  plugin types round-trip opaque data. v1 files (`{type,doc|board|wb}`)
+ *  are normalized to v2 in memory on load and rewritten as v2 on the next
+ *  save (lazy migration). The legacy fields remain on the type for read
+ *  compat during the transition — consumers must use `.data`. */
 export interface PageContent {
+  v?: number;
   type: string;
+  data?: unknown;
+  /** @deprecated v1 read compat only — use data */
   doc?: Doc;
+  /** @deprecated v1 read compat only — use data */
   board?: unknown;
+  /** @deprecated v1 read compat only — use data */
   wb?: unknown;
+}
+
+/** Normalize any on-disk content shape to the in-memory v2 envelope. */
+export function normalizeContent(raw: PageContent): PageContent {
+  if (raw.v === 2) return raw;
+  const data = raw.type === "doc" ? raw.doc
+    : raw.type === "board" ? raw.board
+    : raw.type === "whiteboard" ? raw.wb
+    : (raw.data ?? raw.doc ?? raw.board ?? raw.wb);
+  return { v: 2, type: raw.type, data };
 }
 
 let wsDir = "";
@@ -107,7 +129,7 @@ export function initWorkspace(): void {
     };
     pages[id] = meta0;
     rootOrder.push(id);
-    savePageContent(id, { type: "doc", doc: demoDoc() });
+    savePageContent(id, { v: 2, type: "doc", data: demoDoc() });
   }
 
   const openTabs = (meta.openTabs ?? []).filter((t) => pages[t] && !pages[t]!.deleted);
@@ -123,7 +145,8 @@ export function initWorkspace(): void {
 export function loadPageContent(id: string): PageContent | null {
   try {
     if (!existsSync(pagePath(id))) return null;
-    const c = JSON.parse(readFileSync(pagePath(id), "utf8")) as PageContent;
+    const raw = JSON.parse(readFileSync(pagePath(id), "utf8")) as PageContent;
+    const c = normalizeContent(raw);
     sanitizeDoc(c);
     return c;
   } catch (e) {
@@ -138,7 +161,8 @@ export function loadPageContent(id: string): PageContent | null {
 // Also drop span colors that just re-state a theme's text color — those
 // were baked at insert time and break theme switching.
 function sanitizeDoc(c: PageContent): void {
-  if (c.type !== "doc" || !c.doc?.blocks) return;
+  const doc = c.data as Doc | undefined;
+  if (c.type !== "doc" || !doc?.blocks) return;
   const themeTexts = [
     [0.82, 0.84, 0.90, 1], // darkTheme().text (pre-grayscale)
     [0.16, 0.17, 0.21, 1], // lightTheme().text (pre-grayscale)
@@ -148,7 +172,7 @@ function sanitizeDoc(c: PageContent): void {
     [0.18, 0.18, 0.18, 1], // lightTheme().text
     [0.25, 0.25, 0.25, 1], // lightTheme().codeText
   ];
-  for (const b of c.doc.blocks) {
+  for (const b of doc.blocks) {
     const map = b.kind === "codeblock" ? "\n" : "";
     for (const sp of b.spans) {
       if (sp.text.includes("\r")) sp.text = sp.text.replace(/\r\n?/g, map).replace(/\r/g, map);
@@ -172,8 +196,10 @@ function sanitizeDoc(c: PageContent): void {
 export function savePageContent(id: string, content: PageContent): void {
   try {
     mkdirSync(join(workspaceDir(), "pages"), { recursive: true });
-    atomicWrite(pagePath(id), JSON.stringify(content, null, 1));
-    searchTextCache.set(id, contentText(content));
+    // Canonical v2 write — legacy v1 fields never reach disk.
+    const v2 = normalizeContent(content);
+    atomicWrite(pagePath(id), JSON.stringify({ v: 2, type: v2.type, data: v2.data ?? null }, null, 1));
+    searchTextCache.set(id, contentText(v2));
     const s = store.getState();
     const p = s.pages[id];
     if (p) store.setState({ pages: { ...s.pages, [id]: { ...p, updatedAt: Date.now() } } });
@@ -235,26 +261,10 @@ export interface PageHit {
   snippet: string | null;
 }
 
-function docText(doc: Doc | undefined): string {
-  if (!doc) return "";
-  return doc.blocks.map((b) => b.spans.map((s) => s.text).join("")).join("\n");
-}
-
+/** Extraction delegates to the document-type registry — plugin types index
+ *  through their own extractText. */
 function contentText(c: PageContent): string {
-  let out = docText(c.doc);
-  const board = c.board as { columns?: { title: string; cards?: { title: string; desc?: string }[] }[] } | undefined;
-  if (board?.columns) {
-    for (const col of board.columns) {
-      out += "\n" + col.title;
-      for (const card of col.cards ?? []) out += "\n" + card.title + "\n" + (card.desc ?? "");
-    }
-  }
-  const wb = c.wb as { items?: { text?: string; boundText?: string }[] } | undefined;
-  if (wb?.items) for (const it of wb.items) {
-    if (it.text) out += "\n" + it.text;
-    if (it.boundText) out += "\n" + it.boundText;
-  }
-  return out;
+  return extractTextForType(c.type, c.data);
 }
 
 /** Search page titles + content text. Non-deleted pages only.

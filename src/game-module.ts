@@ -16,6 +16,7 @@ import { RunCache } from "./text/run-cache";
 import { TextAtlas } from "./text/atlas";
 import { loadFaces } from "./text/fonts";
 import { initWorkspace, installAutosave, flushNow } from "./app/workspace";
+import { installBuiltinDocTypes } from "./app/doctypes";
 import { installPageController } from "./app/page-controller";
 import { FrameGovernor } from "./app/frame-governor";
 import { clipboardGetRich, clipboardSet } from "./app/clipboard";
@@ -63,6 +64,9 @@ export const gameModule: AppModule = {
     const renderer = ctx.renderer as AppRenderer;
     renderer.setViewportCount(0);
 
+    // Document-type registry must exist before workspace load (search-text
+    // extraction) and shell markup (new-page buttons).
+    installBuiltinDocTypes();
     // Workspace metadata must be loaded before the shell builds its lists.
     try {
       initWorkspace();

@@ -77,7 +77,7 @@ function resolveDiagrams(doc: Doc): ResolvedDiagram[] {
     let wb: WbContent | null = block.diagram?.snapshot ?? null;
     if (!wb && block.diagram?.pageId) {
       const content = loadPageContent(block.diagram.pageId);
-      if (content?.type === "whiteboard" && content.wb) wb = normalizeWbContent(content.wb);
+      if (content?.type === "whiteboard" && content.data) wb = normalizeWbContent(content.data as WbContent);
     }
     out.push({ block: index, id: block.diagram?.pageId ?? block.id, wb, view: block.diagram?.view });
   });

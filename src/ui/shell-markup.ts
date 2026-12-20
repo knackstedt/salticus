@@ -5,6 +5,7 @@
 // ============================================================================
 
 import { type AppState, type PageMeta } from "../app/store";
+import { creatableDocTypes } from "../app/doctypes";
 import { FtRasterizer } from "../text/ft";
 import { icon } from "./icons";
 
@@ -221,9 +222,7 @@ export function sidebarMarkup(s: AppState): string {
     : s.sidebarView === "settings" ? settingsView(s)
     : `${favHtml}
       <div class="sc-section sc-row"><span class="sc-grow">PAGES</span>
-        <span class="sc-btn" data-action="new-page" data-type="doc" title="New doc" style="padding:1px 4px">${icon("doc", 12)}</span>
-        <span class="sc-btn" data-action="new-page" data-type="board" title="New board" style="padding:1px 4px">${icon("board", 12)}</span>
-        <span class="sc-btn" data-action="new-page" data-type="whiteboard" title="New canvas" style="padding:1px 4px">${icon("canvas", 12)}</span>
+        ${creatableDocTypes().map((t) => `<span class="sc-btn" data-action="new-page" data-type="${esc(t.type)}" title="New ${esc(t.displayName.toLowerCase())}" style="padding:1px 4px">${icon(t.icon, 12)}</span>`).join("")}
       </div>
       <div class="sc-col" data-nav-scroll="1" style="gap:1px;padding:0 6px;flex:1;min-height:0;overflow-y:auto">
         ${pagesHtml}

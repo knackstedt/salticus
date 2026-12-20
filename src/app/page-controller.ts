@@ -5,6 +5,11 @@
 // active page's. Switching pages saves the outgoing content and loads the
 // incoming one by page type. Edits mark the page dirty and a debounced
 // writer flushes to pages/<id>.json.
+//
+// Routing goes through the document-type registry: built-in types map to
+// the singleton GPU surfaces; plugin types (surfaceKind "panel"/"custom")
+// are handled by the plugin panel host — until then they show no surface,
+// and their content is never overwritten by a surface save.
 // ============================================================================
 
 import { createLogger } from "@downdraft/engine/util/logger";
@@ -12,12 +17,13 @@ import { store } from "./store";
 import { pinTab } from "./actions";
 import { loadPageContent, savePageContent } from "./workspace";
 import { requestThumb } from "./thumbnails";
+import { getDocType, emptyContentForType } from "./doctypes";
 import type { EditorSurface } from "../editor/surface";
 import type { KanbanSurface } from "../board/surface";
 import type { WhiteboardSurface } from "../wb/surface";
-import { newBlockId, type Doc } from "../editor/model";
-import { demoBoard, type BoardContent } from "../board/model";
-import { demoWhiteboard, type WbContent } from "../wb/model";
+import { type Doc } from "../editor/model";
+import type { BoardContent } from "../board/model";
+import type { WbContent } from "../wb/model";
 
 const log = createLogger();
 const SAVE_MS = 700;
@@ -41,17 +47,24 @@ export function installPageController(views: ViewSurfaces): () => void {
     const s = store.getState();
     const p = s.pages[currentId];
     if (p?.type === "board" && pendingBoard) {
-      savePageContent(currentId, { type: "board", board: pendingBoard });
+      savePageContent(currentId, { v: 2, type: "board", data: pendingBoard });
       pendingBoard = null;
       store.setState({ saveIndicator: "saved" });
     } else if (p?.type === "whiteboard" && pendingWb) {
-      savePageContent(currentId, { type: "whiteboard", wb: pendingWb });
+      savePageContent(currentId, { v: 2, type: "whiteboard", data: pendingWb });
       pendingWb = null;
       store.setState({ saveIndicator: "saved" });
-    } else if (pendingDoc) {
-      savePageContent(currentId, { type: "doc", doc: pendingDoc });
+    } else if (p?.type === "doc" && pendingDoc) {
+      savePageContent(currentId, { v: 2, type: "doc", data: pendingDoc });
       pendingDoc = null;
       store.setState({ saveIndicator: "saved" });
+    } else {
+      // Unknown/plugin type or nothing pending — never clobber content we
+      // don't own.
+      pendingDoc = null;
+      pendingBoard = null;
+      pendingWb = null;
+      return;
     }
     requestThumb(currentId, 150);
   };
@@ -90,40 +103,48 @@ export function installPageController(views: ViewSurfaces): () => void {
   const routeViews = () => {
     const s = store.getState();
     const p = s.activePageId ? s.pages[s.activePageId] : null;
-    views.editor.setActive(!p || p.type === "doc");
-    views.kanban.setActive(p?.type === "board");
-    views.whiteboard.setActive(p?.type === "whiteboard");
+    const kind = p ? (getDocType(p.type)?.surfaceKind ?? "none") : "editor";
+    views.editor.setActive(!p || kind === "editor");
+    views.kanban.setActive(kind === "kanban");
+    views.whiteboard.setActive(kind === "whiteboard");
   };
 
   const loadInto = (id: string | null) => {
     const s = store.getState();
     const p = id ? s.pages[id] : null;
     if (!p) {
-      views.editor.setDoc({ blocks: [{ id: newBlockId(), kind: "paragraph", spans: [] }] });
+      views.editor.setDoc(emptyContentForType("doc") as Doc);
       views.editor.setActive(true);
       views.kanban.setActive(false);
       views.whiteboard.setActive(false);
       return;
     }
     const c = loadPageContent(id!);
-    if (p.type === "board") {
-      const board = (c?.board as BoardContent | undefined) ?? demoBoard();
+    const def = getDocType(p.type);
+    const kind = def?.surfaceKind ?? "none";
+    if (kind === "kanban") {
+      const board = (c?.data as BoardContent | undefined) ?? emptyContentForType("board") as BoardContent;
       views.kanban.setBoard(board);
       if (!c) scheduleBoardSave();
-    } else if (p.type === "whiteboard") {
-      const wb = (c?.wb as WbContent | undefined) ?? demoWhiteboard();
+    } else if (kind === "whiteboard") {
+      const wb = (c?.data as WbContent | undefined) ?? emptyContentForType("whiteboard") as WbContent;
       views.whiteboard.setContent(wb);
       if (!c) scheduleWbSave();
-    } else {
-      if (c?.type === "doc" && c.doc?.blocks?.length) {
-        views.editor.setDoc(c.doc);
+    } else if (kind === "editor") {
+      const doc = c?.data as Doc | undefined;
+      if (doc?.blocks?.length) {
+        views.editor.setDoc(doc);
       } else {
-        views.editor.setDoc({ blocks: [{ id: newBlockId(), kind: "paragraph", spans: [] }] });
+        views.editor.setDoc(emptyContentForType("doc") as Doc);
       }
+    } else {
+      // Plugin/unknown type — no built-in surface owns it. Content stays
+      // untouched on disk; the plugin panel host takes over when present.
+      log.info("page-controller", `page ${id} type "${p.type}" has no built-in surface (kind=${kind})`);
     }
     routeViews();
     // Docs grab focus on open — typing should work without a click first.
-    if (!p || p.type === "doc") views.editor.focusEnd();
+    if (!p || kind === "editor") views.editor.focusEnd();
     // Snapshot the freshly rendered page for its sidebar thumbnail.
     requestThumb(id, 1200);
   };

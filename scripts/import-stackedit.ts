@@ -490,7 +490,7 @@ async function main(): Promise<void> {
     let meta: PageMetaOut;
     if (it.kind === "directory") {
       meta = mkMeta(it.title, "doc", it);
-      contents.set(meta.id, { type: "doc", doc: emptyDoc() });
+      contents.set(meta.id, { v: 2, type: "doc", data: emptyDoc() });
       dirIds.set(it.rel.join("/"), meta.id);
       stats.dirs++;
     } else if (it.kind === "canvas") {
@@ -503,17 +503,17 @@ async function main(): Promise<void> {
         wb = { v: 2, items: [], cam: { x: 0, y: 0, zoom: 1 } };
       }
       stats.images += wb.items.filter(i => i.kind === "image").length;
-      contents.set(meta.id, { type: "whiteboard", wb });
+      contents.set(meta.id, { v: 2, type: "whiteboard", data: wb });
       stats.boards++;
     } else {
       meta = mkMeta(it.title, "doc", it);
       try {
         const doc = it.kind === "code" ? codeToDoc(it.file) : mdToDoc(readFileSync(it.file, "utf8"));
-        contents.set(meta.id, { type: "doc", doc });
+        contents.set(meta.id, { v: 2, type: "doc", data: doc });
         if (it.kind === "code") stats.codes++; else stats.docs++;
       } catch (e) {
         console.warn(`doc failed ${it.rel.join("/")}: ${e}`);
-        contents.set(meta.id, { type: "doc", doc: emptyDoc() });
+        contents.set(meta.id, { v: 2, type: "doc", data: emptyDoc() });
         stats.skipped++;
       }
     }

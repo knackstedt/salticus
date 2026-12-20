@@ -75,7 +75,9 @@ function pageCss(t: ThemeTokens, fontFaces: string): string {
 }
 
 function pageType(v: string | undefined): PageType {
-  return v === "board" || v === "whiteboard" ? v : "doc";
+  // Page types are open strings — the registry owns validation; unknown
+  // types fall back to "doc" at seed time (emptyContentForType null-safe).
+  return v || "doc";
 }
 
 export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {

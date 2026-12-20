@@ -5,7 +5,13 @@ import { createStore } from "zustand/vanilla";
 // is not installed; vanilla is the engine-endorsed path).
 // ============================================================================
 
-export type PageType = "doc" | "board" | "whiteboard";
+/** Page type ids are open strings since the document-type registry:
+ *  built-ins are "doc"|"board"|"whiteboard", plugin types are namespaced
+ *  ("<pluginId>:<type>"). The alias documents intent, not a closed union. */
+export type PageType = string;
+
+/** Built-in sidebar views. Plugin nav sections use "plugin:<pluginId>:<sectionId>". */
+export type SidebarView = string;
 
 export interface PageMeta {
   id: string;
@@ -76,8 +82,9 @@ export interface AppState {
   /** Bumped when a page thumbnail file is (re)captured — nudges chrome to
    *  re-render so `<img>` picks up fresh bytes. */
   thumbVersion: number;
-  /** Which pane the sidebar shows: the page tree, trash, or settings. */
-  sidebarView: "pages" | "trash" | "settings";
+  /** Which pane the sidebar shows: the page tree, trash, settings, or a
+   *  plugin nav section ("plugin:<pluginId>:<sectionId>"). */
+  sidebarView: SidebarView;
   /** Page being renamed inline in the sidebar (context-menu "Rename"). */
   renamingId: string | null;
   /** Live draft of the sidebar rename input — kept out of the chrome
@@ -126,7 +133,7 @@ export const store = createStore<AppState>(() => ({
 }));
 
 export function pageIcon(type: PageType): string {
-  return type === "doc" ? "📄" : type === "board" ? "📋" : "🎨";
+  return type === "doc" ? "📄" : type === "board" ? "📋" : type === "whiteboard" ? "🎨" : "🧩";
 }
 
 export function bumpDoc() {

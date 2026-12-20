@@ -84,7 +84,7 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
           type: "object",
           properties: {
             title: { type: "string" },
-            type: { type: "string", enum: ["doc", "board", "whiteboard"] },
+            type: { type: "string", description: "doc|board|whiteboard or a plugin type (<plugin>:<type>)" },
             parentId: { type: "string" },
             open: { type: "boolean" },
           },
@@ -93,7 +93,7 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
       handler: (p) => {
         const page = createPage({
           title: p.title as string | undefined,
-          type: p.type as "doc" | "board" | "whiteboard" | undefined,
+          type: p.type as string | undefined,
           parentId: (p.parentId as string | undefined) ?? null,
           open: p.open as boolean | undefined,
         });

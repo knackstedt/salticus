@@ -4,11 +4,9 @@
 // ============================================================================
 
 import { newId, pageIcon, store, type PageMeta, type PageType } from "./store";
-import { newBlockId } from "../editor/model";
 import { savePageContent, deletePageFile, loadPageContent } from "./workspace";
 import { deleteThumbFile } from "./thumbnails";
-import { newColumn, type BoardContent } from "../board/model";
-import { emptyWhiteboard, type WbContent } from "../wb/model";
+import { emptyContentForType } from "./doctypes";
 
 export function createPage(opts: { title?: string; type?: PageType; parentId?: string | null; open?: boolean } = {}): PageMeta {
   const s = store.getState();
@@ -40,16 +38,9 @@ export function createPage(opts: { title?: string; type?: PageType; parentId?: s
   }
   // Seed the content file BEFORE setState — the page controller's subscriber
   // reacts to activePageId immediately and must find the seeded file.
-  const board: BoardContent | undefined = meta.type === "board"
-    ? { columns: [newColumn("To Do", 0), newColumn("In Progress", 1), newColumn("Done", 3)] }
-    : undefined;
-  const wb: WbContent | undefined = meta.type === "whiteboard" ? emptyWhiteboard() : undefined;
-  savePageContent(id, {
-    type: meta.type,
-    doc: meta.type === "doc" ? { blocks: [{ id: newBlockId(), kind: "paragraph", spans: [] }] } : undefined,
-    board,
-    wb,
-  });
+  // Empty content comes from the document-type registry so plugin types
+  // seed through their own definition.
+  savePageContent(id, { v: 2, type: meta.type, data: emptyContentForType(meta.type) });
   store.setState(patch);
   return meta;
 }
