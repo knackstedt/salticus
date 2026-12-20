@@ -26,17 +26,17 @@
     "test": "npm test"
   },
   "dependencies": {
-    "@downdraft/devtools": "^0.15.0",
-    "@downdraft/engine": "^0.15.0",
-    "@downdraft/native-linux-x64": "^0.15.0",
-    "@downdraft/platform-native": "^0.15.0",
-    "@downdraft/webui-cef": "^0.15.0",
+    "@downdraft/devtools": "^0.15.1",
+    "@downdraft/engine": "^0.15.1",
+    "@downdraft/native-linux-x64": "^0.15.1",
+    "@downdraft/platform-native": "^0.15.1",
+    "@downdraft/webui-cef": "^0.15.1",
     "harfbuzzjs": "^1.6.3",
     "pdfkit": "0.20.2",
     "zustand": "^5.0.15"
   },
   "devDependencies": {
-    "@downdraft/cli": "^0.15.0",
+    "@downdraft/cli": "^0.15.1",
     "@types/bun": "^1.4.4",
     "@types/node": "^22.10.0",
     "@types/pdfkit": "0.17.7",
