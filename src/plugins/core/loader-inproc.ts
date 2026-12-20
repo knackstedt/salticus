@@ -22,7 +22,7 @@ export async function loadInprocPlugin(
   entryUrl: string,
   api: SalticusPluginAPI,
 ): Promise<InprocLoadResult> {
-  const mod = await import(entryUrl);
+  const mod = await import(/* @vite-ignore */ entryUrl);
   const activate = mod.default ?? mod.activate;
   if (typeof activate !== "function") {
     throw new Error(`plugin "${manifest.id}" entry has no default-exported activate(api)`);
