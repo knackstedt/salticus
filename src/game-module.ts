@@ -3,11 +3,11 @@ import type { AppModule } from "@downdraft/engine/app/main";
 import type { RendererModule } from "@downdraft/engine/module/renderer-module";
 import { createHtmlUi } from "@downdraft/engine/modules/html-ui";
 import { createWebUi, type WebUiContext } from "@downdraft/engine/modules/webui";
-import { createAppMcp } from "@downdraft/engine/app/main";
 import { createLogger } from "@downdraft/engine/util/logger";
 import { mountShell } from "./ui/shell";
 import { store } from "./app/store";
 import { gameMcpTools } from "./mcp/tools";
+import { installSalticusMcp } from "./mcp/server";
 import { EditorSurface, darkTheme, lightTheme } from "./editor/surface";
 import { KanbanSurface } from "./board/surface";
 import { WhiteboardSurface } from "./wb/surface";
@@ -190,24 +190,27 @@ export const gameModule: AppModule = {
 
   mcp: (ctx) => {
     const renderer = ctx.renderer as AppRenderer;
-    createAppMcp({
-      appId: "downdraft-salticus",
-      surface: ctx.surface,
-      isRunning: () => renderer.isRunning?.() ?? true,
-      renderOnce: () => renderer.renderOnce?.(),
-      pauseRendering: () => governor ? governor.suspend() : renderer.stop(),
-      resumeRendering: () => governor ? governor.resume() : renderer.start(),
-      getWorldState: () => store.getState().worldState?.() ?? null,
-      getUiState: () => store.getState().uiState?.() ?? null,
-      setTestState: (params) => store.getState().setTestState?.(params),
-      conditionVars: {
-        app: () => store.getState(),
+    installSalticusMcp({
+      ctx,
+      renderer,
+      automationOpts: {
+        surface: ctx.surface,
+        isRunning: () => renderer.isRunning?.() ?? true,
+        renderOnce: () => renderer.renderOnce?.(),
+        pauseRendering: () => governor ? governor.suspend() : renderer.stop(),
+        resumeRendering: () => governor ? governor.resume() : renderer.start(),
+        getWorldState: () => store.getState().worldState?.() ?? null,
+        getUiState: () => store.getState().uiState?.() ?? null,
+        setTestState: (params) => store.getState().setTestState?.(params),
+        conditionVars: {
+          app: () => store.getState(),
+        },
+        clipboard: {
+          read: () => clipboardGetRich(),
+          write: (text) => clipboardSet(text),
+        },
       },
-      clipboard: {
-        read: () => clipboardGetRich(),
-        write: (text) => clipboardSet(text),
-      },
-      tools: gameMcpTools(ctx),
+      appTools: gameMcpTools(ctx),
     });
   },
 

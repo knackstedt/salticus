@@ -32,7 +32,22 @@ export const ICONS: Record<string, string> = {
   grid: S(`<rect x="2" y="2" width="12" height="12" rx="1"/><path d="M2 6h12M2 10h12M6 2v12M10 2v12"/>`),
   check: S(`<path d="M2.5 8.5l3.5 3.5 7.5-8"/>`),
   edit: S(`<path d="M9.8 3.2l3 3L6 13H3v-3z"/><path d="M8.5 4.5l3 3"/>`),
+  music: S(`<path d="M6 12.5V4l7-1.5V11"/><circle cx="4" cy="12.5" r="2"/><circle cx="11" cy="11" r="2"/>`),
+  box: S(`<path d="M2.5 5.5L8 2.5l5.5 3v5L8 13.5l-5.5-3z"/><path d="M2.5 5.5L8 8.5l5.5-3M8 8.5v5"/>`),
+  download: S(`<path d="M8 2.5v8M5 7.5l3 3 3-3"/><path d="M2.5 11v2.5h11V11"/>`),
+  play: S(`<path d="M5 3.5l8 4.5-8 4.5z"/>`),
+  folder: S(`<path d="M2 4.5h4l1.5 2H14v7H2z"/>`),
+  puzzle: S(`<path d="M6 2.5h4v2.5a1.5 1.5 0 1 0 3 0V2.5h1v11h-2.5a1.5 1.5 0 1 1 0-3H14"/><path d="M6 2.5v11H2.5v-3a1.5 1.5 0 1 1 0-3V2.5z"/>`),
+  server: S(`<rect x="2.5" y="2.5" width="11" height="4.5" rx="1"/><rect x="2.5" y="9" width="11" height="4.5" rx="1"/><path d="M5 4.75h.5M5 11.25h.5"/>`),
+  external: S(`<path d="M6.5 3.5h-3v9h9v-3"/><path d="M9.5 3.5h3v3"/><path d="M12.5 3.5L7 9"/>`),
+  robot: S(`<rect x="3" y="5" width="10" height="8" rx="1.5"/><path d="M8 2.5V5M5.5 8.5h.8M9.7 8.5h.8M5.5 11h5"/><path d="M2 7.5v3M14 7.5v3"/>`),
+  refresh: S(`<path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v2.5H11"/>`),
 };
+
+/** Plugin-registered icons join the builtin set (inline SVG strings). */
+export function registerPluginIcon(name: string, svg: string): void {
+  ICONS[name] = svg;
+}
 
 export function icon(name: string, size = 15, cls = ""): string {
   const clsAttr = cls ? ` class="${cls}"` : "";

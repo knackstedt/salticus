@@ -20,6 +20,10 @@ import { clipboardSet } from "../app/clipboard";
 import { chromeCss, tokens, type ThemeTokens } from "../app/theme";
 import { iconBytes } from "./icons";
 import { configureTitleFit, ctxMenuMarkup, disposeTitleFit, sidebarMarkup, topbarMarkup, visibleTreePageIds, type CtxMenuKind } from "./shell-markup";
+import { installPluginUiWiring } from "../plugins/core/uiwiring";
+import { dispatchNavAction } from "../plugins/core/api/ui";
+import { pluginHost } from "../plugins/core/host";
+import { installPluginPanelHost } from "./plugin-panels";
 
 const log = createLogger();
 
@@ -106,6 +110,9 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
 
   setThumbUi(ui);
   serveThumbs();
+  const unsubPluginWiring = installPluginUiWiring();
+  ui.onDispose(unsubPluginWiring);
+  installPluginPanelHost(ui);
 
   const st = store.getState();
   const t = tokens(st.theme);
@@ -510,7 +517,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     const cur = [
       s.pages, s.rootOrder, s.activePageId, s.openTabs, s.theme, s.saveIndicator,
       s.sidebarView, s.thumbVersion, s.editorAnimations, s.renamingId, s.showBreadcrumb,
-      s.linkCtrlClick, s.reorderUndo, s.sidebarCollapsed,
+      s.linkCtrlClick, s.reorderUndo, s.sidebarCollapsed, s.pluginUiVersion,
     ];
     const collapsedChanged = s.sidebarCollapsed !== prevSidebarCollapsed;
     prevSidebarCollapsed = s.sidebarCollapsed;
@@ -572,7 +579,38 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     if (d.id) destroyPage(d.id);
   });
   ui.onAction("sidebar-view", (d) => {
-    store.setState({ sidebarView: d.view === "trash" || d.view === "settings" ? d.view : "pages" });
+    const v = d.view ?? "pages";
+    store.setState({ sidebarView: v === "trash" || v === "settings" || v.startsWith("plugin:") ? v : "pages" });
+  });
+  ui.onAction("plugin-section", (d) => {
+    if (!d.view) return;
+    // Toggle: clicking the active section returns to the page tree.
+    const cur = store.getState().sidebarView;
+    store.setState({ sidebarView: cur === d.view ? "pages" : d.view });
+  });
+  ui.onAction("plugin-nav-node", (d) => {
+    if (!d.plugin || !d.section || !d.node) return;
+    let data: unknown = null;
+    try { data = JSON.parse(decodeURIComponent(d.nodedata ?? "null")); } catch { /* ignore */ }
+    dispatchNavAction(d.plugin, d.section, d.node, d.act || null, data);
+  });
+
+  // ── Plugin management actions (Settings → Plugins) ──
+  ui.onAction("plugin-toggle", (d) => {
+    if (!d.id) return;
+    pluginHost.setEnabled(d.id, d.on !== "true");
+  });
+  ui.onAction("plugin-reload", (d) => {
+    if (d.id) void pluginHost.reload(d.id);
+  });
+  ui.onAction("plugin-consent", (d) => {
+    if (!d.id) return;
+    pluginHost.grantConsent(d.id);
+    void pluginHost.activate(d.id);
+  });
+  ui.onAction("plugin-trust", (d) => {
+    if (!d.id) return;
+    pluginHost.setTrusted(d.id, d.on === "true");
   });
   ui.onAction("set-theme", (d) => {
     store.setState({ theme: d.theme === "light" ? "light" : "dark" });

@@ -82,6 +82,9 @@ export interface AppState {
   /** Bumped when a page thumbnail file is (re)captured — nudges chrome to
    *  re-render so `<img>` picks up fresh bytes. */
   thumbVersion: number;
+  /** Bumped when plugin registry contributions change (nav sections,
+   *  commands, menu items) — nudges chrome/palette re-render. */
+  pluginUiVersion: number;
   /** Which pane the sidebar shows: the page tree, trash, settings, or a
    *  plugin nav section ("plugin:<pluginId>:<sectionId>"). */
   sidebarView: SidebarView;
@@ -126,6 +129,7 @@ export const store = createStore<AppState>(() => ({
   paletteOpen: false,
   searchOpen: false,
   thumbVersion: 0,
+  pluginUiVersion: 0,
   sidebarView: "pages",
   renamingId: null,
   renamingDraft: "",

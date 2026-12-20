@@ -16,6 +16,7 @@ import { store, type PageType } from "../app/store";
 import { searchPages } from "../app/workspace";
 import { createPage, openPage } from "../app/actions";
 import { hex } from "../text/color";
+import { registry, type SearchResultRow } from "../plugins/core/registry";
 
 const PANEL_W = 560;
 const ROW_H = 40;
@@ -93,11 +94,60 @@ export class PaletteSurface implements ScreenUiCompositor {
       { kind: "command", label: "New document", sub: null, iconType: "doc", run: () => createPage({ type: "doc" }) },
       { kind: "command", label: "New board", sub: null, iconType: "board", run: () => createPage({ type: "board" }) },
       { kind: "command", label: "New whiteboard", sub: null, iconType: "whiteboard", run: () => createPage({ type: "whiteboard" }) },
-      { kind: "command", label: "Toggle theme", sub: null, iconType: "cmd", run: () => store.setState((s) => ({ theme: s.theme === "dark" ? "light" : "dark" })) },
-    ] as PaletteRow[]).filter((c) => !q || c.label.toLowerCase().includes(q));
-    this.rows = [...rows.slice(0, MAX_ROWS - 2), ...cmds];
+    ] as PaletteRow[])
+      // Plugin commands federate into the command list.
+      .concat([...registry.commands.values()].map((c) => ({
+        kind: "command" as const,
+        label: c.title,
+        sub: null,
+        iconType: "cmd" as const,
+        run: () => c.run(),
+      })))
+      .filter((c) => !q || c.label.toLowerCase().includes(q));
+    this.baseRows = [...rows.slice(0, MAX_ROWS - 2), ...cmds];
+    this.rows = [...this.baseRows, ...this.providerRows].slice(0, MAX_ROWS + 4);
     if (this.sel >= this.rows.length) this.sel = Math.max(0, this.rows.length - 1);
+    this.refreshProviders(0);
+  }
+
+  /** Async plugin search providers — results append below local hits and
+   *  repaint through the damage-governed frame path. */
+  private providerSeq = 0;
+  private providerRows: PaletteRow[] = [];
+  private refreshProviders(_unused: number): void {
+    const providers = [...registry.searchProviders.values()].sort((a, b) => a.priority - b.priority);
+    const query = this.query;
+    const seq = ++this.providerSeq;
+    if (!providers.length) {
+      if (this.providerRows.length) { this.providerRows = []; this.mergeProviderRows(); }
+      return;
+    }
+    const limit = 4;
+    Promise.all(providers.map(async (p) => {
+      try {
+        const hits = await p.search(query, limit);
+        return hits.slice(0, limit).map((h: SearchResultRow): PaletteRow => ({
+          kind: "command",
+          label: h.label,
+          sub: h.sub ? `${p.label} — ${h.sub}` : p.label,
+          iconType: "cmd",
+          run: () => p.activate(h),
+        }));
+      } catch {
+        return [] as PaletteRow[];
+      }
+    })).then((lists) => {
+      if (seq !== this.providerSeq || !this.open) return;
+      this.providerRows = lists.flat();
+      this.mergeProviderRows();
+    });
+  }
+
+  private baseRows: PaletteRow[] = [];
+  private mergeProviderRows(): void {
+    this.rows = [...this.baseRows, ...this.providerRows].slice(0, MAX_ROWS + 4);
     this.framePending = true;
+    this.ctx.requestFrame();
   }
 
   private installInput(): void {
