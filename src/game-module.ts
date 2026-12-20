@@ -8,6 +8,7 @@ import { mountShell } from "./ui/shell";
 import { store } from "./app/store";
 import { gameMcpTools } from "./mcp/tools";
 import { installSalticusMcp } from "./mcp/server";
+import { registerBuiltinPlugins } from "./plugins/builtin/index";
 import { EditorSurface, darkTheme, lightTheme } from "./editor/surface";
 import { KanbanSurface } from "./board/surface";
 import { WhiteboardSurface } from "./wb/surface";
@@ -79,6 +80,7 @@ export const gameModule: AppModule = {
     // Plugin host — discovery + activation is async but plugins self-integrate
     // through the registry, so boot doesn't block on it. Failures quarantine
     // per-plugin rather than breaking startup.
+    registerBuiltinPlugins();
     void pluginHost.start({ dev: ctx.isDev }).catch((e) => log.warn("game", `plugin host start failed: ${e}`));
 
     const mod = createHtmlUi({
