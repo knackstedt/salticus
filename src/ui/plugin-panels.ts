@@ -19,15 +19,28 @@ const log = createLogger();
 
 type ActionHandler = (action: string, data: Record<string, string>, ev: unknown) => void;
 
+interface WebViewLike {
+  destroy(): void;
+  setRect(r: { x: number; y: number; w: number; h: number }): void;
+  loadURL(url: string): Promise<void>;
+  navigate?(op: "back" | "forward" | "reload" | "stop"): void;
+}
+
 interface LivePanel {
   id: string;
   pluginId: string;
   kind: string;
   ui?: UiPanelHandle;
-  web?: { destroy(): void; setRect(r: { x: number; y: number; w: number; h: number }): void };
+  /** Companion markup titlebar for web panels. */
+  bar?: UiPanelHandle;
+  web?: WebViewLike;
+  title?: string;
   onAction?: ActionHandler;
   closed: boolean;
 }
+
+/** Titlebar height in logical px for web panels. */
+const WEB_BAR_H = 34;
 
 const panels = new Map<string, LivePanel>();
 let seq = 0;
@@ -37,6 +50,28 @@ let zBase = 30;
 function contentRectLogical() {
   const s = store.getState();
   return { x: s.contentRect.x / s.dpr, y: s.contentRect.y / s.dpr, w: s.contentRect.w / s.dpr, h: s.contentRect.h / s.dpr, dpr: s.dpr };
+}
+
+/** Panel rects are in buffer px — the same space contentRect lives in. */
+function contentRectBuffer() {
+  const s = store.getState();
+  return { x: s.contentRect.x, y: s.contentRect.y, w: s.contentRect.w, h: s.contentRect.h, dpr: s.dpr };
+}
+
+/** Web panels fill the content area: titlebar strip + browser below. */
+function webPanelRects() {
+  const b = contentRectBuffer();
+  const barH = WEB_BAR_H * b.dpr;
+  return {
+    bar: { x: b.x, y: b.y, w: b.w, h: barH },
+    web: { x: b.x, y: b.y + barH, w: b.w, h: Math.max(40, b.h - barH) },
+  };
+}
+
+function markupPanelRect() {
+  const b = contentRectBuffer();
+  const mx = 24 * b.dpr, my = 16 * b.dpr;
+  return { x: b.x + mx, y: b.y + my, w: b.w - mx * 2, h: b.h - my * 2, dpr: b.dpr };
 }
 
 /** Rewrite plugin markup actions into the namespaced ppanel verb. */
@@ -59,19 +94,19 @@ const panelCss = `
 
 function mountMarkupPanel(id: string, pluginId: string, def: PanelDef): LivePanel | null {
   if (!uiCtx) return null;
-  const r = contentRectLogical();
   const s = store.getState();
   const html = `<style>${chromeCss(tokens(s.theme))}${panelCss}</style>
     <div class="pp-wrap">
       <div class="pp-title">${esc(def.title)}<span class="pp-close" data-action="ppclose" data-ppanel="${id}">✕</span></div>
       <div class="pp-body">${namespaceMarkup(def.markup ?? "", id)}</div>
     </div>`;
+  const mr = markupPanelRect();
   const handle = uiCtx.mount(html, {
     id: `ppanel-${id}`,
-    rect: { x: r.x * r.dpr + 24, y: r.y * r.dpr + 16, w: r.w * r.dpr - 48, h: r.h * r.dpr - 32 },
-    z: zBase++, scale: 2, zoom: r.dpr, smoothWheel: true,
+    rect: { x: mr.x, y: mr.y, w: mr.w, h: mr.h },
+    z: zBase++, scale: 2, zoom: mr.dpr, smoothWheel: true,
   });
-  return { id, pluginId, kind: def.kind, ui: handle, closed: false };
+  return { id, pluginId, kind: def.kind, ui: handle, title: def.title, closed: false };
 }
 
 function esc(s: string): string {
@@ -85,12 +120,45 @@ export function setPanelActionHandler(panelId: string, fn: ActionHandler): void 
   if (p) p.onAction = fn;
 }
 
+const barCss = `
+.wb-wrap { display:flex; align-items:center; gap:4px; width:100%; height:100%; background:rgba(28,28,32,0.99); color:#d7dade; font-family:Inter,sans-serif; border-bottom:1px solid rgba(255,255,255,0.09); box-sizing:border-box; padding:0 8px; }
+.wb-btn { cursor:pointer; padding:3px 7px; border-radius:4px; font-size:12px; color:#b9bec5; user-select:none; }
+.wb-btn:hover { background:rgba(255,255,255,0.1); color:#fff; }
+.wb-title { font-size:12px; font-weight:600; margin:0 8px; white-space:nowrap; overflow:hidden; }
+.wb-spacer { flex:1; }
+`;
+
+function mountWebBar(lp: LivePanel): UiPanelHandle | undefined {
+  if (!uiCtx) return undefined;
+  const rects = webPanelRects();
+  const s = store.getState();
+  const html = `<style>${barCss}</style>
+    <div class="wb-wrap">
+      <span class="wb-btn" data-action="ppweb-nav" data-ppanel="${lp.id}" data-op="back" title="Back">&#x2190;</span>
+      <span class="wb-btn" data-action="ppweb-nav" data-ppanel="${lp.id}" data-op="forward" title="Forward">&#x2192;</span>
+      <span class="wb-btn" data-action="ppweb-nav" data-ppanel="${lp.id}" data-op="reload" title="Reload">&#x21bb;</span>
+      <span class="wb-title">${esc(lp.title ?? "")}</span>
+      <span class="wb-spacer"></span>
+      <span class="wb-btn" data-action="ppclose" data-ppanel="${lp.id}" title="Close">&#x2715;</span>
+    </div>`;
+  return uiCtx.mount(html, {
+    id: `ppbar-${lp.id}`,
+    rect: rects.bar,
+    z: zBase++, scale: 2, zoom: s.dpr,
+  });
+}
+
 export function installPluginPanelHost(ui: HtmlUiContext): void {
   uiCtx = ui;
 
   // Global action wiring for panel chrome + namespaced plugin actions.
   ui.onAction("ppclose", (d) => {
     if (d.ppanel) closePanel(d.ppanel);
+  });
+  ui.onAction("ppweb-nav", (d) => {
+    const p = d.ppanel ? panels.get(d.ppanel) : null;
+    const op = d.op as "back" | "forward" | "reload" | undefined;
+    if (p?.web && op) p.web.navigate?.(op);
   });
   ui.onAction("ppanel", (d, ev) => {
     const p = d.ppanel ? panels.get(d.ppanel) : null;
@@ -109,18 +177,31 @@ export function installPluginPanelHost(ui: HtmlUiContext): void {
         return handleFor(lp);
       }
       if (def.kind === "web") {
-        const r = contentRectLogical();
         const mod = await import("../game-module");
         const ctx = mod.webUiCtx;
         if (!ctx) throw new Error("webui unavailable");
+        const rects = webPanelRects();
         const view = await ctx.mount({
-          rect: { x: r.x + 24, y: r.y + 16, w: r.w - 48, h: r.h - 32 },
+          rect: rects.web,
           url: def.url ?? "about:blank",
           interactive: true,
         });
         if (!view) throw new Error("webui mount failed");
-        const lp: LivePanel = { id, pluginId, kind: "web", web: view, closed: false };
+        const lp: LivePanel = { id, pluginId, kind: "web", web: view as unknown as WebViewLike, title: def.title, closed: false };
+        lp.bar = mountWebBar(lp);
         panels.set(id, lp);
+        // The browser backend initializes asynchronously — the mount-time
+        // rect can land before the raster pipeline is ready, leaving the
+        // viewport short. Re-apply over the first seconds; cheap no-ops
+        // once converged.
+        [350, 1200, 3000].forEach((ms) => {
+          const t = setTimeout(() => {
+            if (!lp.closed) {
+              try { lp.web?.setRect(webPanelRects().web); } catch { /* ignore */ }
+            }
+          }, ms);
+          (t as unknown as { unref?: () => void }).unref?.();
+        });
         const h = handleFor(lp);
         (h as unknown as { webView: typeof view }).webView = view;
         return h;
@@ -143,6 +224,36 @@ export function installPluginPanelHost(ui: HtmlUiContext): void {
     },
   };
   setUiHostBridge(bridge);
+
+  // Keep panels stretched over the content area across window/sidebar
+  // resizes — contentRect is immutable-updated, so a reference compare is
+  // enough.
+  let lastRect = store.getState().contentRect;
+  let lastDpr = store.getState().dpr;
+  store.subscribe((st) => {
+    if (st.contentRect === lastRect && st.dpr === lastDpr) return;
+    lastRect = st.contentRect;
+    lastDpr = st.dpr;
+    repositionPanels();
+  });
+}
+
+/** Re-lay every live panel over the current content rect. */
+function repositionPanels(): void {
+  const rects = webPanelRects();
+  const mr = markupPanelRect();
+  const dpr = mr.dpr;
+  for (const [, p] of panels) {
+    if (p.closed) continue;
+    try {
+      if (p.kind === "web") {
+        p.web?.setRect(rects.web);
+        (p.bar as unknown as { setRect?: (r: { x: number; y: number; w: number; h: number }, zoom?: number) => void })?.setRect?.(rects.bar, dpr);
+      } else if (p.kind === "markup") {
+        (p.ui as unknown as { setRect?: (r: { x: number; y: number; w: number; h: number }, zoom?: number) => void })?.setRect?.({ x: mr.x, y: mr.y, w: mr.w, h: mr.h }, dpr);
+      }
+    } catch { /* ignore */ }
+  }
 }
 
 function handleFor(lp: LivePanel): PanelHandle {
@@ -167,6 +278,7 @@ export function closePanel(id: string): void {
   if (!p || p.closed) return;
   p.closed = true;
   try { (p.ui as unknown as { dispose?: () => void })?.dispose?.(); } catch { /* ignore */ }
+  try { (p.bar as unknown as { dispose?: () => void })?.dispose?.(); } catch { /* ignore */ }
   try { p.web?.destroy(); } catch { /* ignore */ }
   panels.delete(id);
 }

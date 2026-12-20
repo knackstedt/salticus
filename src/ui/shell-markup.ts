@@ -107,8 +107,14 @@ function typeIcon(p: PageMeta): string {
 
 function pluginNavStrip(s: AppState): string {
   const sections = [...registry.navSections.values()].sort((a, b) => a.order - b.order);
-  if (!sections.length) return "";
-  return `<div style="padding:0 8px 4px">` + sections.map((sec) => {
+  // Home row — the way back to the page tree whenever the user is anywhere
+  // else (plugin view, trash, settings).
+  const away = s.sidebarView !== "pages";
+  const homeRow = away
+    ? `<div class="sc-item" data-action="sidebar-view" data-view="pages"><span class="ic">${icon("home", 14)}</span><span class="lb">Home</span></div>`
+    : "";
+  if (!sections.length) return homeRow ? `<div style="padding:0 8px 4px">${homeRow}</div>` : "";
+  return `<div style="padding:0 8px 4px">` + homeRow + sections.map((sec) => {
     const view = `plugin:${sec.pluginId}:${sec.id}`;
     const active = s.sidebarView === view ? ` data-active="true"` : "";
     const status = sec.status ? `<span class="sc-faint" style="font-size:10.5px;margin-left:auto">${esc(sec.status)}</span>` : "";
