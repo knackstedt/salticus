@@ -24,6 +24,7 @@ interface WebViewLike {
   setRect(r: { x: number; y: number; w: number; h: number }): void;
   loadURL(url: string): Promise<void>;
   navigate?(op: "back" | "forward" | "reload" | "stop"): void;
+  onNav?(cb: (nav: { url: string; canBack: boolean; canFwd: boolean; loading?: boolean }) => void): () => void;
 }
 
 interface LivePanel {
@@ -122,7 +123,8 @@ export function setPanelActionHandler(panelId: string, fn: ActionHandler): void 
 }
 
 const barCss = `
-.wb-wrap { display:flex; align-items:center; gap:4px; width:100%; height:100%; background:rgba(28,28,32,0.99); color:#d7dade; font-family:Inter,sans-serif; border-bottom:1px solid rgba(255,255,255,0.09); box-sizing:border-box; padding:0 8px; }
+html,body { margin:0; width:100%; height:100%; background:#1c1c20; }
+.wb-wrap { display:flex; align-items:center; gap:4px; width:100%; height:100%; background:#1c1c20; color:#d7dade; font-family:Inter,sans-serif; border-bottom:1px solid rgba(255,255,255,0.09); box-sizing:border-box; padding:0 8px; }
 .wb-btn { cursor:pointer; padding:3px 7px; border-radius:4px; font-size:12px; color:#b9bec5; user-select:none; }
 .wb-btn:hover { background:rgba(255,255,255,0.1); color:#fff; }
 .wb-title { font-size:12px; font-weight:600; margin:0 8px; white-space:nowrap; overflow:hidden; }
@@ -150,9 +152,26 @@ function mountWebBar(lp: LivePanel): UiPanelHandle | undefined {
     rect: rects.bar,
     z: zBase++, scale: 2, zoom: s.dpr,
   });
-  // Address bar: track keystrokes, navigate on Enter.
+  // Address bar: track keystrokes, navigate on Enter, and follow browser-
+  // initiated navigations (links, redirects, history buttons). While the
+  // field is focused the user's in-progress draft wins; blur resynchronizes
+  // it to the committed page URL.
   let draft = lp.url ?? "";
+  let editing = false;
+  const syncAddress = (url: string) => {
+    lp.url = url;
+    draft = url;
+    if (!editing) bar.setAttr(".wb-addr", "value", url);
+  };
+  lp.web?.onNav?.((nav) => {
+    if (nav.url) syncAddress(nav.url);
+  });
   bar.onEvent((ev) => {
+    if (ev.t === "focus" && ev.g === "input") editing = true;
+    if (ev.t === "blur" && ev.g === "input") {
+      editing = false;
+      if (lp.url) bar.setAttr(".wb-addr", "value", lp.url);
+    }
     if (ev.t === "input" && ev.g === "input") draft = ev.v ?? "";
     if (ev.t === "keydown" && (ev.k === "Enter" || ev.k === "Return")) {
       let url = draft.trim();

@@ -98,6 +98,7 @@ export const gameModule: AppModule = {
     // context is capturable at WhiteboardSurface construction.
     const webuiMod = createWebUi({
       name: "salticus-webui",
+      colorScheme: store.getState().theme,
       build(ui) { webUiCtx = ui; },
     });
     // Engine ≤0.13.4 registered the webui compositor without takeDirty();
@@ -163,6 +164,7 @@ export const gameModule: AppModule = {
           surf.setAnimationsEnabled(s.editorAnimations);
           if (s.theme !== lastTheme) {
             lastTheme = s.theme;
+            webUiCtx?.setColorScheme(s.theme);
             surf.setTheme(s.theme === "dark" ? darkTheme() : lightTheme());
           }
         });
