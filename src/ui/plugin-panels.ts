@@ -35,6 +35,7 @@ interface LivePanel {
   bar?: UiPanelHandle;
   web?: WebViewLike;
   title?: string;
+  url?: string;
   onAction?: ActionHandler;
   closed: boolean;
 }
@@ -126,6 +127,8 @@ const barCss = `
 .wb-btn:hover { background:rgba(255,255,255,0.1); color:#fff; }
 .wb-title { font-size:12px; font-weight:600; margin:0 8px; white-space:nowrap; overflow:hidden; }
 .wb-spacer { flex:1; }
+.wb-addr { flex:1; max-width:560px; background:rgba(255,255,255,0.07); border:1px solid rgba(255,255,255,0.12); color:#d7dade; border-radius:5px; padding:3px 9px; font-size:11.5px; outline:none; }
+.wb-addr:focus { border-color:rgba(94,230,168,0.5); }
 `;
 
 function mountWebBar(lp: LivePanel): UiPanelHandle | undefined {
@@ -138,14 +141,28 @@ function mountWebBar(lp: LivePanel): UiPanelHandle | undefined {
       <span class="wb-btn" data-action="ppweb-nav" data-ppanel="${lp.id}" data-op="forward" title="Forward">&#x2192;</span>
       <span class="wb-btn" data-action="ppweb-nav" data-ppanel="${lp.id}" data-op="reload" title="Reload">&#x21bb;</span>
       <span class="wb-title">${esc(lp.title ?? "")}</span>
+      <input class="wb-addr" data-action="ppweb-addr" data-ppanel="${lp.id}" value="${esc(lp.url ?? "")}" placeholder="Enter URL…"/>
       <span class="wb-spacer"></span>
       <span class="wb-btn" data-action="ppclose" data-ppanel="${lp.id}" title="Close">&#x2715;</span>
     </div>`;
-  return uiCtx.mount(html, {
+  const bar = uiCtx.mount(html, {
     id: `ppbar-${lp.id}`,
     rect: rects.bar,
     z: zBase++, scale: 2, zoom: s.dpr,
   });
+  // Address bar: track keystrokes, navigate on Enter.
+  let draft = lp.url ?? "";
+  bar.onEvent((ev) => {
+    if (ev.t === "input" && ev.g === "input") draft = ev.v ?? "";
+    if (ev.t === "keydown" && (ev.k === "Enter" || ev.k === "Return")) {
+      let url = draft.trim();
+      if (!url) return;
+      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = `https://${url}`;
+      lp.url = url;
+      void lp.web?.loadURL(url);
+    }
+  });
+  return bar;
 }
 
 export function installPluginPanelHost(ui: HtmlUiContext): void {
@@ -187,7 +204,7 @@ export function installPluginPanelHost(ui: HtmlUiContext): void {
           interactive: true,
         });
         if (!view) throw new Error("webui mount failed");
-        const lp: LivePanel = { id, pluginId, kind: "web", web: view as unknown as WebViewLike, title: def.title, closed: false };
+        const lp: LivePanel = { id, pluginId, kind: "web", web: view as unknown as WebViewLike, title: def.title, url: def.url, closed: false };
         lp.bar = mountWebBar(lp);
         panels.set(id, lp);
         // The browser backend initializes asynchronously — the mount-time
