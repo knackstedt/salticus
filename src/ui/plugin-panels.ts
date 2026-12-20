@@ -137,10 +137,8 @@ export function installPluginPanelHost(ui: HtmlUiContext): void {
     },
 
     async pickFolder(title) {
-      const d = (globalThis as Record<string, unknown>).downdraft as {
-        pickFolder?: (opts?: { title?: string }) => Promise<string[] | null>;
-      } | undefined;
-      const out = await d?.pickFolder?.({ title });
+      const { downdraft } = await import("@downdraft/engine/app/main");
+      const out = await downdraft?.pickFolder?.({ title } as { title?: string });
       return out?.[0] ?? null;
     },
   };

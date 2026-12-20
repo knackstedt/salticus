@@ -282,6 +282,18 @@ const activate: PluginActivateFn = async (api) => {
       return { content: [{ type: "text", text: JSON.stringify(item) }] };
     },
   });
+  api.mcp.registerTool({
+    name: "configure",
+    description: "Set the library root folder (otherwise a folder-picker is shown). Params: root",
+    inputSchema: { type: "object", properties: { root: { type: "string" } }, required: ["root"] },
+    handler: async (p) => {
+      api.settings.set("library.assets.root", String(p.root));
+      await api.library.openCollection({ id: COLLECTION, label: "library" });
+      void refreshTree(api);
+      return { content: [{ type: "text", text: "root set: " + String(p.root) }] };
+    },
+  });
+
   api.mcp.registerResource({
     uri: "salticus://assets",
     name: "Asset library items",

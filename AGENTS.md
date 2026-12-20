@@ -285,3 +285,26 @@ engine's capped `dt`.
   items for one clean frame while still passing the full item list into item
   rendering, preserving bound-arrow endpoint resolution without mutating or
   autosaving a temporary board.
+
+## Plugin system
+
+- Plugin platform lives in `src/plugins/core/` (manifest/permissions/host/
+  loaders/RPC/registry/API namespaces); first-party plugins in
+  `src/plugins/builtin/` (asset-library, music-library, mcp-server) register
+  statically in `src/plugins/builtin/index.ts` before `pluginHost.start()`.
+- MCP is served by `src/mcp/server.ts` (NOT the engine harness): semantic doc
+  tools + plugin tools namespaced `<pluginId>__<tool>`, real resources/prompts.
+  MCP writes are gated by the `mcp.allowWrites` setting.
+- Plugin nav sections render in the sidebar strip below the Search row;
+  sidebar views are `plugin:<pluginId>:<sectionId>` strings. Plugin registry
+  changes bump `store.pluginUiVersion` to invalidate chrome.
+- The library service (`src/plugins/core/api/library.ts`) enforces provenance
+  on every import — sourceUrl+accessedAt are mandatory; sidecars are written
+  as `<file>.attribution.json` beside the item. Collection roots are
+  per-plugin settings (`library.<col>.root`) chosen via folder picker or the
+  plugins' `<plugin>__configure` MCP tool.
+- Panels: `src/ui/plugin-panels.ts` implements the UiHostBridge — markup
+  panels rewrite plugin `data-action`s into the namespaced `ppanel` verb;
+  web panels expose their WebViewHandle as `.webView` on the panel handle.
+- Music tagging is pure-TS ID3v2.3 (`src/plugins/builtin/music-library/tagging.ts`),
+  MP3-only, best-effort — the sidecar is authoritative.
