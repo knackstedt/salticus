@@ -121,7 +121,7 @@ body { background: transparent; color: ${t.text}; font-family: 'Inter'; font-siz
 
 .sc-tab { display: flex; align-items: center; gap: 6px; padding: 4px 10px;
   border-radius: 5px; color: ${t.textDim}; font-size: 12.5px; max-width: 160px;
-  min-width: 0; flex: 0 1 auto; }
+  min-width: 72px; flex: 0 1 auto; }
 .sc-tab:hover { background: ${t.bgHover}; color: ${t.text}; }
 .sc-tab[data-active="true"] { background: ${t.bg}; color: ${t.text};
   border: 1px solid ${t.lineSoft}; padding: 3px 9px; }

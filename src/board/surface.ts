@@ -13,6 +13,7 @@ import { RunCache } from "../text/run-cache";
 import { TextAtlas } from "../text/atlas";
 import { tokens } from "../app/theme";
 import { store } from "../app/store";
+import { IS_ANDROID, textInputWindow } from "../app/ime";
 import { hex } from "../text/color";
 import { newCard, newColumn, type BoardContent, type BoardCard, type BoardColumn } from "./model";
 
@@ -71,6 +72,7 @@ export class KanbanSurface implements ScreenUiCompositor {
   private unsubs: (() => void)[] = [];
   private disposed = false;
   private active = false;
+  private imeArmed = false;
   private scroll = new Map<string, number>();
   private offsetX = 0;
   private drag: DragState | null = null;
@@ -96,10 +98,28 @@ export class KanbanSurface implements ScreenUiCompositor {
     this.installInput();
   }
 
+  private syncAndroidTextInput(reRequest = false): void {
+    if (!IS_ANDROID) return;
+    const nw = textInputWindow();
+    const want = this.active && this.editing !== null;
+    if (want) {
+      if (!this.imeArmed && nw?.startTextInput) {
+        nw.startTextInput();
+        this.imeArmed = true;
+      } else if (reRequest) {
+        nw?.requestTextInput?.();
+      }
+    } else if (this.imeArmed && nw?.stopTextInput) {
+      nw.stopTextInput();
+      this.imeArmed = false;
+    }
+  }
+
   setActive(a: boolean): void {
     if (this.active === a) return;
     this.active = a;
     if (!a) { this.editing = null; this.drag = null; }
+    this.syncAndroidTextInput();
     this.framePending = true;
   }
 
@@ -128,6 +148,7 @@ export class KanbanSurface implements ScreenUiCompositor {
     this.board = b ?? { columns: [newColumn("To Do", 0), newColumn("In Progress", 1), newColumn("Done", 3)] };
     this.editing = null;
     this.drag = null;
+    this.syncAndroidTextInput();
     this.framePending = true;
   }
 
@@ -276,7 +297,8 @@ export class KanbanSurface implements ScreenUiCompositor {
       if (!inRect(e.clientX, e.clientY)) return;
       ctrl.stopPropagation();
       const x = e.clientX, y = e.clientY;
-      if (this.editing && !this.hitEditingCard(x, y)) this.commitEdit();
+      if (this.editing && this.hitEditingCard(x, y)) this.syncAndroidTextInput(true);
+      else if (this.editing) this.commitEdit();
 
       const hc = this.hitCard(x, y);
       if (hc && e.button === 2) {
@@ -301,9 +323,11 @@ export class KanbanSurface implements ScreenUiCompositor {
           const card = newCard("");
           col.cards.push(card);
           this.editing = { colId: col.id, cardId: card.id, text: "", isNew: true };
+          this.syncAndroidTextInput();
           this.dirty();
         } else {
           this.editing = { colId: col.id, cardId: null, text: col.title, isNew: false };
+          this.syncAndroidTextInput();
         }
         return;
       }
@@ -313,6 +337,7 @@ export class KanbanSurface implements ScreenUiCompositor {
         const card = newCard("");
         col.cards.push(card);
         this.editing = { colId: col.id, cardId: card.id, text: "", isNew: true };
+          this.syncAndroidTextInput();
         this.dirty();
         return;
       }
@@ -320,6 +345,7 @@ export class KanbanSurface implements ScreenUiCompositor {
         const col = newColumn("New list", this.board.columns.length % COL_DOT.length);
         this.board.columns.push(col);
         this.editing = { colId: col.id, cardId: null, text: "New list", isNew: false };
+        this.syncAndroidTextInput();
         this.dirty();
       }
     }, 55));
@@ -360,6 +386,7 @@ export class KanbanSurface implements ScreenUiCompositor {
       if (!d.started) {
         // Plain click → edit card title.
         this.editing = { colId: d.fromCol, cardId: d.card.id, text: d.card.title, isNew: false };
+        this.syncAndroidTextInput();
         return;
       }
       if (d.targetCol !== null && d.targetIdx >= 0) {
@@ -433,6 +460,7 @@ export class KanbanSurface implements ScreenUiCompositor {
     const e = this.editing;
     if (!e) return;
     this.editing = null;
+    this.syncAndroidTextInput();
     const col = this.board.columns.find(c => c.id === e.colId);
     if (!col) return;
     const text = e.text.trim();
@@ -453,6 +481,7 @@ export class KanbanSurface implements ScreenUiCompositor {
   private cancelEdit(): void {
     const e = this.editing;
     this.editing = null;
+    this.syncAndroidTextInput();
     if (e?.isNew && e.cardId) {
       const col = this.board.columns.find(c => c.id === e.colId);
       if (col) {
@@ -472,12 +501,16 @@ export class KanbanSurface implements ScreenUiCompositor {
    *  metrics, not ink height (so descenders don't shift alignment), and
    *  pixel-snapped for crispness. */
   private text(x: number, y: number, face: string, size: number, str: string, color: Rgba): void {
-    const chunk = this.cache.getChunk(face, size, str);
+    const scale = Math.max(1, this.dpr);
+    const chunk = this.cache.getChunk(face, size * scale, str);
     if (!chunk || !chunk.pieces.length) return;
     const run = this.cache.getRun(face, size, str);
     const baseline = y + (run?.ascent ?? size * 0.8);
-    drawTextChunk(this.pass, this.atlas, chunk,
-      Math.round(x), Math.round(baseline - chunk.baselineInBitmap), color);
+    // Rasterize in device pixels but place in logical surface px. Snapping the
+    // scaled origin keeps the physical bitmap aligned with the pixel grid.
+    const imgX = Math.round(x * scale) / scale;
+    const imgY = Math.round((baseline - chunk.baselineInBitmap / scale) * scale) / scale;
+    drawTextChunk(this.pass, this.atlas, chunk, imgX, imgY, color, scale);
   }
 
   private measure(face: string, size: number, str: string): number {
@@ -673,6 +706,8 @@ export class KanbanSurface implements ScreenUiCompositor {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.editing = null;
+    this.syncAndroidTextInput();
     for (const u of this.unsubs) u();
     this.pass.destroy();
   }

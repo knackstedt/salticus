@@ -253,9 +253,12 @@ export class PaletteSurface implements ScreenUiCompositor {
   }
 
   private text(x: number, y: number, face: string, size: number, str: string, color: Rgba): void {
-    const chunk = this.cache.getChunk(face, size, str);
+    const scale = Math.max(1, this.dpr);
+    const chunk = this.cache.getChunk(face, size * scale, str);
     if (!chunk || !chunk.pieces.length) return;
-    drawTextChunk(this.pass, this.atlas, chunk, Math.round(x), Math.round(y), color);
+    const imgX = Math.round(x * scale) / scale;
+    const imgY = Math.round(y * scale) / scale;
+    drawTextChunk(this.pass, this.atlas, chunk, imgX, imgY, color, scale);
   }
 
   private measure(face: string, size: number, str: string): number {

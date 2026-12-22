@@ -133,19 +133,23 @@ function glyphFace(kind: FormatGlyph): { face: string; size: number; label: stri
 
 /** Draw a label centered by its ink bounds rather than its advance box. */
 function drawInkLabel(pass: GpuTextPass, cache: RunCache, atlas: TextAtlas,
-  r: UiRect, face: string, size: number, text: string, color: Rgba):
-  { gx: number; gy: number; iw: number; ih: number } | null {
-  const label = cache.getChunk(face, size, text);
+  r: UiRect, face: string, size: number, text: string, color: Rgba,
+  pixelScale = 1): { gx: number; gy: number; iw: number; ih: number } | null {
+  const scale = Math.max(1, pixelScale);
+  const rasterSize = size * scale;
+  const label = cache.getChunk(face, rasterSize, text);
   if (!label || !label.pieces.length) return null;
-  const ink = cache.getInkBounds(face, size, text);
-  const iw = ink?.w ?? label.w;
-  const ih = ink?.h ?? label.h;
-  const ix = ink?.x ?? 0;
-  const iy = ink?.y ?? 0;
+  const ink = cache.getInkBounds(face, rasterSize, text);
+  const iw = (ink?.w ?? label.w) / scale;
+  const ih = (ink?.h ?? label.h) / scale;
+  const ix = (ink?.x ?? 0) / scale;
+  const iy = (ink?.y ?? 0) / scale;
   const tx = r.x + (r.w - iw) / 2 - ix;
   const ty = r.y + (r.h - ih) / 2 - iy;
-  drawTextChunk(pass, atlas, label, tx, ty, color);
-  return { gx: tx + ix, gy: ty + iy, iw, ih };
+  const sx = Math.round(tx * scale) / scale;
+  const sy = Math.round(ty * scale) / scale;
+  drawTextChunk(pass, atlas, label, sx, sy, color, scale);
+  return { gx: sx + ix, gy: sy + iy, iw, ih };
 }
 
 /** Render the floating inline-format bar. `alpha` drives the owning surface's
@@ -160,6 +164,8 @@ export function renderFormatBar(opts: {
   theme: FormatBarTheme;
   alpha?: number;
   shadow?: boolean;
+  /** Device px per logical surface px — rasterizes glyphs at physical size. */
+  pixelScale?: number;
 }): FormatBarGeometry {
   const { pass: p, cache, atlas, x, y, buttons, theme } = opts;
   const a = opts.alpha ?? 1;
@@ -188,7 +194,7 @@ export function renderFormatBar(opts: {
     }
     const g = glyphFace(btn.kind);
     const text = btn.label ?? g.label;
-    const ink = drawInkLabel(p, cache, atlas, r, g.face, g.size, text, fade(theme.text));
+    const ink = drawInkLabel(p, cache, atlas, r, g.face, g.size, text, fade(theme.text), opts.pixelScale);
     if (ink && (btn.kind === "underline" || btn.kind === "strike")) {
       const ly = btn.kind === "underline"
         ? ink.gy + ink.ih + 1

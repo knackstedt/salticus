@@ -29,6 +29,13 @@
   in the engine repo with `node scripts/build-native.mjs --pkg=downdraft-blitz-osr`
   (diagnose with `node scripts/check-native-symbols.mjs`). Same recipe applies
   to any engine cdylib when an FFI commit lands without a native rebuild.
+- html-ui panel raster scale is physical-pixel-aware via
+  `src/ui/panel-scale.ts` (`panelRasterScale`). Do not reintroduce a blanket
+  `scale: 2` alongside `zoom: dpr`: on a 2x Android display that rasters at
+  4x per CSS px and makes otherwise cheap sidebar/tab mutations stall input.
+  Structural chrome changes still rebuild the small documents, but active
+  page/save-label changes should use selector mutations (`setAttr`,
+  `removeAttr`, `setText`) rather than `setHtml`.
 
 ## Verification
 
@@ -49,6 +56,41 @@
   This is the isolated/cumulative regression harness; scenarios create fresh
   boards and author canvas coordinates in content-local logical px. Keep
   x coordinates clear of the floating props panel (roughly x<250,y>58).
+
+
+## Android packaging / on-device verification
+
+- Build the APK with `bunx draft release --target=android --mcp`; output is
+  `release/salticus-android.apk` (default ABI `arm64-v8a`, override with
+  `--abi=x86_64`/`all`). Install with `adb install -r` and launch the
+  `com.downdraft.salticus` launcher activity. Verify `classes.dex` exists in
+  the APK (`unzip -l ... | grep classes.dex`); if it is missing, the CLI
+  skipped the small Java shim compile/package step — usually because the app
+  picked up a stale published `@downdraft/cli` instead of the linked local
+  engine packages.
+- Omitting `--mcp` strips the in-app MCP listener entirely. A live app whose
+  forwarded `127.0.0.1:<port>/mcp` socket closes immediately is normally an
+  APK built without `--mcp`, not an adb-forward problem.
+- Android 15+ edge-to-edge means the native surface extends under the system
+  bars, and those bars still own touch input. `src/ui/system-insets.ts`
+  applies the conservative 24dp status / 48dp navigation exclusion to chrome
+  and `contentRect`; do not remove it when input appears to miss the top or
+  bottom of the screen. A future engine API should replace those constants
+  with real `WindowInsets`.
+- Android stdout/stderr is logcat tag `downdraft`. If boot reaches
+  `node_start` and then repeats "still waiting for Android resume", the
+  device is usually dozing/locked or the activity is backgrounded; wake and
+  foreground it (`adb shell input keyevent KEYCODE_WAKEUP`) before treating
+  it as a JS-bundle failure.
+- MCP automation works on-device: discover the ephemeral loopback listener
+  port (logcat/`/proc/net/tcp` inspection), then
+  `adb forward tcp:<port> tcp:<port>` and drive the usual MCP
+  tools over `http://127.0.0.1:<port>/mcp`. Document edits are debounced;
+  after `dispatch_type`/Backspace, poll `doc_read` for the persisted form
+  instead of expecting the file write in the same millisecond.
+- Release packaging uses the engine's embedded-libnode small-icu plus
+  external `icudt*l.dat` under `assets/bundle/icu/`; do not strip that data
+  from the APK — `Intl.Segmenter` crashes without it.
 
 ## Whiteboard frames + web embeds
 
@@ -187,6 +229,13 @@ webui damage reporting are left untouched. If the loop is hot while idle,
 inspect `__ddDamageStats` over MCP — `skipped`/`idleTicks` should advance
 and `rendered` should only move on input, blink, animation, or the safety
 mark.
+
+`src/app/thumbnails.ts` remains available, but automatic thumbnail capture is
+intentionally dormant: captures synchronously read back, downscale,
+PNG-encode, and persist a large frame on the UI thread, while no sidebar
+markup currently consumes the images. Do not re-enable `requestThumb` in the
+page controller until capture is moved off the input-critical path and the
+feature is actually user-visible.
 
 ## Text pipeline map
 

@@ -20,7 +20,7 @@ import { join } from "node:path";
 import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engine/module/renderer-module";
 import { GpuTextPass, drawTextChunk, fragmentCorners, type Rgba } from "../text/gpu-text";
 import { TextAtlas } from "../text/atlas";
-import { RunCache } from "../text/run-cache";
+import { RunCache, type ChunkBitmap } from "../text/run-cache";
 import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment, type LineBias } from "./layout";
 import { docCompare, blockText, newBlockId, spliceSpans, takeSpansFrom, wordBackInDoc, wordEndOffset, wordForwardInDoc, wordStartOffset, type Block, type BlockKind, type Doc, type DocPos, type SpanStyle, type TextStyle } from "./model";
 import { itemToBlock, markdownToItems, mergeBlocksAtCaret, parseMarkdownBlocks, serializeBlocks, serializeFragment } from "./clipmd";
@@ -30,6 +30,7 @@ import { matchBlockShortcut, matchInlineShortcut, inlineMarkerLen, stripBlockPre
 import { darkSyntax, lightSyntax } from "./highlight";
 import { docLinkAt, type DocLink } from "./links";
 import { store } from "../app/store";
+import { IS_ANDROID, textInputWindow } from "../app/ime";
 import { openPageByTitle, pinTab, renamePage } from "../app/actions";
 import { downdraft } from "@downdraft/engine/app/main";
 import { downloadsDir } from "../app/downloads";
@@ -215,6 +216,10 @@ export class EditorSurface implements ScreenUiCompositor {
   caret: DocPos = { block: 0, offset: 0 };
   anchor: DocPos | null = null;
   private focused = false;
+  /** Android only: a direct caret/title tap asked for the soft keyboard.
+   *  focusEnd() still focuses for hardware keyboards without popping the IME
+   *  merely because a page became active. */
+  private androidImeWanted = false;
   private scrollY = 0;
   private scrollTarget = 0;
   /** Tracks caret position so scroll-into-view only runs on real moves. */
@@ -340,7 +345,8 @@ export class EditorSurface implements ScreenUiCompositor {
   setActive(a: boolean): void {
     if (this.active === a) return;
     this.active = a;
-    if (!a) { this.focused = false; this.slash = null; this.hideToolbar(); this.ctxMenu = null; this.exportDialog = null; this.blockDrag = null; this.hoverBlock = -1; }
+    if (!a) { this.focused = false; this.androidImeWanted = false; this.slash = null; this.hideToolbar(); this.ctxMenu = null; this.exportDialog = null; this.blockDrag = null; this.hoverBlock = -1; }
+    this.syncAndroidTextInput();
     this.dirty = true; // damage gate: the activation transition needs a frame
   }
 
@@ -405,6 +411,8 @@ export class EditorSurface implements ScreenUiCompositor {
     const win = (globalThis as {
       __nativeWindow?: {
         startTextInput?: () => void;
+        stopTextInput?: () => void;
+        requestTextInput?: () => void;
         setTextInputRect?: (x: number, y: number, w: number, h: number) => void;
       };
       window?: {
@@ -414,7 +422,10 @@ export class EditorSurface implements ScreenUiCompositor {
     });
     try {
       const nw = win.__nativeWindow;
-      if (nw?.startTextInput) {
+      if (!IS_ANDROID && nw?.startTextInput) {
+        // Desktop IME stays armed for the editor's lifetime. Android instead
+        // arms only while an edit session explicitly wants the soft keyboard —
+        // otherwise merely opening a page leaves half the screen covered.
         nw.startTextInput();
         this.textInputActive = true;
       }
@@ -456,6 +467,32 @@ export class EditorSurface implements ScreenUiCompositor {
     this.insertText(text);
   }
 
+  private syncAndroidTextInput(): void {
+    if (!IS_ANDROID) return;
+    const nw = textInputWindow();
+    const want = this.active && this.focused && this.androidImeWanted;
+    if (want) {
+      if (!this.textInputActive && nw?.startTextInput) {
+        nw.startTextInput();
+        this.textInputActive = true;
+      } else if (this.textInputActive) {
+        // The user can dismiss the keyboard while the logical edit session
+        // stays active; another tap must be able to raise it again without
+        // unbalancing the native arm refcount.
+        nw?.requestTextInput?.();
+      }
+    } else if (this.textInputActive && nw?.stopTextInput) {
+      nw.stopTextInput();
+      this.textInputActive = false;
+    }
+  }
+
+  private wantAndroidTextInput(want: boolean): void {
+    if (!IS_ANDROID) return;
+    this.androidImeWanted = want;
+    this.syncAndroidTextInput();
+  }
+
   focus(): void {
     this.focused = true;
   }
@@ -465,6 +502,7 @@ export class EditorSurface implements ScreenUiCompositor {
   blur(): void {
     if (!this.focused) return;
     this.focused = false;
+    this.wantAndroidTextInput(false);
     this.history.barrier();
     // Mid-edit the title keeps raw whitespace so caret offsets stay honest —
     // normalize once focus leaves (matches sidebar rename semantics).
@@ -565,11 +603,13 @@ export class EditorSurface implements ScreenUiCompositor {
       }
       if (!inRect(e.clientX, e.clientY)) {
         if (this.focused) { this.focused = false; this.history.barrier(); }
+        this.wantAndroidTextInput(false);
         this.slash = null;
         this.toolbarPop = null;
         return;
       }
       ctrl.stopPropagation();
+      if (e.button === 0) this.wantAndroidTextInput(true);
 
       // Right click — context menu. A right-click inside the live selection
       // keeps it (standard editor behavior); elsewhere the caret moves.
@@ -2191,12 +2231,33 @@ export class EditorSurface implements ScreenUiCompositor {
     return false;
   }
 
+  /** Raster scale for surface-space UI/document text. Logical layout stays
+   *  in CSS-like px; only glyph rasterization moves up to device pixels. */
+  private textScale(): number {
+    return Math.max(1, this.dpr);
+  }
+
+  private rasterChunk(face: string, size: number, text: string): ChunkBitmap | null {
+    return this.cache.getChunk(face, size * this.textScale(), text);
+  }
+
+  private snapTextPx(v: number): number {
+    const scale = this.textScale();
+    return Math.round(v * scale) / scale;
+  }
+
+  private drawRasterChunk(p: GpuTextPass, chunk: ChunkBitmap,
+    x: number, y: number, color: Rgba): void {
+    drawTextChunk(p, this.atlas, chunk,
+      this.snapTextPx(x), this.snapTextPx(y), color, this.textScale());
+  }
+
   private uiText(p: GpuTextPass, text: string, x: number, y: number,
     size: number, color: Rgba, face = "inter:400:normal"): number {
-    const chunk = this.cache.getChunk(face, size, text);
+    const chunk = this.rasterChunk(face, size, text);
     if (!chunk || !chunk.pieces.length) return 0;
-    drawTextChunk(p, this.atlas, chunk, x, y, color);
-    return chunk.w;
+    this.drawRasterChunk(p, chunk, x, y, color);
+    return chunk.w / this.textScale();
   }
 
   private renderExportDialog(p: GpuTextPass, t: EditorTheme): void {
@@ -3117,13 +3178,13 @@ export class EditorSurface implements ScreenUiCompositor {
     const co = seg.run.clusterOffsets;
     const segW = Math.abs((co[seg.end] ?? 0) - (co[seg.start] ?? 0));
 
-    const chunk = this.cache.getChunk(seg.faceKey, seg.sizePx, text);
+    const chunk = this.rasterChunk(seg.faceKey, seg.sizePx, text);
     if (chunk?.pieces.length) {
-      // Snap the quad origin to whole pixels — a coverage-atlas blit is
-      // sharpest when it lands on integer device pixels.
-      const imgX = Math.round(ox + seg.x);
-      const imgY = Math.round(baselineY - chunk.baselineInBitmap);
-      drawTextChunk(p, this.atlas, chunk, imgX, imgY, color);
+      // The bitmap is rasterized in device px but positioned in logical px;
+      // drawRasterChunk snaps its origin through the same scale.
+      const scale = this.textScale();
+      this.drawRasterChunk(p, chunk, ox + seg.x,
+        baselineY - chunk.baselineInBitmap / scale, color);
     }
 
     const penX = ox + seg.x;
@@ -3149,9 +3210,9 @@ export class EditorSurface implements ScreenUiCompositor {
     const x = this.rect.x + (this.rect.w - w) / 2;
     const y = this.rect.y + this.rect.h - 52;
     p.roundedRect(x, y, w, h, 13, [0, 0, 0, 0.55 * a]);
-    const chunk = this.cache.getChunk(face, 12, this.toast.text);
+    const chunk = this.rasterChunk(face, 12, this.toast.text);
     if (chunk?.pieces.length) {
-      drawTextChunk(p, this.atlas, chunk, x + 13, y + 7, [1, 1, 1, 0.92 * a]);
+      this.drawRasterChunk(p, chunk, x + 13, y + 7, [1, 1, 1, 0.92 * a]);
     }
     if (this.toast.progress !== undefined) {
       const bw = w - 20;
@@ -3182,15 +3243,16 @@ export class EditorSurface implements ScreenUiCompositor {
   private drawTitle(p: GpuTextPass, t: EditorTheme): void {
     const title = this.titleText();
     const shown = title || "Untitled";
-    const chunk = this.cache.getChunk(TITLE_FACE, TITLE_PX, shown);
+    const chunk = this.rasterChunk(TITLE_FACE, TITLE_PX, shown);
     const run = this.cache.getRun(TITLE_FACE, TITLE_PX, shown);
     const ascent = run?.ascent ?? 19;
     const textTop = this.rect.y + PAD_TOP - 8;
     const baseline = textTop + ascent;
     const color = title ? t.text : t.textMuted;
     if (chunk?.pieces.length) {
-      drawTextChunk(p, this.atlas, chunk, Math.round(this.rect.x + PAD_X),
-        Math.round(baseline - chunk.baselineInBitmap), color);
+      const scale = this.textScale();
+      this.drawRasterChunk(p, chunk, this.rect.x + PAD_X,
+        baseline - chunk.baselineInBitmap / scale, color);
     }
 
     if (this.caret.block !== TITLE_BLOCK || !this.focused) return;
@@ -3215,22 +3277,24 @@ export class EditorSurface implements ScreenUiCompositor {
       || this.doc.blocks.every((b) => b.spans.every((sp) => !sp.text));
     if (!empty || !this.layout?.lines.length) return;
     const hint = "Type '/' for commands, or just start writing";
-    const chunk = this.cache.getChunk("inter:400:normal", 15, hint);
+    const chunk = this.rasterChunk("inter:400:normal", 15, hint);
     if (!chunk || !chunk.pieces.length) return;
     const line = this.layout.lines[0]!;
     const baseline = oy + line.baseline;
-    drawTextChunk(p, this.atlas, chunk, Math.round(ox),
-      Math.round(baseline - chunk.baselineInBitmap), t.textMuted);
+    const scale = this.textScale();
+    this.drawRasterChunk(p, chunk, ox,
+      baseline - chunk.baselineInBitmap / scale, t.textMuted);
   }
 
   private drawMarker(blockIdx: number, line: { baseline: number; blockFirst: boolean }, ox: number, oy: number, p: GpuTextPass): void {
     if (!line.blockFirst) return; // marker on the block's first line only
     const block = this.doc.blocks[blockIdx]!;
     const label = `${block.num ?? 1}.`;
-    const chunk = this.cache.getChunk("inter:400:normal", 16, label);
+    const chunk = this.rasterChunk("inter:400:normal", 16, label);
     if (chunk?.pieces.length) {
-      drawTextChunk(p, this.atlas, chunk, ox + INDENT - 9 - chunk.w,
-        line.baseline + oy - chunk.baselineInBitmap, this.theme.bulletColor);
+      const scale = this.textScale();
+      this.drawRasterChunk(p, chunk, ox + INDENT - 9 - chunk.w / scale,
+        line.baseline + oy - chunk.baselineInBitmap / scale, this.theme.bulletColor);
     }
   }
 
@@ -3262,10 +3326,11 @@ export class EditorSurface implements ScreenUiCompositor {
         [t.caret[0], t.caret[1], t.caret[2], 0.5 * (1 - anim)]);
     }
     if (block.checked) {
-      const chk = this.cache.getChunk("inter:700:normal", 12, "✓");
+      const chk = this.rasterChunk("inter:700:normal", 12, "✓");
       if (chk?.region) {
-        const cw = chk.w * pop;
-        const chh = chk.h * pop;
+        const scale = this.textScale();
+        const cw = chk.w / scale * pop;
+        const chh = chk.h / scale * pop;
         p.text(x + (s - cw) / 2, y + (s - chh) / 2 - 1, cw, chh,
           { region: chk.region, atlasSize: this.atlas.size }, [1, 1, 1, anim]);
       }
@@ -3301,13 +3366,14 @@ export class EditorSurface implements ScreenUiCompositor {
       if (i === this.slash.index) {
         p.roundedRect(x + 4, iy, w - 8, itemH, 6, fade([0.30, 0.42, 0.75, 0.35]));
       }
-      const label = this.cache.getChunk("inter:500:normal", 14, item.label);
+      const label = this.rasterChunk("inter:500:normal", 14, item.label);
       if (label?.pieces.length) {
-        drawTextChunk(p, this.atlas, label, x + 12, iy + 4, fade(t.text));
+        this.drawRasterChunk(p, label, x + 12, iy + 4, fade(t.text));
       }
-      const hint = this.cache.getChunk("inter:400:normal", 12, item.hint);
+      const hint = this.rasterChunk("inter:400:normal", 12, item.hint);
       if (hint?.pieces.length) {
-        drawTextChunk(p, this.atlas, hint, x + w - hint.w - 12, iy + 9, fade(t.textMuted));
+        const scale = this.textScale();
+        this.drawRasterChunk(p, hint, x + w - hint.w / scale - 12, iy + 9, fade(t.textMuted));
       }
     }
   }
@@ -3375,7 +3441,7 @@ export class EditorSurface implements ScreenUiCompositor {
     };
     const bar = renderFormatBar({
       pass: p, cache: this.cache, atlas: this.atlas,
-      x: r.x, y: r.y + dy, buttons: specs, theme, alpha: e,
+      x: r.x, y: r.y + dy, buttons: specs, theme, alpha: e, pixelScale: this.dpr,
     });
 
     const popKind = this.toolbarPop;
@@ -3470,15 +3536,17 @@ export class EditorSurface implements ScreenUiCompositor {
       const color: Rgba = row.disabled
         ? [t.textMuted[0], t.textMuted[1], t.textMuted[2], 0.45 * e]
         : fade(t.text);
-      const label = this.cache.getChunk("inter:400:normal", 13, row.label);
+      const label = this.rasterChunk("inter:400:normal", 13, row.label);
       if (label?.pieces.length) {
-        drawTextChunk(p, this.atlas, label, x + 12, ry + (rowH - label.h) / 2 + 1, color);
+        const scale = this.textScale();
+        this.drawRasterChunk(p, label, x + 12, ry + (rowH - label.h / scale) / 2 + 1, color);
       }
       if (row.hint) {
-        const hint = this.cache.getChunk("inter:400:normal", 11, row.hint);
+        const hint = this.rasterChunk("inter:400:normal", 11, row.hint);
         if (hint?.pieces.length) {
-          drawTextChunk(p, this.atlas, hint, x + w - hint.w - 12,
-            ry + (rowH - hint.h) / 2 + 1, fade(t.textMuted));
+          const scale = this.textScale();
+          this.drawRasterChunk(p, hint, x + w - hint.w / scale - 12,
+            ry + (rowH - hint.h / scale) / 2 + 1, fade(t.textMuted));
         }
       }
       ry += rowH;
@@ -3506,10 +3574,11 @@ export class EditorSurface implements ScreenUiCompositor {
         p.roundedRect(sx + 4, iy, sw - 8, rowH, 5,
           fade([t.selection[0], t.selection[1], t.selection[2], 0.35]));
       }
-      const label = this.cache.getChunk("inter:400:normal", 13, item.label);
+      const label = this.rasterChunk("inter:400:normal", 13, item.label);
       if (label?.pieces.length) {
-        drawTextChunk(p, this.atlas, label, sx + 12,
-          iy + (rowH - label.h) / 2 + 1, fade(t.text));
+        const scale = this.textScale();
+        this.drawRasterChunk(p, label, sx + 12,
+          iy + (rowH - label.h / scale) / 2 + 1, fade(t.text));
       }
       // Dot marks the target block's current kind in the type submenu.
       if (item.kind === curKind) {
@@ -3520,6 +3589,9 @@ export class EditorSurface implements ScreenUiCompositor {
 
   dispose(): void {
     this.disposed = true;
+    this.androidImeWanted = false;
+    this.focused = false;
+    this.syncAndroidTextInput();
     this.pdfExporter?.terminate();
     this.pdfExporter = null;
     this.unsubs.forEach((u) => u());

@@ -16,7 +16,6 @@ import { createLogger } from "@downdraft/engine/util/logger";
 import { store } from "./store";
 import { pinTab } from "./actions";
 import { loadPageContent, savePageContent } from "./workspace";
-import { requestThumb } from "./thumbnails";
 import { getDocType, emptyContentForType } from "./doctypes";
 import type { EditorSurface } from "../editor/surface";
 import type { KanbanSurface } from "../board/surface";
@@ -66,7 +65,6 @@ export function installPageController(views: ViewSurfaces): () => void {
       pendingWb = null;
       return;
     }
-    requestThumb(currentId, 150);
   };
 
   const scheduleDocSave = () => {
@@ -145,8 +143,6 @@ export function installPageController(views: ViewSurfaces): () => void {
     routeViews();
     // Docs grab focus on open — typing should work without a click first.
     if (!p || kind === "editor") views.editor.focusEnd();
-    // Snapshot the freshly rendered page for its sidebar thumbnail.
-    requestThumb(id, 1200);
   };
 
   // Initial load.

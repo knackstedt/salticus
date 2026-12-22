@@ -11,6 +11,7 @@ import { pluginHost } from "../plugins/core/host";
 import { PERMISSION_LABELS } from "../plugins/core/manifest";
 import { FtRasterizer } from "../text/ft";
 import { icon } from "./icons";
+import { systemBarInsets } from "./system-insets";
 
 let titleFontPath: string | null = null;
 let fitter: FtRasterizer | null = null;
@@ -200,7 +201,7 @@ function pageItem(s: AppState, p: PageMeta, depth: number, inTree = false): stri
   const label = renaming
     ? `<input class="sc-input" data-rename-input="1" value="${esc(s.renamingDraft)}" style="flex:1;min-width:0;padding:2px 6px;font-size:12.5px"/>`
     : `<span class="lb" title="${esc(rawTitle)}">${esc(fitTitle(rawTitle, labelWidth))}</span>`;
-  const nav = inTree ? ` data-nav-id="${esc(p.id)}"` : "";
+  const nav = inTree ? ` data-nav-id="${esc(p.id)}"` : ` data-fav-id="${esc(p.id)}"`;
   const dropLine = inTree ? `<span class="drop-line"></span>` : "";
   return `
     <div class="sc-item"${active}${nav} data-action="open-page" data-id="${esc(p.id)}" data-menu="page" style="padding-left:${pad}px">
@@ -321,8 +322,10 @@ export function sidebarMarkup(s: AppState): string {
       <div class="sc-col" data-nav-scroll="1" style="gap:1px;padding:0 6px;flex:1;min-height:0;overflow-y:auto">
         ${pagesHtml}
       </div>`;
+  const insets = systemBarInsets(s.dpr);
+  const sidebarCssH = Math.max(1, Math.round((s.windowH - insets.top - insets.bottom) / s.dpr));
   return `
-    <div class="sc-col" style="height:${Math.round(s.windowH / s.dpr)}px;overflow:hidden">
+    <div class="sc-col" style="height:${sidebarCssH}px;overflow:hidden">
       <div class="sc-row" style="padding:12px 10px 6px;gap:8px">
         <svg width="20" height="20" viewBox="0 0 64 64" style="flex:none"><defs><linearGradient id="slp" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7DF2C1"/><stop offset="1" stop-color="#3ED598"/></linearGradient></defs><g transform="translate(29.9 28) rotate(45)"><rect x="-4" y="-20" width="8" height="6" rx="2" fill="#2AAE7E"/><rect x="-4" y="-14" width="8" height="22" fill="url(#slp)"/><path d="M-4 8 L0 18 L4 8 Z" fill="url(#slp)"/><path d="M-1.5 13.5 L0 18 L1.5 13.5 Z" fill="#181818"/></g><rect x="14" y="48" width="36" height="5" rx="2.5" fill="#5EE6A8" opacity="0.45"/></svg>
         <div class="sc-grow" style="font-weight:600;font-size:13px">Salticus</div>
@@ -343,43 +346,94 @@ export function sidebarMarkup(s: AppState): string {
     </div>`;
 }
 
-export function topbarMarkup(s: AppState): string {
+export function breadcrumbText(s: AppState): string {
+  const active = s.activePageId ? s.pages[s.activePageId] : null;
+  if (!active || !s.showBreadcrumb) return "";
+  // Ancestor chain as a breadcrumb — e.g. "Second Note / Sub Note A".
+  const chain: string[] = [];
+  let cur: PageMeta | undefined = active;
+  for (let guard = 0; cur && guard < 16; guard++) {
+    chain.unshift(cur.title || "Untitled");
+    cur = cur.parentId ? s.pages[cur.parentId] : undefined;
+  }
+  return chain.join(" / ");
+}
+
+export function saveIndicatorText(indicator: AppState["saveIndicator"]): string {
+  return indicator === "saving" ? "Saving…" : indicator === "error" ? "Save error" : "Saved";
+}
+
+export interface TabStripWindow {
+  tabs: PageMeta[];
+  start: number;
+  maxVisible: number;
+  before: number;
+  after: number;
+  activeIndex: number;
+  /** Whether the active tab was already inside the requested window before
+   *  the active-centering adjustment. */
+  activeInRequested: boolean;
+}
+
+/** Bounded, active-centered window into the tab strip. Rendering every pinned
+ *  tab makes the strip shrink into unhittable slivers and turns each chrome
+ *  refresh into an O(tabs) relayout/raster; a small window keeps touch targets
+ *  wide and the topbar cost constant. */
+export function tabStripWindow(s: AppState, requestedStart = 0, recenterActive = true): TabStripWindow {
   const tabs = s.openTabs
     .map((id) => s.pages[id])
-    .filter((p): p is PageMeta => !!p)
+    .filter((p): p is PageMeta => !!p);
+  const dpr = Math.max(1, s.dpr || 1);
+  const sidebarCss = s.sidebarCollapsed ? 0 : s.sidebarWidth;
+  const topbarCssW = Math.max(320, (s.windowW - sidebarCss * dpr) / dpr);
+  const reserved = (s.showBreadcrumb ? 170 : 18) + 92;
+  const maxVisible = Math.max(3, Math.min(10, Math.floor((topbarCssW - reserved) / 110)));
+  const maxStart = Math.max(0, tabs.length - maxVisible);
+  const activeIndex = s.activePageId ? tabs.findIndex((p) => p.id === s.activePageId) : -1;
+  let start = Math.max(0, Math.min(maxStart, Math.floor(requestedStart)));
+  const activeInRequested = activeIndex >= 0 && activeIndex >= start && activeIndex < start + maxVisible;
+  if (recenterActive && activeIndex >= 0 && !activeInRequested) {
+    start = Math.max(0, Math.min(maxStart, activeIndex - Math.floor(maxVisible / 2)));
+  }
+  return {
+    tabs,
+    start,
+    maxVisible,
+    before: start,
+    after: Math.max(0, tabs.length - start - Math.min(maxVisible, tabs.length)),
+    activeIndex,
+    activeInRequested,
+  };
+}
+
+export function topbarMarkup(s: AppState, tabStripStart = 0): string {
+  const win = tabStripWindow(s, tabStripStart, false);
+  const tabs = win.tabs.slice(win.start, win.start + win.maxVisible)
     .map((p) => {
       const active = s.activePageId === p.id ? ` data-active="true"` : "";
       return `
-        <div class="sc-tab"${active} data-action="open-page" data-id="${esc(p.id)}" data-menu="tab">
+        <div class="sc-tab"${active} data-tab-id="${esc(p.id)}" data-action="open-page" data-id="${esc(p.id)}" data-menu="tab">
           ${typeIcon(p)}
           <span style="overflow:hidden;white-space:nowrap;flex:0 1 auto">${esc(p.title) || "Untitled"}</span>
           <span class="x" data-action="close-tab" data-id="${esc(p.id)}" style="flex:none">${icon("close", 9)}</span>
         </div>`;
     })
     .join("");
-  const active = s.activePageId ? s.pages[s.activePageId] : null;
-  let crumb = "";
-  if (active && s.showBreadcrumb) {
-    // Ancestor chain as a breadcrumb — e.g. "Second Note / Sub Note A".
-    const chain: string[] = [];
-    let cur: PageMeta | undefined = active;
-    let guard = 0;
-    while (cur && guard++ < 16) {
-      chain.unshift(esc(cur.title) || "Untitled");
-      cur = cur.parentId ? s.pages[cur.parentId] : undefined;
-    }
-    crumb = chain.join(" / ");
-  }
-  const save = s.saveIndicator === "saving" ? "Saving…" : s.saveIndicator === "error" ? "Save error" : "Saved";
+  const overflowButton = (action: string, iconName: "chevronLeft" | "chevron", count: number, title: string) => `
+    <div class="sc-btn" data-action="${action}" title="${title}" style="display:flex;align-items:center;gap:1px;padding:4px 4px;flex:none;font-size:10.5px">${icon(iconName, 10)}<span>${count}</span></div>`;
+  const left = win.before > 0 ? overflowButton("tab-strip-left", "chevronLeft", win.before, `${win.before} earlier tab${win.before === 1 ? "" : "s"}`) : "";
+  const right = win.after > 0 ? overflowButton("tab-strip-right", "chevron", win.after, `${win.after} later tab${win.after === 1 ? "" : "s"}`) : "";
+  const crumb = esc(breadcrumbText(s));
+  const save = saveIndicatorText(s.saveIndicator);
   const expand = s.sidebarCollapsed
     ? `<div class="sc-btn" data-action="toggle-sidebar" title="Expand sidebar" style="padding:3px 5px;flex:none">${icon("chevron", 13)}</div>`
     : "";
   return `
     <div class="sc-row" style="height:100%;padding:0 8px;gap:4px;border-bottom:1px solid var(--dd-line, #2d2d2d)">
       ${expand}
-      <div class="sc-faint" style="font-size:12px;padding-right:6px">${crumb}</div>
-      <div class="sc-row sc-grow" style="gap:2px;overflow:hidden;flex-wrap:nowrap">${tabs}</div>
-      <div class="sc-faint" style="font-size:11px;padding:0 6px;flex:none">${save}</div>
+      <div class="sc-faint" data-breadcrumb="1" style="font-size:12px;padding-right:6px;flex:none;max-width:180px;overflow:hidden;white-space:nowrap">${crumb}</div>
+      <div class="sc-row sc-grow" style="gap:2px;overflow:hidden;flex-wrap:nowrap">${left}${tabs}${right}</div>
+      <div class="sc-faint" data-save-indicator="1" style="font-size:11px;padding:0 6px;flex:none">${save}</div>
     </div>`;
 }
 

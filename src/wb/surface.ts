@@ -62,6 +62,7 @@ import { openPageByTitle } from "../app/actions";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { downloadsDir } from "../app/downloads";
+import { IS_ANDROID, textInputWindow } from "../app/ime";
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -211,6 +212,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private unsubs: (() => void)[] = [];
   private disposed = false;
   private active = false;
+  private imeArmed = false;
 
   private tool: Tool = "select";
   private toolLocked = false;
@@ -316,6 +318,23 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.installInput();
   }
 
+  private syncAndroidTextInput(reRequest = false): void {
+    if (!IS_ANDROID) return;
+    const nw = textInputWindow();
+    const want = this.active && this.editing !== null;
+    if (want) {
+      if (!this.imeArmed && nw?.startTextInput) {
+        nw.startTextInput();
+        this.imeArmed = true;
+      } else if (reRequest) {
+        nw?.requestTextInput?.();
+      }
+    } else if (this.imeArmed && nw?.stopTextInput) {
+      nw.stopTextInput();
+      this.imeArmed = false;
+    }
+  }
+
   setActive(a: boolean): void {
     if (this.active === a) return;
     this.active = a;
@@ -326,6 +345,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       this.palettePop = null;
       void this.deactivateWeb();
     }
+    this.syncAndroidTextInput();
     this.framePending = true;
   }
 
@@ -355,6 +375,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.webCapturing.clear();
     this.wb = normalizeWbContent(c) ?? emptyWhiteboard();
     this.editing = null;
+    this.syncAndroidTextInput();
     this.draft = null;
     this.menu = null;
     this.selected.clear();
@@ -711,6 +732,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
           }
         }
         if (inside) {
+          this.syncAndroidTextInput(true);
           const now = performance.now();
           const near = Math.hypot(e.clientX - this.lastClick.x, e.clientY - this.lastClick.y) < 8;
           this.clickN = near && now - this.lastClick.t < 400 ? this.clickN + 1 : 1;
@@ -1945,6 +1967,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     };
     this.selected = new Set([it.id]);
     this.blinkT = 0;
+    this.syncAndroidTextInput();
   }
 
   /** Undo-diff signature: plain text alone, or text+spans when styled. */
@@ -2095,6 +2118,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const e = this.editing;
     if (!e) return;
     this.editing = null;
+    this.syncAndroidTextInput();
     this.fmtPop = null;
     const item = this.wb.items.find((i) => i.id === e.itemId);
     const curText = item ? ((e.field === "text" ? item.text
@@ -3905,7 +3929,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     };
     const bar = renderFormatBar({
       pass: this.pass, cache: this.cache, atlas: this.atlas,
-      x, y, buttons: BTNS, theme, shadow: true,
+      x, y, buttons: BTNS, theme, shadow: true, pixelScale: this.dpr,
     });
     this.fmtBar = bar.rect;
     this.fmtBtns = bar.buttons;
@@ -4678,6 +4702,8 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.editing = null;
+    this.syncAndroidTextInput();
     void this.deactivateWeb();
     this.unsubs.forEach(u => u());
     this.imgAtlas.destroy();

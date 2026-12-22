@@ -13,13 +13,14 @@ import { fileURLToPath } from "node:url";
 import type { HtmlUiContext, OsrDomEvent, UiPanelHandle } from "@downdraft/engine/modules/html-ui";
 import type { AppContext } from "@downdraft/engine/app/main";
 import { createLogger } from "@downdraft/engine/util/logger";
-import { store, type PageType } from "../app/store";
+import { store, type AppState, type PageType } from "../app/store";
 import { activatePage, canReorderPage, closeAllTabs, closeOtherTabs, closeTab, createPage, deletePage, destroyPage, duplicatePage, openPage, renamePage, reorderPage, restorePage, toggleExpanded, toggleFavorite, undoPageReorder } from "../app/actions";
-import { serveThumbs, setThumbUi } from "../app/thumbnails";
 import { clipboardSet } from "../app/clipboard";
 import { chromeCss, tokens, type ThemeTokens } from "../app/theme";
 import { iconBytes } from "./icons";
-import { configureTitleFit, ctxMenuMarkup, disposeTitleFit, sidebarMarkup, topbarMarkup, visibleTreePageIds, type CtxMenuKind } from "./shell-markup";
+import { configureTitleFit, ctxMenuMarkup, disposeTitleFit, sidebarMarkup, topbarMarkup, visibleTreePageIds, breadcrumbText, saveIndicatorText, tabStripWindow, type CtxMenuKind } from "./shell-markup";
+import { panelRasterScale } from "./panel-scale";
+import { systemBarInsets } from "./system-insets";
 import { installPluginUiWiring } from "../plugins/core/uiwiring";
 import { dispatchNavAction } from "../plugins/core/api/ui";
 import { pluginHost } from "../plugins/core/host";
@@ -84,6 +85,69 @@ function pageType(v: string | undefined): PageType {
   return v || "doc";
 }
 
+/** Compare the page metadata that chrome actually renders. Content saves bump
+ *  only `updatedAt`; treating that as a chrome change rebuilds both Blitz docs
+ *  on every autosave, which is a major mobile input-latency source. */
+function chromePagesEqual(a: AppState["pages"], b: AppState["pages"]): boolean {
+  if (a === b) return true;
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const id = ak[i]!;
+    const x = a[id];
+    const y = b[id];
+    if (x === y) continue;
+    if (!x || !y) return false;
+    if (x.title !== y.title || x.type !== y.type || x.parentId !== y.parentId
+      || x.children !== y.children || x.icon !== y.icon || x.favorite !== y.favorite
+      || x.deleted !== y.deleted || x.deletedWith !== y.deletedWith || x.expanded !== y.expanded) return false;
+  }
+  return true;
+}
+
+function chromeSnapshot(s: AppState) {
+  return {
+    pages: s.pages,
+    rootOrder: s.rootOrder,
+    openTabs: s.openTabs,
+    theme: s.theme,
+    sidebarView: s.sidebarView,
+    editorAnimations: s.editorAnimations,
+    renamingId: s.renamingId,
+    showBreadcrumb: s.showBreadcrumb,
+    linkCtrlClick: s.linkCtrlClick,
+    reorderUndo: s.reorderUndo,
+    sidebarCollapsed: s.sidebarCollapsed,
+    sidebarWidth: s.sidebarWidth,
+    pluginUiVersion: s.pluginUiVersion,
+    windowW: s.windowW,
+    windowH: s.windowH,
+    dpr: s.dpr,
+    activePageId: s.activePageId,
+    saveIndicator: s.saveIndicator,
+  };
+}
+
+function chromeStructuralEqual(a: ReturnType<typeof chromeSnapshot>, b: ReturnType<typeof chromeSnapshot>): boolean {
+  return chromePagesEqual(a.pages, b.pages)
+    && a.rootOrder === b.rootOrder
+    && a.openTabs === b.openTabs
+    && a.theme === b.theme
+    && a.sidebarView === b.sidebarView
+    && a.editorAnimations === b.editorAnimations
+    && a.renamingId === b.renamingId
+    && a.showBreadcrumb === b.showBreadcrumb
+    && a.linkCtrlClick === b.linkCtrlClick
+    && a.reorderUndo === b.reorderUndo
+    && a.sidebarCollapsed === b.sidebarCollapsed
+    && a.sidebarWidth === b.sidebarWidth
+    && a.pluginUiVersion === b.pluginUiVersion
+    && a.windowW === b.windowW
+    && a.windowH === b.windowH
+    && a.dpr === b.dpr;
+}
+
 export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   configureTitleFit(join(fontDir(), "Inter-Regular.ttf"));
   const s0 = store.getState();
@@ -92,13 +156,19 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   // Buffer px per CSS px — panels get zoom=dpr so doc CSS px are logical px,
   // and chrome rect dims scale up to stay logical-sized.
   const dpr0 = ctx.surface.clientWidth > 0 ? ctx.surface.width / ctx.surface.clientWidth : 1;
+  const insets0 = systemBarInsets(dpr0);
   const sw = s0.sidebarCollapsed ? 0 : s0.sidebarWidth;
   const th = s0.topbarHeight;
   store.setState({
     windowW: W,
     windowH: H,
     dpr: dpr0,
-    contentRect: { x: sw * dpr0, y: th * dpr0, w: W - sw * dpr0, h: H - th * dpr0 },
+    contentRect: {
+      x: sw * dpr0,
+      y: insets0.top + th * dpr0,
+      w: W - sw * dpr0,
+      h: H - insets0.top - insets0.bottom - th * dpr0,
+    },
   });
 
   let fontFaces = "";
@@ -108,35 +178,36 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   });
   void fontP;
 
-  setThumbUi(ui);
-  serveThumbs();
   const unsubPluginWiring = installPluginUiWiring();
   ui.onDispose(unsubPluginWiring);
   installPluginPanelHost(ui);
 
   const st = store.getState();
   const t = tokens(st.theme);
+  const rasterScale = panelRasterScale(dpr0);
+  let tabStripStart = tabStripWindow(st, 0, true).start;
 
   const sidebar = ui.mount(
     wrap(pageCss(t, fontFaces) + sidebarMarkup(st), "sidebar"),
-    { id: "sidebar", rect: { x: 0, y: 0, w: sw * dpr0, h: H }, z: 10, scale: 2, zoom: dpr0, smoothWheel: true },
+    { id: "sidebar", rect: { x: 0, y: insets0.top, w: sw * dpr0, h: H - insets0.top - insets0.bottom }, z: 10, scale: rasterScale, zoom: dpr0, smoothWheel: true },
   );
   const topbar = ui.mount(
-    wrap(pageCss(t, fontFaces) + topbarMarkup(st), "topbar"),
-    { id: "topbar", rect: { x: sw * dpr0, y: 0, w: W - sw * dpr0, h: th * dpr0 }, z: 10, scale: 2, zoom: dpr0 },
+    wrap(pageCss(t, fontFaces) + topbarMarkup(st, tabStripStart), "topbar"),
+    { id: "topbar", rect: { x: sw * dpr0, y: insets0.top, w: W - sw * dpr0, h: th * dpr0 }, z: 10, scale: rasterScale, zoom: dpr0 },
   );
 
   function layout() {
     const s = store.getState();
     const w = s.windowW, h = s.windowH, d = s.dpr;
+    const insets = systemBarInsets(d);
     // Panel rects are buffer px — sidebarWidth/topbarHeight are logical px.
     const sw = s.sidebarCollapsed ? 0 : s.sidebarWidth;
-    sidebar.setRect({ x: 0, y: 0, w: sw * d, h }, d);
-    topbar.setRect({ x: sw * d, y: 0, w: w - sw * d, h: s.topbarHeight * d }, d);
+    sidebar.setRect({ x: 0, y: insets.top, w: sw * d, h: h - insets.top - insets.bottom }, d);
+    topbar.setRect({ x: sw * d, y: insets.top, w: w - sw * d, h: s.topbarHeight * d }, d);
     store.setState({
       contentRect: {
-        x: sw * d, y: s.topbarHeight * d,
-        w: w - sw * d, h: h - s.topbarHeight * d,
+        x: sw * d, y: insets.top + s.topbarHeight * d,
+        w: w - sw * d, h: h - insets.top - insets.bottom - s.topbarHeight * d,
       },
     });
     refreshNavRects(false);
@@ -155,7 +226,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   const CTX_ROOT = `<div id="ctxroot" style="width:100%;height:100%"></div>`;
   const menu = ui.mount(
     `<div class="sc-col" style="width:100%;height:100%">${pageCss(t, fontFaces)}${CTX_ROOT}</div>`,
-    { id: "ctxmenu", rect: { x: 0, y: 0, w: 0, h: 0 }, z: 60, scale: 2, zoom: dpr0 },
+    { id: "ctxmenu", rect: { x: 0, y: 0, w: 0, h: 0 }, z: 60, scale: rasterScale, zoom: dpr0 },
   );
   menu.onEvent((ev) => {
     if (ev.t === "contextmenu" || (ev.t === "keydown" && ev.k === "Escape")) closeCtxMenu();
@@ -494,37 +565,74 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   sidebar.onEvent(panelEvents(sidebar));
   topbar.onEvent(panelEvents(topbar));
 
-  function rerender() {
+  function rerender(recenterActiveTab = false) {
     if (navDrag) {
       navRerenderPending = true;
       return;
     }
     const s = store.getState();
+    tabStripStart = tabStripWindow(s, tabStripStart, recenterActiveTab).start;
     const css = pageCss(tokens(s.theme), fontFaces);
     sidebar.setHtml(wrap(css + sidebarMarkup(s), "sidebar"));
-    topbar.setHtml(wrap(css + topbarMarkup(s), "topbar"));
+    topbar.setHtml(wrap(css + topbarMarkup(s, tabStripStart), "topbar"));
     if (s.renamingId) sidebar.focus("[data-rename-input]");
     refreshNavRects();
   }
 
-  // Selective re-render: only when chrome-relevant state changes. The store
-  // is updated immutably, so reference equality on the relevant slices is a
-  // complete change check — no per-notification JSON.stringify of the whole
-  // page tree.
-  let prevChrome: unknown[] | null = null;
-  let prevSidebarCollapsed = store.getState().sidebarCollapsed;
+  // Selective chrome updates. Structural changes still rebuild the small
+  // markup docs, but caret-like state (active page, save label) mutates the
+  // existing DOM instead. This keeps tab activation off the O(pages+tabs)
+  // relayout/raster path — important on Android, where full chrome frames are
+  // tens of milliseconds in the Blitz worker.
+  const setActiveAttr = (panel: UiPanelHandle, selector: string, active: boolean) => {
+    if (active) panel.setAttr(selector, "data-active", "true");
+    else panel.removeAttr(selector, "data-active");
+  };
+  const updateActivePageChrome = (prevId: string | null, nextId: string | null) => {
+    const changed = new Set([prevId, nextId].filter((id): id is string => !!id));
+    changed.forEach((id) => {
+      const active = id === nextId;
+      setActiveAttr(sidebar, `[data-nav-id="${id}"]`, active);
+      setActiveAttr(sidebar, `[data-fav-id="${id}"]`, active);
+      setActiveAttr(topbar, `[data-tab-id="${id}"]`, active);
+    });
+  };
+
+  let prevChrome = chromeSnapshot(store.getState());
   const unsub = store.subscribe((s) => {
-    const cur = [
-      s.pages, s.rootOrder, s.activePageId, s.openTabs, s.theme, s.saveIndicator,
-      s.sidebarView, s.thumbVersion, s.editorAnimations, s.renamingId, s.showBreadcrumb,
-      s.linkCtrlClick, s.reorderUndo, s.sidebarCollapsed, s.pluginUiVersion,
-    ];
-    const collapsedChanged = s.sidebarCollapsed !== prevSidebarCollapsed;
-    prevSidebarCollapsed = s.sidebarCollapsed;
-    if (prevChrome && cur.every((v, i) => v === prevChrome![i])) return;
+    const cur = chromeSnapshot(s);
+    const structuralSame = chromeStructuralEqual(prevChrome, cur);
+    const collapsedChanged = s.sidebarCollapsed !== prevChrome.sidebarCollapsed;
+    const activeChanged = cur.activePageId !== prevChrome.activePageId;
+    if (!structuralSame) {
+      const win = tabStripWindow(s, tabStripStart, false);
+      const pinnedActiveOffscreen = cur.openTabs !== prevChrome.openTabs
+        && win.activeIndex >= 0 && !win.activeInRequested;
+      prevChrome = cur;
+      if (collapsedChanged) layout();
+      rerender(activeChanged || pinnedActiveOffscreen);
+      return;
+    }
+
+    const saveChanged = cur.saveIndicator !== prevChrome.saveIndicator;
+    if (!activeChanged && !saveChanged) return;
+
+    // Activating a pinned tab outside the bounded window must re-window the
+    // strip; otherwise active/save changes are tiny DOM mutations.
+    const win = tabStripWindow(s, tabStripStart, false);
+    const needsTabWindow = activeChanged && win.activeIndex >= 0 && !win.activeInRequested;
+    if (needsTabWindow) {
+      prevChrome = cur;
+      rerender(true);
+      return;
+    }
+
+    if (activeChanged) {
+      updateActivePageChrome(prevChrome.activePageId, cur.activePageId);
+      topbar.setText("[data-breadcrumb]", breadcrumbText(s));
+    }
+    if (saveChanged) topbar.setText("[data-save-indicator]", saveIndicatorText(cur.saveIndicator));
     prevChrome = cur;
-    if (collapsedChanged) layout();
-    rerender();
   });
   ui.onDispose(unsub);
   ui.onDispose(disposeTitleFit);
@@ -540,6 +648,19 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   // ── Actions ──────────────────────────────────────────────────────────
   ui.onAction("new-page", (d) => {
     createPage({ type: pageType(d.type) });
+  });
+  ui.onAction("tab-strip-left", () => {
+    const win = tabStripWindow(store.getState(), tabStripStart, false);
+    tabStripStart = Math.max(0, tabStripStart - Math.max(1, win.maxVisible - 1));
+    rerender();
+  });
+  ui.onAction("tab-strip-right", () => {
+    const win = tabStripWindow(store.getState(), tabStripStart, false);
+    tabStripStart = Math.min(
+      Math.max(0, win.tabs.length - win.maxVisible),
+      tabStripStart + Math.max(1, win.maxVisible - 1),
+    );
+    rerender();
   });
   ui.onAction("new-subpage", (d, ev) => {
     if (!d.id) return;
