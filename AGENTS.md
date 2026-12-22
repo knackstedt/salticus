@@ -60,9 +60,11 @@
 
 ## Android packaging / on-device verification
 
-- Build the APK with `bunx draft release --target=android --mcp`; output is
-  `release/salticus-android.apk` (default ABI `arm64-v8a`, override with
-  `--abi=x86_64`/`all`). Install with `adb install -r` and launch the
+- `bun run build` / `bun run release` includes a production APK at
+  `release/salticus-android.apk` (default ABI `arm64-v8a`). For an
+  automation-enabled device build use
+  `bunx draft release --target=android --mcp`; override the ABI with
+  `--abi=x86_64`/`all`. Install with `adb install -r` and launch the
   `com.downdraft.salticus` launcher activity. Verify `classes.dex` exists in
   the APK (`unzip -l ... | grep classes.dex`); if it is missing, the CLI
   skipped the small Java shim compile/package step — usually because the app
@@ -91,6 +93,11 @@
 - Release packaging uses the engine's embedded-libnode small-icu plus
   external `icudt*l.dat` under `assets/bundle/icu/`; do not strip that data
   from the APK — `Intl.Segmenter` crashes without it.
+- A standalone npm-install build cannot compile Android engine cdylibs from
+  source: the CLI fetches `@downdraft/native-android-<arch>` plus
+  `@downdraft/native-mobile-android-<arch>` matching its own version. If those
+  artifacts are not published yet, use the linked local engine checkout or
+  publish the engine native packages before expecting CI/release APKs.
 
 ## Whiteboard frames + web embeds
 

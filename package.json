@@ -19,24 +19,25 @@
   },
   "scripts": {
     "dev": "draft dev",
-    "build": "draft release --stage=build",
-    "release": "draft release",
+    "build": "draft release --stage=build && draft release --stage=build --target=android",
+    "build:android": "draft release --stage=build --target=android",
+    "release": "draft release && draft release --target=android",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
     "test": "npm test"
   },
   "dependencies": {
-    "@downdraft/devtools": "^0.15.2",
-    "@downdraft/engine": "^0.15.2",
-    "@downdraft/native-linux-x64": "^0.15.2",
-    "@downdraft/platform-native": "^0.15.2",
-    "@downdraft/webui-cef": "^0.15.2",
+    "@downdraft/devtools": "^0.15.5",
+    "@downdraft/engine": "^0.15.5",
+    "@downdraft/native-linux-x64": "^0.15.5",
+    "@downdraft/platform-native": "^0.15.5",
+    "@downdraft/webui-cef": "^0.15.5",
     "harfbuzzjs": "^1.6.3",
     "pdfkit": "0.20.2",
     "zustand": "^5.0.15"
   },
   "devDependencies": {
-    "@downdraft/cli": "^0.15.2",
+    "@downdraft/cli": "^0.15.5",
     "@types/bun": "^1.4.4",
     "@types/node": "^22.10.0",
     "@types/pdfkit": "0.17.7",

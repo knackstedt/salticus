@@ -48,8 +48,13 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Build (linux, win, mac)
+      - name: Build (linux, win, mac, android)
         run: bun run build
+
+      - name: Verify Android APK
+        run: |
+          test -s release/salticus-android.apk
+          unzip -l release/salticus-android.apk | grep -q classes.dex
 
       - name: Package artifacts
         working-directory: release
@@ -72,3 +77,4 @@ jobs:
           release/*.rpm
           release/*.AppImage
           release/*.flatpak
+          release/salticus-android.apk
