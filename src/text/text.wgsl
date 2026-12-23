@@ -20,7 +20,7 @@
 struct Uniforms {
   surface : vec2f,   // px surface size
   time    : f32,
-  _pad    : f32,
+  pxScale : f32,
 };
 
 struct Instance {
@@ -136,7 +136,7 @@ fn fs(in : VsOut) -> @location(0) vec4f {
       p.y < 0.0);
     let r = select(0.0, d.aux.y, (m & corner) != 0u);
     let sdf = sdRoundBox(p, half, r);
-    let aa = clamp(0.5 - sdf, 0.0, 1.0);
+    let aa = clamp(0.5 - sdf * max(u.pxScale, 0.001), 0.0, 1.0);
     let a = d.color.a * aa;
     return vec4f(d.color.rgb * a, a);
   }

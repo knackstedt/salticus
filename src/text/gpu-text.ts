@@ -264,6 +264,7 @@ export class GpuTextPass {
     this.uniformData[0] = surfaceW / scale;
     this.uniformData[1] = surfaceH / scale;
     this.uniformData[2] = time;
+    this.uniformData[3] = scale;
     this.device.queue.writeBuffer(this.uniformBuf, 0, this.uniformData);
     this.device.queue.writeBuffer(this.instanceBuf, 0, this.data, 0, this.count * FLOATS_PER_INSTANCE);
     pass.setPipeline(this.pipeline);

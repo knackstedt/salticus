@@ -56,6 +56,30 @@ jobs:
           test -s release/salticus-android.apk
           unzip -l release/salticus-android.apk | grep -q classes.dex
 
+      - name: Verify Windows artifact
+        working-directory: release/salticus-win
+        run: |
+          test -s salticus-win.exe
+          test -s vulkan-1.dll
+          for f in \
+            native/downdraft_platform.dll \
+            native/downdraft_webui_cef.dll \
+            native/downdraft_cef_helper.exe \
+            native/libcef.dll \
+            native/vk_swiftshader.dll \
+            native/vk_swiftshader_icd.json; do
+            test -s "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+          # Downdraft's Rust cdylibs must not require a machine-wide VC++
+          # redistributable unless the runtime DLLs are deliberately bundled.
+          for dll in native/downdraft_*.dll native/downdraft_cef_helper.exe; do
+            if objdump -p "$dll" 2>/dev/null | grep -qi '^[[:space:]]*DLL Name: VCRUNTIME140' \
+              && ! test -s native/vcruntime140.dll && ! test -s vcruntime140.dll; then
+              echo "::error::$dll imports VCRUNTIME140.dll but no redistributable runtime is bundled"
+              exit 1
+            fi
+          done
+
       - name: Package artifacts
         working-directory: release
         run: |

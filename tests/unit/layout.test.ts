@@ -24,6 +24,7 @@ const { DocLayouter } = await import("../../src/editor/layout");
 
 const ADV = 8;
 const WIDTH = 200;
+const EOL = 6;
 
 const shape = (len: number, rtl = false): RunShape => {
   const clusterOffsets = new Float32Array(len + 1);
@@ -60,7 +61,7 @@ const blkLayout = () => lay([
 describe("selectionRects — line breaks", () => {
   test("a selection covering only the \n paints a stub at line end", () => {
     const r = layouter.selectionRects(nlLayout(), { block: 0, offset: 3 }, { block: 0, offset: 4 });
-    expect(r).toEqual([{ x: 3 * ADV, y: 0, w: WIDTH - 3 * ADV, h: 20, eol: true }]);
+    expect(r).toEqual([{ x: 3 * ADV, y: 0, w: EOL, h: 20, eol: true }]);
   });
 
   test("selection ending at EOL does NOT cover the \n", () => {
@@ -68,9 +69,9 @@ describe("selectionRects — line breaks", () => {
     expect(r).toEqual([{ x: 0, y: 0, w: 3 * ADV, h: 20, eol: false }]);
   });
 
-  test("mid-line into the next line fills to the column edge", () => {
+  test("mid-line into the next line extends past the glyphs", () => {
     const r = layouter.selectionRects(nlLayout(), { block: 0, offset: 1 }, { block: 0, offset: 5 });
-    expect(r[0]).toEqual({ x: ADV, y: 0, w: WIDTH - ADV, h: 20, eol: false });
+    expect(r[0]).toEqual({ x: ADV, y: 0, w: 2 * ADV + EOL, h: 20, eol: false });
     expect(r[1]).toEqual({ x: 0, y: 20, w: ADV, h: 20, eol: false });
   });
 
@@ -78,14 +79,14 @@ describe("selectionRects — line breaks", () => {
     const r = layouter.selectionRects(blkLayout(), { block: 0, offset: 3 }, { block: 1, offset: 0 });
     // Through-selection stretches the stub across the 10px block gap to the
     // next line's top (y=30) so contiguous selection paints unbroken.
-    expect(r).toEqual([{ x: 3 * ADV, y: 0, w: WIDTH - 3 * ADV, h: 30, eol: true }]);
+    expect(r).toEqual([{ x: 3 * ADV, y: 0, w: EOL, h: 30, eol: true }]);
   });
 
   test("selection ending at a later block's start paints nothing there", () => {
     const r = layouter.selectionRects(blkLayout(), { block: 0, offset: 0 }, { block: 1, offset: 0 });
     expect(r.length).toBe(1);
     expect(r[0]!.eol).toBe(false);
-    expect(r[0]!.w).toBe(WIDTH); // full line + boundary fill
+    expect(r[0]!.w).toBe(3 * ADV + EOL);
   });
 
   test("empty middle line inside a spanned selection gets a stub", () => {
@@ -97,17 +98,17 @@ describe("selectionRects — line breaks", () => {
     ]);
     const r = layouter.selectionRects(l, { block: 0, offset: 0 }, { block: 0, offset: 4 });
     expect(r.length).toBe(3);
-    expect(r[1]).toEqual({ x: 0, y: 20, w: WIDTH, h: 20, eol: true });
+    expect(r[1]).toEqual({ x: 0, y: 20, w: EOL, h: 20, eol: true });
   });
 
-  test("wrapped continuation fills the first line to the edge", () => {
+  test("wrapped continuation extends past the first line's glyphs", () => {
     // "abcdef" soft-wrapped after "abc" — no \n, blockEnd == next blockStart.
     const l = lay([
       line(0, 0, 0, 3, [seg(0, "abc", 0)]),
       line(20, 0, 3, 6, [seg(0, "def", 3)]),
     ]);
     const r = layouter.selectionRects(l, { block: 0, offset: 1 }, { block: 0, offset: 4 });
-    expect(r[0]).toEqual({ x: ADV, y: 0, w: WIDTH - ADV, h: 20, eol: false });
+    expect(r[0]).toEqual({ x: ADV, y: 0, w: 2 * ADV + EOL, h: 20, eol: false });
     expect(r[1]).toEqual({ x: 0, y: 20, w: ADV, h: 20, eol: false });
   });
 
@@ -135,7 +136,7 @@ describe("selectionRects — line breaks", () => {
     ]);
     const r = layouter.selectionRects(l, { block: 0, offset: 2 }, { block: 0, offset: 3 });
     // Bare \n selection on an RTL line: stub sits left of the run's edge.
-    expect(r).toEqual([{ x: 0, y: 0, w: 10, h: 20, eol: true }]);
+    expect(r).toEqual([{ x: 10 - EOL, y: 0, w: EOL, h: 20, eol: true }]);
   });
 });
 

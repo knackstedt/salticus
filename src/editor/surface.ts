@@ -3074,13 +3074,28 @@ export class EditorSurface implements ScreenUiCompositor {
     if (this.anchor !== null && this.anchor.block !== TITLE_BLOCK && this.caret.block !== TITLE_BLOCK) {
       const [a, b] = docCompare(this.anchor, this.caret) <= 0
         ? [this.anchor, this.caret] : [this.caret, this.anchor];
-      const rects = this.layouter.selectionRects(this.layout, a, b);
+      const rawRects = this.layouter.selectionRects(this.layout, a, b);
+      const pixel = 1 / this.textScale();
+      const rects: { x: number; y: number; w: number; h: number }[] = [];
+      for (let i = 0; i < rawRects.length; i++) {
+        const r = rawRects[i]!;
+        const x0 = this.snapTextPx(ox + r.x);
+        const x1 = this.snapTextPx(ox + r.x + Math.max(2, r.w));
+        let y0 = this.snapTextPx(oy + r.y);
+        let y1 = this.snapTextPx(oy + r.y + r.h);
+        const prev = rects[i - 1], rawPrev = rawRects[i - 1];
+        if (prev && rawPrev && Math.abs(rawPrev.y + rawPrev.h - r.y) < 0.01) {
+          y0 = prev.y + prev.h;
+        }
+        if (y1 <= y0) y1 = y0 + pixel;
+        rects.push({ x: x0, y: y0, w: Math.max(pixel, x1 - x0), h: y1 - y0 });
+      }
       for (let i = 0; i < rects.length; i++) {
         const r = rects[i]!;
         // fragmentCorners squares off corners an abutting fragment covers —
         // translucent fills can't overlap, so seams share an edge instead
         // of bridging (a bridge double-blends into a darker stripe).
-        p.roundedRect(ox + r.x, oy + r.y, Math.max(2, r.w), r.h,
+        p.roundedRect(r.x, r.y, r.w, r.h,
           Math.min(4.5, r.h * 0.22), t.selection, fragmentCorners(rects, i));
       }
     }

@@ -87,6 +87,7 @@ const CODE_SPACING = 1.38;
 const BLOCK_GAP = 4;         // px between blocks — writer-tight, not double-spaced
 const H_GAP = 8;             // extra gap around headings
 export const INDENT = 26;           // list/quote indent
+const EOL_SELECTION_W = 6;
 
 interface Token {
   spanIdx: number;
@@ -382,8 +383,9 @@ export class DocLayouter {
       const lo = Math.max(line.block === a.block ? a.offset : line.blockStart, line.blockStart);
       const hi = Math.min(line.block === b.block ? b.offset : line.blockEnd, line.blockEnd);
       // The break after a line (\n, soft wrap, or block edge) owns no segment
-      // — its offset IS the line end. When the selection covers it, fill to
-      // the text-column edge (the LEFT edge for RTL runs) so it reads.
+      // — its offset IS the line end. When the selection covers it, paint a
+      // short stub past the glyphs (toward the LEFT for RTL runs) so it reads
+      // without turning empty lines into full-column bars.
       const lineEnd = { block: line.block, offset: line.blockEnd };
       const through = docOrder(lineEnd, b) < 0;
       const last = line.segments[line.segments.length - 1];
@@ -401,7 +403,13 @@ export class DocLayouter {
         // line) — still paint a stub or the selected break is invisible.
         if (through && docOrder(a, lineEnd) <= 0) {
           const x = this.xForPos(line, lineEnd);
-          out.push(rtl ? { x: 0, y, w: x, h, eol: true } : { x, y, w: layout.width - x, h, eol: true });
+          if (rtl) {
+            const sx = Math.max(0, x - EOL_SELECTION_W);
+            out.push({ x: sx, y, w: x - sx, h, eol: true });
+          } else {
+            const ex = Math.min(layout.width, x + EOL_SELECTION_W);
+            out.push({ x, y, w: Math.max(0, ex - x), h, eol: true });
+          }
         }
         return;
       }
@@ -409,9 +417,15 @@ export class DocLayouter {
       const x1 = this.xForPos(line, { block: line.block, offset: hi });
       const lx = Math.min(x0, x1);
       const rx = Math.max(x0, x1);
-      out.push(!through ? { x: lx, y, w: rx - lx, h, eol: false }
-        : rtl ? { x: 0, y, w: rx, h, eol: false }
-          : { x: lx, y, w: layout.width - lx, h, eol: false });
+      if (!through) {
+        out.push({ x: lx, y, w: rx - lx, h, eol: false });
+      } else if (rtl) {
+        const sx = Math.max(0, lx - EOL_SELECTION_W);
+        out.push({ x: sx, y, w: rx - sx, h, eol: false });
+      } else {
+        const ex = Math.min(layout.width, rx + EOL_SELECTION_W);
+        out.push({ x: lx, y, w: Math.max(0, ex - lx), h, eol: false });
+      }
     });
     return out;
   }
