@@ -30,7 +30,7 @@ import {
   docCompare, blockText, newBlockId, spansText, spliceSpans, takeSpansFrom,
   wordBackInDoc, wordEndOffset, wordForwardInDoc, wordStartOffset,
   type Block, type BlockKind, type Doc, type DocPos, type Span, type SpanStyle,
-  type TableCell, type TablePos, type TextStyle,
+  type TableCell, type TablePos, type TableStylePreset, type TextStyle,
 } from "./model";
 import { itemToBlock, markdownToItems, mergeBlocksAtCaret, parseInline, parseMarkdownBlocks, serializeBlocks, serializeFragment } from "./clipmd";
 import { htmlToMarkdown } from "./htmlmd";
@@ -40,7 +40,7 @@ import { darkSyntax, lightSyntax } from "./highlight";
 import {
   cellLength, cloneBlockPayload, createTableBlock, createTableData,
   deleteTableColumn, deleteTableRow, insertTableColumn, insertTableRow,
-  normalizeTable, tableOf,
+  moveTableColumn, moveTableRow, normalizeTable, resolveTableColors, tableOf,
 } from "./table";
 import { docLinkAt, type DocLink } from "./links";
 import { store } from "../app/store";
@@ -165,8 +165,9 @@ interface CtxMenuState {
   index: number;
   /** Screen-space rect — set during render for hit testing. */
   rect: { x: number; y: number; w: number; h: number } | null;
-  /** "Turn into" submenu. */
+  /** Cascading submenu — which one is open, or null. */
   subOpen: boolean;
+  subKind: "turn" | "row" | "column" | "style" | null;
   subIndex: number;
   subRect: { x: number; y: number; w: number; h: number } | null;
   /** Doc position where the menu was invoked — target for block ops. */
@@ -301,6 +302,21 @@ export class EditorSurface implements ScreenUiCompositor {
 
   // ── Context menu + block drag ─────────────────────────────────────────────
   private ctxMenu: CtxMenuState | null = null;
+  /** Floating color grid for table fills/borders — opened from the ctx menu,
+   *  rendered through the shared tone-popover chrome. */
+  private tableTonePop: {
+    target: "headerBg" | "bodyBg" | "cellBg" | "border";
+    tablePos: TablePos;
+    rect: { x: number; y: number; w: number; h: number } | null;
+    cells: { value: Rgba | undefined; r: { x: number; y: number; w: number; h: number } }[];
+    x: number;
+    y: number;
+    t0: number;
+  } | null = null;
+  /** Last known pointer position in surface space — drives hover chrome
+   *  (table edge add buttons) even when no drag is active. -1 = unknown. */
+  private pointerX = -1;
+  private pointerY = -1;
   /** Bottom-center export status pill. */
   private toast: { text: string; t: number; progress?: number; sticky?: boolean } | null = null;
   private pdfExporter: DocPdfExportClient | null = null;
@@ -633,12 +649,22 @@ export class EditorSurface implements ScreenUiCompositor {
           const hit = this.menuRowAt(m, e.clientY);
           const row = hit >= 0 ? m.rows[hit]! : null;
           if (row && !("sep" in row) && !row.disabled) {
-            if (row.id === "turn") this.openSubmenu(m, hit);
+            if (this.subKindForRow(row) !== null) this.openSubmenu(m, hit);
             else this.ctxAction(row.id);
           }
           return;
         }
         this.ctxMenu = null; // click outside dismisses (a right-click re-opens below)
+      }
+      // Table color grid eats its own clicks; anywhere else dismisses it.
+      if (this.tableTonePop) {
+        const pop = this.tableTonePop;
+        ctrl.stopPropagation();
+        const cell = pop.rect && inside(e.clientX, e.clientY, pop.rect)
+          ? pop.cells.find(c => inside(e.clientX, e.clientY, c.r)) : undefined;
+        if (cell) this.applyTableTone(pop.target, cell.value);
+        else this.tableTonePop = null;
+        return;
       }
       // Overlays eat their own clicks first.
       if (this.slash?.rect && inside(e.clientX, e.clientY, this.slash.rect)) {
@@ -763,6 +789,49 @@ export class EditorSurface implements ScreenUiCompositor {
         return;
       }
 
+      // Edge add-buttons intercept before cell hit-testing — they overlap
+      // the grid border and must win there. Only hot tables render them, and
+      // invisible chrome is never clickable.
+      if (this.layout) {
+        const oyx = this.rect.y + PAD_TOP + TITLE_H - this.scrollY;
+        let edgeHit: { table: TableLayout; kind: "row" | "col" } | null = null;
+        for (const tl of this.layout.tables) {
+          if (!this.tableEdgeHot(tl, oyx)) continue;
+          const btns = this.tableEdgeButtonRects(tl, oyx);
+          if (inside(e.clientX, e.clientY, { x: btns.row.x - 3, y: btns.row.y - 3, w: btns.row.w + 6, h: btns.row.h + 6 })) {
+            edgeHit = { table: tl, kind: "row" };
+            break;
+          }
+          if (inside(e.clientX, e.clientY, { x: btns.col.x - 3, y: btns.col.y - 3, w: btns.col.w + 6, h: btns.col.h + 6 })) {
+            edgeHit = { table: tl, kind: "col" };
+            break;
+          }
+        }
+        if (edgeHit) {
+          ctrl.stopPropagation();
+          const table = tableOf(this.doc.blocks[edgeHit.table.block]);
+          if (table) {
+            this.mutate("table-structure");
+            let pos: TablePos;
+            if (edgeHit.kind === "row") {
+              insertTableRow(table, table.rows.length);
+              pos = { block: edgeHit.table.block, row: table.rows.length - 1, col: 0, offset: 0 };
+            } else {
+              insertTableColumn(table, table.rows[0]?.length ?? 1);
+              pos = {
+                block: edgeHit.table.block,
+                row: this.tableCaret?.block === edgeHit.table.block ? this.tableCaret.row : 0,
+                col: (table.rows[0]?.length ?? 1) - 1, offset: 0,
+              };
+            }
+            this.inserted();
+            const cp = this.clampTablePos(pos);
+            if (cp) this.activateTable(cp);
+          }
+          return;
+        }
+      }
+
       // Table cells have their own hit/caret space — intercept before the
       // structural document hit test collapses every click to the table block.
       const tableHit = this.hitTableAtSurface(e.clientX, e.clientY);
@@ -871,6 +940,8 @@ export class EditorSurface implements ScreenUiCompositor {
 
     this.unsubs.push(bus.onPointerMove((e, ctrl) => {
       e = this.loc(e);
+      this.pointerX = e.clientX;
+      this.pointerY = e.clientY;
       if (this.tableDragging) {
         ctrl.stopPropagation();
         const hit = this.hitTableAtSurface(e.clientX, e.clientY);
@@ -1213,9 +1284,6 @@ export class EditorSurface implements ScreenUiCompositor {
     let rows: MenuRow[];
     if (tablePos) {
       const table = tableOf(this.doc.blocks[tablePos.block]);
-      const oneRow = (table?.rows.length ?? 1) <= 1;
-      const oneCol = (table?.rows[0]?.length ?? 1) <= 1;
-      const align = table?.align[tablePos.col] ?? "left";
       rows = [
         ...(link ? [
           { id: "openLink", label: "Open link", hint: link.target } satisfies MenuRow,
@@ -1225,14 +1293,15 @@ export class EditorSurface implements ScreenUiCompositor {
         { id: "copy", label: "Copy", hint: "Ctrl+C", disabled: !hasSel },
         { id: "paste", label: "Paste", hint: "Ctrl+V" },
         { sep: true },
-        { id: "insertRowAbove", label: "Insert row above" },
-        { id: "insertRowBelow", label: "Insert row below" },
-        { id: "insertColumnLeft", label: "Insert column left" },
-        { id: "insertColumnRight", label: "Insert column right" },
-        { id: "alignColumn", label: `Align column: ${align}` },
+        { id: "rowOps", label: "Row", hint: "›" },
+        { id: "colOps", label: "Column", hint: "›" },
         { sep: true },
-        { id: "deleteRow", label: "Delete row", disabled: oneRow },
-        { id: "deleteColumn", label: "Delete column", disabled: oneCol },
+        { id: "styleOps", label: "Table style", hint: "›" },
+        { id: "colorHeader", label: "Header background…" },
+        { id: "colorBody", label: "Body background…" },
+        { id: "colorCell", label: "Cell background…" },
+        { id: "colorBorder", label: "Border color…" },
+        { id: "freezeHeader", label: "Freeze header row", hint: table?.freezeHeader ? "✓" : undefined },
         { sep: true },
         { id: "duplicate", label: "Duplicate table" },
         { id: "delete", label: "Delete table" },
@@ -1273,7 +1342,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (!("sep" in r) && !r.disabled) { index = i; break; }
     }
     this.ctxMenu = {
-      rows, index, rect: null, subOpen: false, subIndex: 0, subRect: null,
+      rows, index, rect: null, subOpen: false, subKind: null, subIndex: 0, subRect: null,
       pos, tablePos, link: link ?? undefined, x, y, t0: this.time,
     };
     this.slash = null;
@@ -1299,21 +1368,92 @@ export class EditorSurface implements ScreenUiCompositor {
 
   private openSubmenu(m: CtxMenuState, row: number): void {
     m.subOpen = true;
+    m.subKind = this.subKindForRow(m.rows[row]);
     m.subIndex = 0;
     m.index = row;
   }
 
+  /** Root rows carrying a cascade. */
+  private subKindForRow(row: MenuRow | undefined): CtxMenuState["subKind"] {
+    if (!row || "sep" in row) return null;
+    if (row.id === "turn") return "turn";
+    if (row.id === "rowOps") return "row";
+    if (row.id === "colOps") return "column";
+    if (row.id === "styleOps") return "style";
+    return null;
+  }
+
+  /** Entries of the currently open cascade. Ids either route back through
+   *  ctxAction (structure ops, style presets) or are handled specially
+   *  ("turn", exact alignment). */
+  private submenuEntries(m: CtxMenuState): { id: string; label: string; chip?: Rgba; dot?: boolean; disabled?: boolean }[] {
+    const tp = m.tablePos;
+    const table = tp ? tableOf(this.doc.blocks[tp.block]) : null;
+    if (m.subKind === "turn") {
+      const curKind = this.doc.blocks[clamp(m.pos.block, 0, Math.max(0, this.doc.blocks.length - 1))]?.kind;
+      return TURN_INTO_ITEMS.map(item => ({ id: `turn:${item.kind}`, label: item.label, dot: item.kind === curKind }));
+    }
+    if (m.subKind === "row") {
+      const row = tp?.row ?? 0;
+      const rows = table?.rows.length ?? 1;
+      return [
+        { id: "insertRowAbove", label: "Insert row above" },
+        { id: "insertRowBelow", label: "Insert row below" },
+        { id: "moveRowUp", label: "Move row up", disabled: row <= 0 },
+        { id: "moveRowDown", label: "Move row down", disabled: row >= rows - 1 },
+        { id: "deleteRow", label: "Delete row", disabled: rows <= 1 },
+      ];
+    }
+    if (m.subKind === "column") {
+      const col = tp?.col ?? 0;
+      const cols = table?.rows[0]?.length ?? 1;
+      const align = table?.align[col] ?? "left";
+      return [
+        { id: "insertColumnLeft", label: "Insert column left" },
+        { id: "insertColumnRight", label: "Insert column right" },
+        { id: "moveColumnLeft", label: "Move column left", disabled: col <= 0 },
+        { id: "moveColumnRight", label: "Move column right", disabled: col >= cols - 1 },
+        { id: "align:left", label: "Align left", dot: align === "left" },
+        { id: "align:center", label: "Align center", dot: align === "center" },
+        { id: "align:right", label: "Align right", dot: align === "right" },
+        { id: "deleteColumn", label: "Delete column", disabled: cols <= 1 },
+      ];
+    }
+    if (m.subKind === "style") {
+      const theme = this.theme;
+      const preview = (preset: TableStylePreset): Rgba => {
+        const c = resolveTableColors({ rows: [], align: [], style: preset }, theme);
+        return c.headerBg ?? [theme.divider[0], theme.divider[1], theme.divider[2], 0.35];
+      };
+      const cur = table?.style ?? "default";
+      return (["default", "good", "bad", "neutral", "clear"] as TableStylePreset[]).map(preset => ({
+        id: `style:${preset}`,
+        label: preset[0]!.toUpperCase() + preset.slice(1),
+        chip: preview(preset),
+        dot: cur === preset,
+      }));
+    }
+    return [];
+  }
+
   private activateSubmenuEntry(m: CtxMenuState, index: number): void {
-    const item = TURN_INTO_ITEMS[index];
-    if (item) this.applyTurnInto(item.kind);
+    if (m.subKind === "turn") {
+      const item = TURN_INTO_ITEMS[index];
+      if (item) this.applyTurnInto(item.kind);
+      return;
+    }
+    const entry = this.submenuEntries(m)[index];
+    if (!entry || entry.disabled) return;
+    this.ctxAction(entry.id);
   }
 
   private ctxMenuHover(x: number, y: number): void {
     const m = this.ctxMenu;
     if (!m) return;
     if (m.subOpen && m.subRect && inside(x, y, m.subRect)) {
+      const count = this.submenuEntries(m).length;
       const idx = Math.floor((y - m.subRect.y - MENU_PAD) / MENU_ROW_H);
-      if (idx >= 0 && idx < TURN_INTO_ITEMS.length) m.subIndex = idx;
+      if (idx >= 0 && idx < count) m.subIndex = idx;
       return;
     }
     if (m.rect && inside(x, y, m.rect)) {
@@ -1321,9 +1461,11 @@ export class EditorSurface implements ScreenUiCompositor {
       if (hit < 0) return;
       m.index = hit;
       const row = m.rows[hit]!;
-      // Hovering the "Turn into" row opens its submenu; anything else closes it.
-      m.subOpen = !("sep" in row) && row.id === "turn";
-      if (m.subOpen) m.subIndex = Math.min(m.subIndex, TURN_INTO_ITEMS.length - 1);
+      // Hovering a cascade row opens its submenu; anything else closes it.
+      const kind = this.subKindForRow(row);
+      m.subOpen = kind !== null;
+      m.subKind = kind;
+      if (m.subOpen) m.subIndex = Math.min(m.subIndex, this.submenuEntries(m).length - 1);
     }
   }
 
@@ -1332,6 +1474,22 @@ export class EditorSurface implements ScreenUiCompositor {
     this.ctxMenu = null;
     if (!m) return;
     const target = clamp(m.pos.block, 0, Math.max(0, this.doc.blocks.length - 1));
+    // Parameterized cascade entries — `style:<preset>` and `align:<dir>`.
+    if (id.startsWith("style:") || id.startsWith("align:")) {
+      const tp = m.tablePos;
+      const table = tp ? tableOf(this.doc.blocks[tp.block]) : null;
+      if (!tp || !table) return;
+      this.mutate("table-style");
+      if (id.startsWith("style:")) {
+        const preset = id.slice(6) as TableStylePreset;
+        if (preset === "default") delete table.style;
+        else table.style = preset;
+      } else {
+        table.align[tp.col] = id.slice(6) as "left" | "center" | "right";
+      }
+      this.inserted();
+      return;
+    }
     switch (id) {
       case "openLink": if (m.link) {
         if (m.link.kind === "url") this.followLink(m.link);
@@ -1375,14 +1533,47 @@ export class EditorSurface implements ScreenUiCompositor {
         this.inserted();
         return;
       }
-      case "alignColumn": {
+      case "moveRowUp": case "moveRowDown":
+      case "moveColumnLeft": case "moveColumnRight": {
         const tp = m.tablePos;
         const table = tp ? tableOf(this.doc.blocks[tp.block]) : null;
         if (!tp || !table) return;
         this.mutate("table-structure");
-        const cur = table.align[tp.col] ?? "left";
-        table.align[tp.col] = cur === "left" ? "center" : cur === "center" ? "right" : "left";
+        let row = tp.row;
+        let col = tp.col;
+        if (id === "moveRowUp") { moveTableRow(table, row, -1); row--; }
+        else if (id === "moveRowDown") { moveTableRow(table, row, 1); row++; }
+        else if (id === "moveColumnLeft") { moveTableColumn(table, col, -1); col--; }
+        else { moveTableColumn(table, col, 1); col++; }
+        // The caret follows the moved content so repeated invocations keep
+        // shifting the same row/column.
+        const next = this.clampTablePos({ block: tp.block, row, col, offset: tp.offset });
+        if (next) this.activateTable(next, "prev", this.tableAnchor !== null);
         this.inserted();
+        return;
+      }
+      case "freezeHeader": {
+        const tp = m.tablePos;
+        const table = tp ? tableOf(this.doc.blocks[tp.block]) : null;
+        if (!tp || !table) return;
+        this.mutate("table-style");
+        if (table.freezeHeader) delete table.freezeHeader;
+        else table.freezeHeader = true;
+        this.inserted();
+        return;
+      }
+      case "colorHeader": case "colorBody": case "colorCell": case "colorBorder": {
+        const tp = m.tablePos;
+        if (!tp) return;
+        const target = id === "colorHeader" ? "headerBg"
+          : id === "colorBody" ? "bodyBg"
+          : id === "colorCell" ? "cellBg" : "border";
+        this.tableTonePop = {
+          target: target as "headerBg" | "bodyBg" | "cellBg" | "border",
+          tablePos: { ...tp },
+          rect: null, cells: [],
+          x: m.x, y: m.y, t0: this.time,
+        };
         return;
       }
       case "export": this.openExportDialog(); return;
@@ -1652,24 +1843,50 @@ export class EditorSurface implements ScreenUiCompositor {
     };
   }
 
+  /** Cell hit from table-local content coordinates — shared by the normal
+   *  doc-space path and the pinned frozen header's screen-space strip. */
+  private hitTableCell(table: TableLayout, cell: TableCellLayout, lx: number, lyContent: number): TableHit | null {
+    let contentH = 0;
+    cell.layout.lines.forEach(line => { contentH = Math.max(contentH, line.y + line.height); });
+    const ly = clamp(lyContent, 0, Math.max(0, contentH - 0.01));
+    const hit = this.layouter.posAtWithBias(cell.layout, lx, ly);
+    const pos = this.clampTablePos({
+      block: table.block, row: cell.row, col: cell.col, offset: hit.pos.offset,
+    });
+    return pos ? { table, cell, pos, bias: hit.bias } : null;
+  }
+
   private hitTableAtSurface(sx: number, sy: number): TableHit | null {
     if (!this.layout) return null;
     const dx = sx - this.rect.x - PAD_X;
     const dy = this.docY(sy);
     for (const table of this.layout.tables) {
+      // The pinned frozen header floats in screen space — a click inside its
+      // strip targets row-0 cells before any doc-space row beneath it.
+      const pin = this.pinnedHeaderRect(table);
+      if (pin && sy >= pin.y && sy <= pin.y + pin.h && sx >= pin.x && sx <= pin.x + pin.w) {
+        let x = 0;
+        for (let c = 0; c < table.colWidths.length; c++) {
+          const w = table.colWidths[c]!;
+          if (dx >= x && dx <= x + w) {
+            const cell = table.cells.find(cc => cc.row === 0 && cc.col === c);
+            if (cell) {
+              const hit = this.hitTableCell(table, cell,
+                dx - cell.x - TABLE_CELL_PAD_X, sy - pin.y - TABLE_CELL_PAD_Y);
+              if (hit) return hit;
+            }
+            break;
+          }
+          x += w;
+        }
+      }
       if (dx < 0 || dx > table.width || dy < table.y || dy > table.y + table.height) continue;
       for (const cell of table.cells) {
         const cy0 = table.y + cell.y;
         if (dx < cell.x || dx > cell.x + cell.w || dy < cy0 || dy > cy0 + cell.h) continue;
-        const lx = dx - cell.x - TABLE_CELL_PAD_X;
-        let contentH = 0;
-        cell.layout.lines.forEach(line => { contentH = Math.max(contentH, line.y + line.height); });
-        const ly = clamp(dy - cy0 - TABLE_CELL_PAD_Y, 0, Math.max(0, contentH - 0.01));
-        const hit = this.layouter.posAtWithBias(cell.layout, lx, ly);
-        const pos = this.clampTablePos({
-          block: table.block, row: cell.row, col: cell.col, offset: hit.pos.offset,
-        });
-        if (pos) return { table, cell, pos, bias: hit.bias };
+        const hit = this.hitTableCell(table, cell,
+          dx - cell.x - TABLE_CELL_PAD_X, dy - cy0 - TABLE_CELL_PAD_Y);
+        if (hit) return hit;
       }
       // Inside the table frame but outside a reconstructed cell (should only
       // happen for malformed content) — target the first cell.
@@ -3811,10 +4028,12 @@ export class EditorSurface implements ScreenUiCompositor {
       const m = this.ctxMenu;
       if (k === "Escape") { this.ctxMenu = null; return true; }
       if (m.subOpen) {
-        const count = TURN_INTO_ITEMS.length;
-        if (k === "ArrowDown") { m.subIndex = (m.subIndex + 1) % count; return true; }
-        if (k === "ArrowUp") { m.subIndex = (m.subIndex - 1 + count) % count; return true; }
-        if (k === "ArrowLeft") { m.subOpen = false; return true; }
+        const count = this.submenuEntries(m).length;
+        if (count > 0) {
+          if (k === "ArrowDown") { m.subIndex = (m.subIndex + 1) % count; return true; }
+          if (k === "ArrowUp") { m.subIndex = (m.subIndex - 1 + count) % count; return true; }
+        }
+        if (k === "ArrowLeft") { m.subOpen = false; m.subKind = null; return true; }
         if (k === "Enter" || k === "Tab") { this.activateSubmenuEntry(m, m.subIndex); return true; }
         return true;
       }
@@ -3830,7 +4049,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (k === "ArrowRight" || k === "Enter" || k === "Tab") {
         const row = m.rows[m.index];
         if (row && !("sep" in row) && !row.disabled) {
-          if (row.id === "turn") this.openSubmenu(m, m.index);
+          if (this.subKindForRow(row) !== null) this.openSubmenu(m, m.index);
           else if (k !== "ArrowRight") this.ctxAction(row.id);
         }
         return true;
@@ -3841,6 +4060,10 @@ export class EditorSurface implements ScreenUiCompositor {
       this.toolbarPop = null;
       this.toolbarPopRect = null;
       this.toolbarPopCells = [];
+      return true;
+    }
+    if (this.tableTonePop && k === "Escape") {
+      this.tableTonePop = null;
       return true;
     }
     if (this.caret.block === TITLE_BLOCK) return this.handleTitleKey(e);
@@ -4403,6 +4626,7 @@ export class EditorSurface implements ScreenUiCompositor {
     this.renderToolbar(p, t);
     this.renderScrollbar(p, t);
     this.renderCtxMenu(p, t);
+    this.renderTableTonePop(p, t);
     this.renderExportDialog(p, t);
     this.renderToast(p, t);
 
@@ -4413,8 +4637,51 @@ export class EditorSurface implements ScreenUiCompositor {
     ], this.dpr);
   }
 
-  /** Draw structured tables: header surface, hairline grid, cell selection,
-   *  inline backgrounds, then the wrapped cell text. Cell layouts are in
+  /** Pin geometry for a frozen header in SCREEN space. The strip rides up
+   *  with the table's bottom edge once fewer than a header's worth of rows
+   *  remain — same end-of-stick behavior as position:sticky. */
+  private pinnedHeaderRect(table: TableLayout): EditorRect | null {
+    const data = this.doc.blocks[table.block]?.table;
+    if (!data?.freezeHeader) return null;
+    const headerH = table.rowHeights[0] ?? 0;
+    if (headerH <= 0) return null;
+    const oy = this.rect.y + PAD_TOP + TITLE_H - this.scrollY;
+    const clipTop = this.rect.y + PAD_TOP + TITLE_H - 12;
+    const natural = oy + table.y;
+    const bottomLimit = oy + table.y + table.height - headerH;
+    const pinY = Math.min(clipTop, bottomLimit);
+    if (natural >= pinY - 0.5) return null;
+    return { x: this.rect.x + PAD_X, y: pinY, w: table.width, h: headerH };
+  }
+
+  /** Edge add-buttons in SCREEN space: append-row centered on the bottom
+   *  border, append-column centered on the right border. */
+  private tableEdgeButtonRects(table: TableLayout, oy: number): { row: EditorRect; col: EditorRect } {
+    const tx = this.rect.x + PAD_X;
+    const ty = oy + table.y;
+    const r = 9;
+    return {
+      row: { x: tx + table.width / 2 - r, y: ty + table.height - r, w: r * 2, h: r * 2 },
+      col: { x: tx + table.width - r, y: ty + table.height / 2 - r, w: r * 2, h: r * 2 },
+    };
+  }
+
+  /** Whether a table's edge chrome is hot: pointer near the grid, or an
+   *  active cell caret inside it. Shared by rendering and hit-testing so a
+   *  button is never clickable while invisible. */
+  private tableEdgeHot(table: TableLayout, oy: number): boolean {
+    if (this.tableCaret?.block === table.block) return true;
+    if (this.pointerX < 0) return false;
+    const tx = this.rect.x + PAD_X;
+    const ty = oy + table.y;
+    const inflate = 22;
+    return this.pointerX >= tx - inflate && this.pointerX <= tx + table.width + inflate &&
+      this.pointerY >= ty - inflate && this.pointerY <= ty + table.height + inflate;
+  }
+
+  /** Draw structured tables: fills (preset/custom/per-cell), hairline grid,
+   *  cell selection, inline backgrounds, wrapped cell text — then the frozen
+   *  pinned header and hover edge chrome on top. Cell layouts are in
    *  content-local coordinates; table/cell frames are document coordinates. */
   private renderTables(p: GpuTextPass, ox: number, oy: number,
     viewTop: number, viewBot: number, t: EditorTheme): void {
@@ -4423,13 +4690,28 @@ export class EditorSurface implements ScreenUiCompositor {
       const tx = ox;
       const ty = oy + table.y;
       if (ty + table.height < viewTop || ty > viewBot) continue;
+      const data = this.doc.blocks[table.block]?.table;
+      const colors = resolveTableColors(data, t);
+      const visTop = Math.max(ty, viewTop);
+      const visBot = Math.min(ty + table.height, viewBot);
 
-      // Header surface — deliberately quieter than a codeblock, but distinct
-      // enough to read as a header row rather than zebra striping.
+      // Body-wide fill first — everything else layers over it.
+      if (colors.bodyBg && visBot > visTop) {
+        p.rect(tx, visTop, table.width, visBot - visTop, colors.bodyBg);
+      }
+      // Per-cell background overrides.
+      for (const cell of table.cells) {
+        const bg = data?.rows[cell.row]?.[cell.col]?.bg;
+        if (!bg) continue;
+        const cellTop = ty + cell.y;
+        if (cellTop + cell.h < viewTop || cellTop > viewBot) continue;
+        p.rect(tx + cell.x, cellTop, cell.w, cell.h, bg);
+      }
+
+      // Header surface.
       const headerH = table.rowHeights[0] ?? 0;
-      if (headerH > 0) {
-        p.rect(tx, ty, table.width, headerH,
-          [t.codeBg[0], t.codeBg[1], t.codeBg[2], 0.72]);
+      if (colors.headerBg && headerH > 0) {
+        p.rect(tx, ty, table.width, headerH, colors.headerBg);
       }
 
       // Inline code/highlight backgrounds inside cells.
@@ -4470,22 +4752,23 @@ export class EditorSurface implements ScreenUiCompositor {
         }
       }
 
-      // Hairline grid. Full-height verticals first, horizontals second; the
-      // header separator gets a touch more presence through a double-pixel
-      // line rather than a heavier color.
-      p.rect(tx, ty, table.width, 1, t.divider);
-      p.rect(tx, ty + table.height - 1, table.width, 1, t.divider);
-      let x = 0;
-      for (let c = 0; c < table.colWidths.length; c++) {
-        p.rect(tx + x, ty, 1, table.height, t.divider);
-        x += table.colWidths[c]!;
+      // Hairline grid. Clear style drops the verticals entirely (booktabs);
+      // the header separator keeps its double-pixel presence either way.
+      p.rect(tx, ty, table.width, 1, colors.border);
+      p.rect(tx, ty + table.height - 1, table.width, 1, colors.border);
+      if (colors.verticals) {
+        let x = 0;
+        for (let c = 0; c < table.colWidths.length; c++) {
+          p.rect(tx + x, ty, 1, table.height, colors.border);
+          x += table.colWidths[c]!;
+        }
+        p.rect(tx + x - 1, ty, 1, table.height, colors.border);
       }
-      p.rect(tx + x - 1, ty, 1, table.height, t.divider);
       let y = 0;
       for (let r = 0; r < table.rowHeights.length; r++) {
         y += table.rowHeights[r]!;
         const strong = r === 0 ? 2 : 1;
-        p.rect(tx, ty + y - (strong === 2 ? 1 : 0), table.width, strong, t.divider);
+        p.rect(tx, ty + y - (strong === 2 ? 1 : 0), table.width, strong, colors.border);
       }
 
       // Cell text.
@@ -4499,6 +4782,51 @@ export class EditorSurface implements ScreenUiCompositor {
           for (const seg of line.segments) {
             this.drawSegmentText(p, seg, block, line, cx, cy);
           }
+        }
+      }
+
+      // Frozen pinned header — painted last within the table so it covers
+      // body rows scrolling underneath. An opaque page-colored backing keeps
+      // translucent fills from ghosting the rows below.
+      const pin = this.pinnedHeaderRect(table);
+      if (pin) {
+        p.rect(pin.x, pin.y, pin.w, pin.h, t.bg);
+        if (colors.headerBg) p.rect(pin.x, pin.y, pin.w, pin.h, colors.headerBg);
+        const rowY = table.cells.find(c => c.row === 0)?.y ?? 0;
+        const block = this.doc.blocks[table.block]!;
+        for (const cell of table.cells) {
+          if (cell.row !== 0) continue;
+          const cx = pin.x + cell.x + TABLE_CELL_PAD_X;
+          const cy = pin.y + (cell.y - rowY) + TABLE_CELL_PAD_Y;
+          for (const line of cell.layout.lines) {
+            for (const seg of line.segments) {
+              this.drawSegmentText(p, seg, block, line, cx, cy);
+            }
+          }
+        }
+        // Bottom rule separates the floating strip from the rows beneath.
+        p.rect(pin.x, pin.y + pin.h - 1, pin.w, 1, colors.border);
+      }
+
+      // Edge add-buttons — hover/active chrome. Row append centered on the
+      // bottom border, column append centered on the right border.
+      if (this.tableEdgeHot(table, oy)) {
+        const btns = this.tableEdgeButtonRects(table, oy);
+        const dim: Rgba = [t.textMuted[0], t.textMuted[1], t.textMuted[2], 0.55];
+        for (const key of ["row", "col"] as const) {
+          const r = btns[key];
+          const hovered = this.pointerX >= r.x - 2 && this.pointerX <= r.x + r.w + 2 &&
+            this.pointerY >= r.y - 2 && this.pointerY <= r.y + r.h + 2;
+          const alpha = hovered ? 1 : 0.62;
+          p.roundedRect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, r.w / 2 + 1,
+            [t.bg[0], t.bg[1], t.bg[2], 0.9 * alpha]);
+          p.roundedRect(r.x, r.y, r.w, r.h, r.w / 2,
+            [dim[0], dim[1], dim[2], (hovered ? 0.5 : 0.22) * alpha]);
+          const cxm = r.x + r.w / 2;
+          const cym = r.y + r.h / 2;
+          const arm = hovered ? t.text : dim;
+          p.rect(cxm - 4, cym - 0.75, 8, 1.5, [arm[0], arm[1], arm[2], 0.9 * alpha]);
+          p.rect(cxm - 0.75, cym - 4, 1.5, 8, [arm[0], arm[1], arm[2], 0.9 * alpha]);
         }
       }
     }
@@ -4861,6 +5189,71 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   /** Right-click / block-action menu with the "Turn into" type submenu. */
+  /** Apply a color pick to a table target; undefined clears back to the
+   *  preset/theme default. */
+  private applyTableTone(target: "headerBg" | "bodyBg" | "cellBg" | "border", value: Rgba | undefined): void {
+    const pop = this.tableTonePop;
+    this.tableTonePop = null;
+    if (!pop) return;
+    const table = tableOf(this.doc.blocks[pop.tablePos.block]);
+    if (!table) return;
+    this.mutate("table-style");
+    if (target === "cellBg") {
+      const cell = table.rows[pop.tablePos.row]?.[pop.tablePos.col];
+      if (cell) {
+        if (value) cell.bg = [...value] as Rgba;
+        else delete cell.bg;
+      }
+    } else if (target === "border") {
+      if (value) table.borderColor = [...value] as Rgba;
+      else delete table.borderColor;
+    } else {
+      if (value) table[target] = [...value] as Rgba;
+      else delete table[target];
+    }
+    this.inserted();
+  }
+
+  /** The color grid opened from table ctx-menu rows — same chrome as the
+   *  inline-format tone popover, anchored at the menu's click point. */
+  private renderTableTonePop(p: GpuTextPass, t: EditorTheme): void {
+    const pop = this.tableTonePop;
+    if (!pop) return;
+    const table = tableOf(this.doc.blocks[pop.tablePos.block]);
+    if (!table) { this.tableTonePop = null; return; }
+    const current = pop.target === "cellBg"
+      ? table.rows[pop.tablePos.row]?.[pop.tablePos.col]?.bg
+      : pop.target === "border" ? table.borderColor
+      : table[pop.target];
+    // Thin lines need solid swatches; fills use the translucent set.
+    const colors = pop.target === "border" ? INLINE_TEXT_COLORS : INLINE_HIGHLIGHT_COLORS;
+    const theme: FormatBarTheme = {
+      bg: t.toolbarBg,
+      border: t.divider,
+      text: t.toolbarText,
+      muted: t.textMuted,
+      activeBg: [t.selection[0], t.selection[1], t.selection[2], 0.35],
+    };
+    const e = this.animationsOn ? easeOutCubic(clamp01((this.time - pop.t0) / POP_DUR)) : 1;
+    // Fabricated anchor bar at the menu invocation point — the popover opens
+    // below it (flipping up near the window bottom).
+    const bar = { x: pop.x - 40, y: pop.y - 18, w: 80, h: 30 };
+    const out = renderTonePopover<Rgba>({
+      pass: p,
+      choices: [{ value: undefined }, ...colors.map(color => ({ value: color, color }))],
+      current,
+      equals: rgbaSame,
+      anchorX: bar.x,
+      anchorW: bar.w,
+      bar,
+      bounds: this.rect,
+      theme,
+      alpha: e,
+    });
+    pop.rect = out.rect;
+    pop.cells = out.cells.map(c => ({ value: c.value, r: c.r }));
+  }
+
   private renderCtxMenu(p: GpuTextPass, t: EditorTheme): void {
     const m = this.ctxMenu;
     if (!m) return;
@@ -4910,10 +5303,11 @@ export class EditorSurface implements ScreenUiCompositor {
       ry += rowH;
     }
 
-    // "Turn into" submenu — same block-type list as the slash menu.
+    // Cascading submenu — block types, table row/column ops, style presets.
     if (!m.subOpen) { m.subRect = null; return; }
-    const parentIdx = m.rows.findIndex(r => !("sep" in r) && r.id === "turn");
-    const items = TURN_INTO_ITEMS;
+    const parentIdx = m.index;
+    const items = this.submenuEntries(m);
+    if (items.length === 0) { m.subRect = null; return; }
     const sw = SUB_W;
     const sh = items.length * rowH + MENU_PAD * 2;
     const sx = x + w + 2 + sw > this.rect.x + this.rect.w - 4 ? x - sw - 2 : x + w + 2;
@@ -4924,22 +5318,33 @@ export class EditorSurface implements ScreenUiCompositor {
       p.roundedRect(sx - 1, sy - 1, sw + 2, sh + 2, 9, fade(t.divider));
     }
     p.roundedRect(sx, sy, sw, sh, 8, fade(t.toolbarBg));
-    const curKind = this.doc.blocks[clamp(m.pos.block, 0, Math.max(0, this.doc.blocks.length - 1))]?.kind;
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
       const iy = sy + MENU_PAD + i * rowH;
-      if (i === m.subIndex) {
+      if (i === m.subIndex && !item.disabled) {
         p.roundedRect(sx + 4, iy, sw - 8, rowH, 5,
           fade([t.selection[0], t.selection[1], t.selection[2], 0.35]));
+      }
+      const color: Rgba = item.disabled
+        ? [t.textMuted[0], t.textMuted[1], t.textMuted[2], 0.45 * e]
+        : fade(t.text);
+      let lx = sx + 12;
+      // Preset chip — a small rounded swatch previewing the style's tint.
+      if (item.chip) {
+        // Hairline backing reads as a border once the fill covers its center.
+        p.roundedRect(sx + 9, iy + rowH / 2 - 7, 14, 14, 5,
+          [t.divider[0], t.divider[1], t.divider[2], 0.6 * e]);
+        p.roundedRect(sx + 10, iy + rowH / 2 - 6, 12, 12, 4, fade(item.chip));
+        lx = sx + 28;
       }
       const label = this.rasterChunk("inter:400:normal", 13, item.label);
       if (label?.pieces.length) {
         const scale = this.textScale();
-        this.drawRasterChunk(p, label, sx + 12,
-          iy + (rowH - label.h / scale) / 2 + 1, fade(t.text));
+        this.drawRasterChunk(p, label, lx,
+          iy + (rowH - label.h / scale) / 2 + 1, color);
       }
-      // Dot marks the target block's current kind in the type submenu.
-      if (item.kind === curKind) {
+      // Dot marks the active entry (current kind/alignment/preset).
+      if (item.dot) {
         p.roundedRect(sx + sw - 18, iy + rowH / 2 - 3, 6, 6, 3, fade(t.caret));
       }
     }

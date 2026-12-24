@@ -313,6 +313,33 @@ feature is actually user-visible.
   selection is intentionally not implemented yet. Undo snapshots carry the
   cell caret through `History` — preserve that when adding new history entry
   points.
+- Styling/structure: `table.style` is a preset (`good`/`bad`/`neutral`/
+  `clear` — clear = booktabs, no verticals/fills); `headerBg`/`bodyBg`/
+  `borderColor` + per-cell `cell.bg` are custom RGBA overrides resolved by
+  `resolveTableColors` (custom beats preset beats theme). `freezeHeader`
+  pins row 0 `position:sticky`-style while scrolling — the pin strip paints
+  after body rows with an opaque backing, rides up with the table bottom,
+  and has its own screen-space hit-test in `hitTableAtSurface` BEFORE the
+  doc-space row loop. Edge (+) buttons (append row bottom-center, append
+  column right-center) render/hit-test only while "hot" (pointer near the
+  grid or active cell caret) and intercept before cell hit-testing. The ctx
+  menu generalizes the "Turn into" submenu machinery — root rows carry
+  `subKind` cascades (row/column/table-style), parameterized entries are
+  `style:<preset>`/`align:<dir>`, and color rows open a tone popover
+  (`tableTonePop`) reusing `renderTonePopover` + the inline highlight/text
+  palettes, anchored at the menu invocation point. Move operations
+  (`moveTableRow`/`moveTableColumn`) carry per-cell bg with their content.
+  Styling survives internal copy/paste and undo (cloneBlockPayload →
+  cloneTable) but is intentionally dropped by markdown serialization —
+  only alignment round-trips through pipes. Raster (`export.ts`) and vector
+  PDF (`pdfexport.ts`) table painting both consume `resolveTableColors`;
+  the frozen pin is screen chrome and never exports.
+- MCP driving notes: `dispatch_click` `button` is numeric (2 = right-click —
+  a string silently falls back to left), and `type:"wheel"` with `deltaY`
+  scrolls (keyboard PageDown/keys move the caret but don't reliably scroll
+  the view). The ctx menu/popovers are canvas-rendered — measure click
+  coordinates from an actual screenshot of the open menu (rows are 26px,
+  MENU_PAD 6), not estimated layout math.
 - Export pagination may slice a tall table at row boundaries. Export table
   painting must clip/omit content outside the current `DocPageSlice` range;
   drawing the whole grid on every page leaks rows into neighboring slices.

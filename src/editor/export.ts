@@ -11,6 +11,7 @@ import type { Rgba } from "../text/gpu-text";
 import type { ChunkPixels, RunCache } from "../text/run-cache";
 import { DocLayouter, INDENT, TABLE_CELL_PAD_X, TABLE_CELL_PAD_Y, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment } from "./layout";
 import type { Block, Doc } from "./model";
+import { resolveTableColors } from "./table";
 
 export const DOC_EXPORT_PAGE_W = 794;
 export const DOC_EXPORT_PAGE_H = 1123;
@@ -289,13 +290,22 @@ function drawTables(canvas: SoftCanvas, doc: Doc, layout: DocLayout, cache: RunC
     const visTop = Math.max(range.start, table.y);
     const visBottom = Math.min(range.end, tableBottom);
     if (visBottom <= visTop) return;
+    const data = doc.blocks[table.block]?.table;
+    const colors = resolveTableColors(data, theme);
+    if (colors.bodyBg) {
+      canvas.rect(tx, oy + visTop, table.width, visBottom - visTop, colors.bodyBg);
+    }
+    table.cells.forEach(cell => {
+      const bg = data?.rows[cell.row]?.[cell.col]?.bg;
+      if (!bg) return;
+      canvas.rect(tx + cell.x, oy + table.y + cell.y, cell.w, cell.h, bg);
+    });
     const headerH = table.rowHeights[0] ?? 0;
-    if (headerH > 0) {
+    if (colors.headerBg && headerH > 0) {
       const hs = Math.max(table.y, range.start);
       const he = Math.min(table.y + headerH, range.end);
       if (he > hs) {
-        canvas.rect(tx, oy + hs, table.width, he - hs,
-          [theme.codeBg[0], theme.codeBg[1], theme.codeBg[2], 0.72]);
+        canvas.rect(tx, oy + hs, table.width, he - hs, colors.headerBg);
       }
     }
 
@@ -325,17 +335,19 @@ function drawTables(canvas: SoftCanvas, doc: Doc, layout: DocLayout, cache: RunC
     const vy = oy + visTop;
     const vh = visBottom - visTop;
     if (table.y >= range.start && table.y < range.end) {
-      canvas.rect(tx, oy + table.y, table.width, 1, theme.divider);
+      canvas.rect(tx, oy + table.y, table.width, 1, colors.border);
     }
     if (tableBottom >= range.start && tableBottom <= range.end) {
-      canvas.rect(tx, oy + tableBottom - 1, table.width, 1, theme.divider);
+      canvas.rect(tx, oy + tableBottom - 1, table.width, 1, colors.border);
     }
-    let x = 0;
-    table.colWidths.forEach(w => {
-      canvas.rect(tx + x, vy, 1, vh, theme.divider);
-      x += w;
-    });
-    canvas.rect(tx + x - 1, vy, 1, vh, theme.divider);
+    if (colors.verticals) {
+      let x = 0;
+      table.colWidths.forEach(w => {
+        canvas.rect(tx + x, vy, 1, vh, colors.border);
+        x += w;
+      });
+      canvas.rect(tx + x - 1, vy, 1, vh, colors.border);
+    }
     let y = table.y;
     table.rowHeights.forEach((h, ri) => {
       y += h;
@@ -343,7 +355,7 @@ function drawTables(canvas: SoftCanvas, doc: Doc, layout: DocLayout, cache: RunC
       if (ri === table.rowHeights.length - 1) return;
       if (y < range.start || y >= range.end) return;
       const strong = ri === 0 ? 2 : 1;
-      canvas.rect(tx, oy + y - (strong === 2 ? 1 : 0), table.width, strong, theme.divider);
+      canvas.rect(tx, oy + y - (strong === 2 ? 1 : 0), table.width, strong, colors.border);
     });
 
     table.cells.forEach(cell => {

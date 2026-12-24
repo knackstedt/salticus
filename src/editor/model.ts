@@ -41,14 +41,29 @@ export type BlockKind =
 
 export type TableAlign = "left" | "center" | "right";
 
+/** Semantic visual preset for a table. Absent means "default"; "clear" is
+ *  the chrome-minimal booktabs look (no fills, horizontal rules only). */
+export type TableStylePreset = "default" | "good" | "bad" | "neutral" | "clear";
+
 export interface TableCell {
   spans: Span[];
+  /** Per-cell background override — wins over the table body background. */
+  bg?: Rgba;
 }
 
 export interface TableData {
   /** rows[0] is the markdown header row. Every row has the same width. */
   rows: TableCell[][];
   align: TableAlign[];
+  /** Semantic color preset — tints header/body in one step. */
+  style?: TableStylePreset;
+  /** Custom color overrides; each wins over the preset's resolved color.
+   *  None of these survive markdown serialization (same as span colors). */
+  headerBg?: Rgba;
+  bodyBg?: Rgba;
+  borderColor?: Rgba;
+  /** Pin the header row at the viewport top while body rows scroll. */
+  freezeHeader?: boolean;
 }
 
 /** Cell-local caret position. `offset` is a utf16 offset into the cell's
