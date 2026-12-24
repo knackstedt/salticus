@@ -9,14 +9,15 @@
 // Covered constructs (everything the block model can express):
 //   blocks:  # h1-h3 (h4-6 → h3), -/*/• bullets, 1. numbers, - [ ] todos,
 //            > quotes, > [!x] callouts, ```fenced``` code, --- dividers,
-//            | tables | (→ codeblock, mono keeps the grid)
+//            pipe tables (GFM header + delimiter rows → structured tables)
 //   inline:  **bold** *italic* ***both*** __bold__ _italic_ ~~strike~~
 //            `code` <u>underline</u> + <b>/<i>/<em>/<strong>/<s>/<del>
 //            [text](url) ![img](url) <https://> autolinks
 //            \* backslash escapes, &entity; decoding
 // ============================================================================
 
-import { blockText, newBlockId, takeSpansFrom, type Block, type BlockKind, type DocPos, type Span, type SpanStyle, type TextStyle } from "./model";
+import { blockText, newBlockId, takeSpansFrom, type Block, type BlockKind, type Doc, type DocPos, type Span, type SpanStyle, type TableAlign, type TextStyle } from "./model";
+import { cloneBlockPayload } from "./table";
 
 // ── Serialize ───────────────────────────────────────────────────────────────
 
@@ -80,6 +81,58 @@ export function serializeFragment(spans: Span[]): string {
   return serializeInline(spans).split("\n").map(escLineStart).join("\n");
 }
 
+/** Escape cell delimiter pipes in serialized inline markdown. Backslashes are
+ *  counted in the source so an already-escaped pipe stays single-escaped,
+ *  while a pipe following an escaped backslash still gets its own escape. */
+export function escapeTablePipes(t: string): string {
+  let out = "";
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i]!;
+    if (ch === "|") {
+      let slashes = 0;
+      for (let j = i - 1; j >= 0 && t[j] === "\\"; j--) slashes++;
+      if (slashes % 2 === 0) out += "\\";
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Markdown table cells are single-line in the pipe-table format. Embedded
+ *  newlines collapse to spaces; delimiter pipes are escaped. */
+export function serializeTableCell(spans: Span[], header = false): string {
+  // The header row is structurally bold in rendered markdown tables; don't
+  // noise up the source with ** around every header cell just to preserve
+  // that default presentation.
+  const effective = header
+    ? spans.map(sp => ({
+      text: sp.text,
+      style: { ...sp.style, weight: sp.style.weight === 700 ? undefined : sp.style.weight },
+    }))
+    : spans;
+  const inline = escapeTablePipes(serializeInline(effective).replace(/\s*\n\s*/g, " "));
+  // Pipe-table parsing trims unescaped edge whitespace. Numeric character
+  // references survive that trim and decode back to exact spaces/tabs, so
+  // significant boundary whitespace round-trips instead of evaporating.
+  return inline
+    .replace(/^[ \t]+/, m => Array.from(m, ch => `&#${ch.charCodeAt(0)};`).join(""))
+    .replace(/[ \t]+$/, m => Array.from(m, ch => `&#${ch.charCodeAt(0)};`).join(""));
+}
+
+function serializeTable(block: Block): string[] {
+  const rows = block.table?.rows ?? [];
+  if (rows.length === 0) return [];
+  const cols = Math.max(1, ...rows.map(r => r.length));
+  const cellLines = rows.map((row, ri) => Array.from({ length: cols }, (_, c) =>
+    serializeTableCell(row[c]?.spans ?? [], ri === 0)));
+  const delim = Array.from({ length: cols }, (_, c) => {
+    const a = block.table?.align?.[c] ?? "left";
+    return a === "center" ? ":---:" : a === "right" ? "---:" : "---";
+  });
+  const line = (cells: string[]) => `| ${cells.join(" | ")} |`;
+  return [line(cellLines[0]!), line(delim), ...cellLines.slice(1).map(line)];
+}
+
 /** Serialize blocks to markdown — one line per block (quote/callout/codebody
  *  span text can carry embedded newlines, one output line each). */
 export function serializeBlocks(blocks: Block[]): string {
@@ -119,6 +172,10 @@ export function serializeBlocks(blocks: Block[]): string {
       case "divider":
         lines.push("---");
         break;
+      case "table":
+        if (lines.length && lines[lines.length - 1] !== "") lines.push("");
+        lines.push(...serializeTable(b), "");
+        break;
       case "codeblock": {
         const text = blockText(b);
         const runs = text.match(/`{3,}|~{3,}/g) ?? [];
@@ -133,6 +190,7 @@ export function serializeBlocks(blocks: Block[]): string {
     }
     if (b.kind !== "number") nextNum = 1;
   }
+  while (lines.length && lines[lines.length - 1] === "") lines.pop();
   return lines.join("\n");
 }
 
@@ -145,7 +203,7 @@ export interface MdSpan {
 }
 
 const MUTED_PATCH: Partial<TextStyle> = { color: [0.55, 0.55, 0.55, 1] };
-const ESCAPABLE = new Set([..."\\`*_{}[]()#+-.!|~<>•"]);
+const ESCAPABLE = new Set("\\`*_{}[]()#+-.!|~<>•");
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
@@ -318,18 +376,27 @@ export function parseInline(text: string, patch: Partial<TextStyle> = {}): MdSpa
 
 // ── Parse: blocks ───────────────────────────────────────────────────────────
 
+export interface MdTableCell {
+  spans: MdSpan[];
+}
+
+export interface MdTableData {
+  rows: MdTableCell[][];
+  align: TableAlign[];
+}
+
 export interface MdItem {
   kind: BlockKind;
   spans: MdSpan[];
   checked?: boolean;
   num?: number;
   lang?: string;
-  /** True when the item came from a ``` fence (vs. a table fallback). */
+  table?: MdTableData;
+  /** True when the item came from a ``` fence. */
   fenced?: boolean;
 }
 
 const FENCE_RE = /^\s{0,3}(`{3,}|~{3,})(\w*)\s*$/;
-const TABLE_RE = /^\s*\|.*\|\s*$/;
 const CALLOUT_RE = /^\s{0,3}>\s*\[!(\w+)\]\s?(.*)$/;
 const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
 const HEAD_RE = /^\s{0,3}(#{1,6})(?:\s+|$)(.*)$/;
@@ -337,6 +404,141 @@ const TODO_RE = /^\s{0,3}[-*+•]\s+\[([ xX])\]\s*(.*)$/;
 const BULLET_RE = /^\s{0,3}[-*+•](?:\s+|$)(.*)$/;
 const NUMBER_RE = /^\s{0,3}(\d{1,9})[.)](?:\s+|$)(.*)$/;
 const DIVIDER_RE = /^\s{0,3}([-*_])\1{2,}\s*$/;
+
+/** Split one pipe-table row on unescaped pipes. Outer pipes are optional;
+ *  escaped pipes remain in the cell text so parseInline decodes them later. */
+export function splitTableRow(line: string): string[] | null {
+  if (/^(?: {4}|\t)/.test(line)) return null;
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const raw: string[] = [];
+  let buf = "";
+  let escaped = false;
+  let pipes = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (escaped) {
+      buf += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      buf += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "|") {
+      raw.push(buf);
+      buf = "";
+      pipes++;
+      continue;
+    }
+    buf += ch;
+  }
+  raw.push(buf);
+  if (pipes === 0) return null;
+  let trailingSlashes = 0;
+  for (let i = trimmed.length - 2; i >= 0 && trimmed[i] === "\\"; i--) trailingSlashes++;
+  const trailingOuterPipe = trimmed.endsWith("|") && trailingSlashes % 2 === 0;
+  if (trimmed.startsWith("|") && raw[0]?.trim() === "") raw.shift();
+  if (trailingOuterPipe && raw[raw.length - 1]?.trim() === "") raw.pop();
+  const cells = raw.map(c => c.trim());
+  // One-column rows are still rows when the leading outer pipe disambiguates
+  // them, even if the closing pipe was omitted (or the final pipe is escaped
+  // cell content rather than a delimiter).
+  return cells.length >= 2 || (trimmed.startsWith("|") && cells.length === 1) ? cells : null;
+}
+
+function parseTableDelimiter(line: string): TableAlign[] | null {
+  const cells = splitTableRow(line);
+  if (!cells) return null;
+  const align: TableAlign[] = [];
+  for (const cell of cells) {
+    const compact = cell.replace(/\s+/g, "");
+    if (!/^:?-+:?$/.test(compact)) return null;
+    align.push(compact.startsWith(":") && compact.endsWith(":") ? "center"
+      : compact.endsWith(":") ? "right" : "left");
+  }
+  return align;
+}
+
+function tableCellSource(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "|") {
+      let slashes = 0;
+      for (let j = out.length - 1; j >= 0 && out[j] === "\\"; j--) slashes++;
+      if (slashes % 2 === 1) out = out.slice(0, -1);
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseTableCell(text: string, header: boolean): MdTableCell {
+  const spans = parseInline(tableCellSource(text));
+  if (!header) return { spans };
+  return {
+    spans: spans.map(s => ({
+      text: s.text,
+      patch: { weight: 700, ...s.patch },
+    })),
+  };
+}
+
+/** Strict whole-text pipe-table parse: the text must be exactly one table —
+ *  header, delimiter, and nothing but table rows (outer blank lines
+ *  tolerated). Returns null when any line falls outside the grid or a row is
+ *  wider than the header (GFM would drop those cells — unacceptable for a
+ *  silent migration). Unlike the greedy scan in parseMarkdownBlocks this
+ *  never partially matches, which makes it safe for recognizing legacy
+ *  codeblocks that hold a pasted markdown table. */
+export function parsePipeTableText(text: string): MdTableData | null {
+  const lines = text.split("\n");
+  while (lines.length > 0 && !lines[0]!.trim()) lines.shift();
+  while (lines.length > 0 && !lines[lines.length - 1]!.trim()) lines.pop();
+  if (lines.length < 2) return null;
+  const header = splitTableRow(lines[0]!);
+  const align = header ? parseTableDelimiter(lines[1]!) : null;
+  if (!header || !align || header.length !== align.length) return null;
+  const cols = header.length;
+  const rows: MdTableCell[][] = [header.map(cell => parseTableCell(cell, true))];
+  for (let i = 2; i < lines.length; i++) {
+    const cells = splitTableRow(lines[i]!);
+    if (!cells || cells.length > cols) return null;
+    const normalized = Array.from({ length: cols }, (_, c) => cells[c] ?? "");
+    rows.push(normalized.map(cell => parseTableCell(cell, false)));
+  }
+  return { rows, align };
+}
+
+/** Legacy storage migration: before tables were a block kind, pasted
+ *  markdown tables were stored as plain codeblocks holding the pipe source.
+ *  Rewrite any lang-less codeblock whose entire text is exactly one pipe
+ *  table into a real table block. A language tag skips the block — fenced
+ *  source with a declared language is deliberate example code, not a legacy
+ *  paste. Mutates `doc`; returns true when any block migrated. */
+export function migrateLegacyTableCodeblocks(doc: Doc): boolean {
+  let changed = false;
+  for (let i = 0; i < doc.blocks.length; i++) {
+    const b = doc.blocks[i]!;
+    if (b.kind !== "codeblock" || b.lang) continue;
+    const parsed = parsePipeTableText(blockText(b));
+    if (!parsed) continue;
+    b.kind = "table";
+    b.spans = [];
+    delete b.lang;
+    b.table = {
+      align: [...parsed.align],
+      rows: parsed.rows.map(row => row.map(cell => ({
+        spans: cell.spans.filter(s => s.text).map(s => ({ text: s.text, style: { ...s.patch } })),
+      }))),
+    };
+    changed = true;
+  }
+  return changed;
+}
 
 /** Markdown source → block items. Every nonblank line maps to exactly one
  *  item; blank lines are skipped (they're block spacing, not content). */
@@ -361,10 +563,22 @@ export function parseMarkdownBlocks(text: string): MdItem[] {
       });
       continue;
     }
-    if (TABLE_RE.test(line)) {
-      const body: string[] = [];
-      while (i < lines.length && TABLE_RE.test(lines[i]!)) body.push(lines[i++]!);
-      items.push({ kind: "codeblock", lang: "", spans: [{ text: body.join("\n"), patch: {} }] });
+    const header = splitTableRow(line);
+    const align = header && i + 1 < lines.length ? parseTableDelimiter(lines[i + 1]!) : null;
+    if (header && align && header.length === align.length) {
+      const cols = header.length;
+      const rows: MdTableCell[][] = [
+        header.map(cell => parseTableCell(cell, true)),
+      ];
+      i += 2;
+      while (i < lines.length) {
+        const cells = splitTableRow(lines[i]!);
+        if (!cells) break;
+        const normalized = Array.from({ length: cols }, (_, c) => cells[c] ?? "");
+        rows.push(normalized.map(cell => parseTableCell(cell, false)));
+        i++;
+      }
+      items.push({ kind: "table", spans: [], table: { rows, align } });
       continue;
     }
     const cal = line.match(CALLOUT_RE);
@@ -450,13 +664,19 @@ export function markdownToItems(text: string): MdItem[] | null {
 /** Build a real Block from a parsed item — parsed style patches compose
  *  over the paste target's base style. */
 export function itemToBlock(it: MdItem, base: SpanStyle): Block {
+  const styleSpans = (spans: MdSpan[]): Span[] =>
+    spans.filter(s => s.text).map(s => ({ text: s.text, style: { ...base, ...s.patch } }));
   return {
     id: newBlockId(),
     kind: it.kind,
     checked: it.checked,
     num: it.num,
     lang: it.lang,
-    spans: it.spans.filter(s => s.text).map(s => ({ text: s.text, style: { ...base, ...s.patch } })),
+    spans: styleSpans(it.spans),
+    table: it.table ? {
+      align: [...it.table.align],
+      rows: it.table.rows.map(row => row.map(cell => ({ spans: styleSpans(cell.spans) }))),
+    } : undefined,
   };
 }
 
@@ -468,14 +688,65 @@ export function mergeBlocksAtCaret(blocks: Block[], caret: DocPos, items: Block[
   const b = blocks[caret.block];
   if (!b || items.length === 0) return caret;
   const cloneSpans = (ss: Span[]): Span[] => ss.map(s => ({ text: s.text, style: { ...s.style } }));
+  const copyPayload = (dst: Block, src: Block) => {
+    cloneBlockPayload(src, dst);
+  };
+  const cloneBlock = (src: Block): Block => {
+    const out: Block = { id: newBlockId(), kind: src.kind, spans: cloneSpans(src.spans) };
+    copyPayload(out, src);
+    return out;
+  };
   const first = items[0]!;
+
+  // Tables are atomic structure: they can't be concatenated into the caret
+  // block's inline text. Split surrounding prose around the grid instead —
+  // head stays in the original block, the table goes below it, any following
+  // pasted blocks go below the table, and the caret's original tail resumes
+  // after everything inserted.
+  if (first.kind === "table") {
+    const tail = takeSpansFrom(b, caret.offset);
+    let tableIndex = caret.block;
+    if (blockText(b).length === 0) {
+      b.kind = "table";
+      b.spans = [];
+      copyPayload(b, first);
+    } else {
+      const table = cloneBlock(first);
+      blocks.splice(caret.block + 1, 0, table);
+      tableIndex = caret.block + 1;
+    }
+    const rest = items.slice(1).map(cloneBlock);
+    blocks.splice(tableIndex + 1, 0, ...rest);
+    if (tail.length > 0) {
+      if (rest.length > 0) {
+        const last = rest[rest.length - 1]!;
+        if (last.kind === "table" || last.kind === "divider") {
+          // Atomic blocks can't carry the caret block's tail as inline text.
+          // Give that tail its own paragraph instead of hiding it in spans
+          // the atomic renderer/serializer ignores.
+          blocks.splice(tableIndex + rest.length + 1, 0,
+            { id: newBlockId(), kind: "paragraph", spans: tail });
+          return { block: tableIndex + rest.length + 1, offset: 0 };
+        }
+        const endOff = blockText(last).length;
+        last.spans.push(...tail);
+        return { block: tableIndex + rest.length, offset: endOff };
+      }
+      blocks.splice(tableIndex + 1, 0, { id: newBlockId(), kind: "paragraph", spans: tail });
+      return { block: tableIndex + 1, offset: 0 };
+    }
+    if (rest.length > 0) {
+      const last = rest[rest.length - 1]!;
+      return { block: tableIndex + rest.length, offset: blockText(last).length };
+    }
+    return { block: tableIndex, offset: 0 };
+  }
+
   const firstLen = blockText(first).length;
   let pos: DocPos;
   if (first.kind !== "paragraph" && blockText(b).length === 0) {
     b.kind = first.kind;
-    b.checked = first.checked;
-    b.num = first.num;
-    b.lang = first.lang;
+    copyPayload(b, first);
     b.spans = cloneSpans(first.spans);
     pos = { block: caret.block, offset: firstLen };
   } else {
@@ -485,15 +756,20 @@ export function mergeBlocksAtCaret(blocks: Block[], caret: DocPos, items: Block[
   }
   if (items.length > 1) {
     const tail = takeSpansFrom(b, pos.offset);
-    const mid: Block[] = items.slice(1).map(src => ({
-      id: newBlockId(), kind: src.kind, spans: cloneSpans(src.spans),
-      lang: src.lang, checked: src.checked, num: src.num,
-    }));
+    const mid: Block[] = items.slice(1).map(cloneBlock);
     const last = mid[mid.length - 1]!;
-    const endOff = blockText(last).length;
-    last.spans.push(...tail);
     blocks.splice(caret.block + 1, 0, ...mid);
-    pos = { block: caret.block + mid.length, offset: endOff };
+    if (tail.length > 0 && (last.kind === "table" || last.kind === "divider")) {
+      // Same atomic-tail rule as a leading table paste: structural blocks
+      // don't have writable inline spans, so the tail becomes a paragraph.
+      blocks.splice(caret.block + mid.length + 1, 0,
+        { id: newBlockId(), kind: "paragraph", spans: tail });
+      pos = { block: caret.block + mid.length + 1, offset: 0 };
+    } else {
+      const endOff = blockText(last).length;
+      last.spans.push(...tail);
+      pos = { block: caret.block + mid.length, offset: endOff };
+    }
   }
   return pos;
 }

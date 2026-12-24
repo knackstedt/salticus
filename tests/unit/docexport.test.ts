@@ -29,7 +29,7 @@ function line(y: number, height = 20): LaidLine {
 function layoutOf(count: number, pitch = 20): DocLayout {
   const lines: LaidLine[] = [];
   for (let i = 0; i < count; i++) lines.push(line(i * pitch, pitch));
-  return { lines, blocks: [], height: count * pitch, width: 682 };
+  return { lines, blocks: [], tables: [], height: count * pitch, width: 682 };
 }
 
 describe("paginateDocLayout", () => {
@@ -53,8 +53,26 @@ describe("paginateDocLayout", () => {
     expect(paginateDocLayout(layout)).toEqual([{ start: 0, end: 1000, first: true }]);
   });
 
+  test("slices tall tables at row boundaries", () => {
+    const layout: DocLayout = {
+      lines: [line(0, 90)],
+      blocks: [],
+      tables: [{
+        block: 0, y: 0, width: 682, height: 90,
+        colWidths: [682], rowHeights: [30, 30, 30], cells: [],
+      }],
+      height: 90,
+      width: 682,
+    };
+    expect(paginateDocLayout(layout, 50, 50)).toEqual([
+      { start: 0, end: 30, first: true },
+      { start: 30, end: 60, first: false },
+      { start: 60, end: 90, first: false },
+    ]);
+  });
+
   test("always makes progress when one line exceeds the page capacity", () => {
-    const layout: DocLayout = { lines: [line(0, 1500)], blocks: [], height: 1500, width: 682 };
+    const layout: DocLayout = { lines: [line(0, 1500)], blocks: [], tables: [], height: 1500, width: 682 };
     const slices = paginateDocLayout(layout);
     expect(slices.length).toBe(2);
     expect(slices[0]!.end).toBeGreaterThan(slices[0]!.start);

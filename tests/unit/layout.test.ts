@@ -43,7 +43,7 @@ const line = (y: number, block: number, blockStart: number, blockEnd: number,
     block, blockStart, blockEnd, blockFirst: blockStart === 0,
   });
 
-const lay = (lines: LaidLine[]): DocLayout => ({ lines, blocks: [], height: 200, width: WIDTH });
+const lay = (lines: LaidLine[]): DocLayout => ({ lines, blocks: [], tables: [], height: 200, width: WIDTH });
 const layouter = new DocLayouter(null as unknown as RunCache);
 
 // Block "abc\ndef": \n sits at offset 3 — line1 [0,3], line2 [4,7].
@@ -188,5 +188,84 @@ describe("soft-wrap caret affinity", () => {
     expect(li).toBe(1);
     const target = l.lines[li + 1]!;
     expect(layouter.offsetNearX(target, 0)).toBe(6);
+  });
+});
+
+
+// ── Structured table layout ────────────────────────────────────────────────
+
+describe("table layout", () => {
+  // A deterministic shaping stub: every utf16 unit advances 8px. This
+  // exercises the real table sizing/wrapping code without depending on
+  // native font rasterization in unit tests.
+  const stubCache = {
+    hasFace: () => false,
+    fallbackPieces: (_face: string, _size: number, text: string) => [{ face: "f", text, start: 0 }],
+    getRun: (_face: string, _size: number, text: string) => shape(text.length),
+  } as unknown as RunCache;
+  const tableLayouter = new DocLayouter(stubCache);
+  const theme = {
+    bg: [1, 1, 1, 1], text: [0, 0, 0, 1], textMuted: [0.5, 0.5, 0.5, 1],
+    caret: [0, 0, 0, 1], selection: [0, 0, 1, 0.2], codeBg: [0.9, 0.9, 0.9, 1],
+    codeText: [0, 0, 0, 1], calloutBg: [0.9, 0.9, 0.9, 1], quoteBar: [0, 0, 0, 1],
+    divider: [0.8, 0.8, 0.8, 1], bulletColor: [0.5, 0.5, 0.5, 1],
+    toolbarBg: [1, 1, 1, 1], toolbarText: [0, 0, 0, 1], link: [0, 0, 1, 1],
+    syntax: {} as never,
+  };
+  const span = (text: string) => ({ text, style: {} });
+  const tableBlock = (rows: string[][][], align: ("left" | "center" | "right")[]) => ({
+    id: "table", kind: "table" as const, spans: [],
+    table: {
+      align,
+      rows: rows.map(row => row.map(cells => ({ spans: cells.filter(Boolean).map(span) }))),
+    },
+  });
+  const textOf = (line: LaidLine) => line.segments.map(sg => sg.runText.slice(sg.start, sg.end)).join("");
+
+  test("tables reserve one structural document line and push following blocks down", () => {
+    const table = tableBlock([[["h"]], [["a"]]], ["left"]);
+    const doc = {
+      blocks: [
+        { id: "p", kind: "paragraph" as const, spans: [span("before")] },
+        table,
+        { id: "q", kind: "paragraph" as const, spans: [span("after")] },
+      ],
+    };
+    const out = tableLayouter.layout(doc, 240, theme);
+    expect(out.tables.length).toBe(1);
+    expect(out.lines.map(l => l.block)).toEqual([0, 1, 2]);
+    expect(textOf(out.lines[0]!)).toBe("before");
+    expect(textOf(out.lines[1]!)).toBe("");
+    expect(textOf(out.lines[2]!)).toBe("after");
+    expect(out.lines[2]!.y).toBeGreaterThan(out.lines[1]!.y + out.tables[0]!.height - 1);
+  });
+
+  test("cell text wraps within its column and rows share the max cell height", () => {
+    const table = tableBlock([
+      [["h1"], ["h2"]],
+      [["x"], ["alpha beta gamma delta"]],
+    ], ["left", "left"]);
+    const out = tableLayouter.layout({ blocks: [table] }, 160, theme);
+    const t = out.tables[0]!;
+    const long = t.cells.find(c => c.row === 1 && c.col === 1)!;
+    expect(long.layout.lines.length).toBeGreaterThan(1);
+    expect(t.rowHeights[1]).toBe(long.h);
+    const short = t.cells.find(c => c.row === 1 && c.col === 0)!;
+    expect(short.h).toBe(long.h);
+  });
+
+  test("short and empty columns keep equal default width", () => {
+    const table = tableBlock([[["h"], [""], [""]]], ["left", "left", "left"]);
+    const out = tableLayouter.layout({ blocks: [table] }, 240, theme);
+    const widths = out.tables[0]!.colWidths;
+    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(2);
+  });
+  test("right alignment offsets text inside the cell content width", () => {
+    const table = tableBlock([[["h"], ["ab"]]], ["left", "right"]);
+    const out = tableLayouter.layout({ blocks: [table] }, 240, theme);
+    const right = out.tables[0]!.cells.find(c => c.col === 1)!;
+    const line = right.layout.lines[0]!;
+    expect(textOf(line)).toBe("ab");
+    expect(line.segments[0]!.x).toBeGreaterThan(0);
   });
 });

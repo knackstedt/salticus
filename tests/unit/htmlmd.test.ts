@@ -131,9 +131,18 @@ describe("htmlToMarkdown — blocks", () => {
   test("pre keeps inner spaces verbatim", () => {
     expect(md("<pre>a   b</pre>")).toBe("```\na   b\n```");
   });
-  test("table rows become pipe lines", () => {
+  test("html tables become markdown tables with a delimiter row", () => {
     expect(md("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>"))
-      .toBe("| a | b |\n| c | d |");
+      .toBe("| a | b |\n| --- | --- |\n| c | d |");
+  });
+  test("pipes inside html table cells stay escaped", () => {
+    expect(md("<table><tr><td>a|b</td><td>c</td></tr></table>"))
+      .toBe("| a\\|b | c |\n| --- | --- |");
+  });
+  test("table cells preserve inline marks and links", () => {
+    const out = md('<table><tr><th><b>Name</b></th><th><a href="https://x.test">Link</a></th></tr><tr><td><code>a|b</code></td><td><em>note</em></td></tr></table>');
+    expect(out).toContain('| **Name** | [Link](https://x.test) |');
+    expect(out).toContain('| `a\\|b` | *note* |');
   });
 });
 

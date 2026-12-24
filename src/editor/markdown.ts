@@ -78,7 +78,7 @@ export function inlineMarkerLen(textBeforeCaret: string): number {
 
 /** Split block.spans to apply `patch` over [start,end) of block text.
  *  Returns true if anything changed. */
-export function styleRange(b: Block, start: number, end: number, patch: Partial<TextStyle>): boolean {
+export function styleRange(b: { spans: Span[] }, start: number, end: number, patch: Partial<TextStyle>): boolean {
   if (start >= end) return false;
   const out: Span[] = [];
   let pos = 0;

@@ -8,7 +8,7 @@
 // strike, headings, lists, todos, quotes, pre blocks, tables and links.
 // ============================================================================
 
-import { decodeEntities, escInline, escLineStart, wrapCode } from "./clipmd";
+import { decodeEntities, escapeTablePipes, escInline, escLineStart, wrapCode } from "./clipmd";
 
 interface El {
   tag: string;
@@ -180,15 +180,20 @@ export function htmlToMarkdown(src: string): string | null {
     return found;
   };
 
-  const flatText = (el: El): string => {
-    let out = "";
-    const walk = (n: El | string) => {
-      if (typeof n === "string") { out += n; return; }
-      if (SKIP_TAGS.has(n.tag)) return;
-      n.kids.forEach(walk);
-    };
-    el.kids.forEach(walk);
-    return escInline(decodeEntities(out).replace(/\s+/g, " ").trim());
+  const cellMarkdown = (el: El): string => {
+    const outerCur = cur;
+    const outerStructural = curStructural;
+    const outerRawDepth = rawDepth;
+    const startLine = lines.length;
+    cur = "";
+    curStructural = false;
+    el.kids.forEach(render);
+    commit();
+    const parts = lines.splice(startLine).map(l => l.t);
+    cur = outerCur;
+    curStructural = outerStructural;
+    rawDepth = outerRawDepth;
+    return escapeTablePipes(parts.join(" ").replace(/\s+/g, " ").trim());
   };
 
   const collectRows = (table: El): string[][] => {
@@ -196,7 +201,7 @@ export function htmlToMarkdown(src: string): string | null {
     const cellWalk = (tr: El, cells: string[]) => {
       tr.kids.forEach(x => {
         if (typeof x === "string" || x.tag === "table") return;
-        if (x.tag === "td" || x.tag === "th") cells.push(flatText(x));
+        if (x.tag === "td" || x.tag === "th") cells.push(cellMarkdown(x));
         else cellWalk(x, cells);
       });
     };
@@ -289,7 +294,13 @@ export function htmlToMarkdown(src: string): string | null {
       }
       case "table": {
         commit();
-        collectRows(node).forEach(cells => pushLine(`| ${cells.join(" | ")} |`));
+        const rows = collectRows(node);
+        rows.forEach((cells, ri) => {
+          pushLine(`| ${cells.join(" | ")} |`);
+          // Pipe tables require a GFM delimiter row. HTML table rows don't
+          // survive as structure unless the first row becomes the header.
+          if (ri === 0) pushLine(`| ${cells.map(() => "---").join(" | ")} |`);
+        });
         return;
       }
       case "ul":

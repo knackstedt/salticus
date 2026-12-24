@@ -36,8 +36,30 @@ export interface Span {
 
 export type BlockKind =
   | "paragraph" | "h1" | "h2" | "h3"
-  | "bullet" | "number" | "todo"
+  | "bullet" | "number" | "todo" | "table"
   | "quote" | "codeblock" | "divider" | "callout" | "diagram";
+
+export type TableAlign = "left" | "center" | "right";
+
+export interface TableCell {
+  spans: Span[];
+}
+
+export interface TableData {
+  /** rows[0] is the markdown header row. Every row has the same width. */
+  rows: TableCell[][];
+  align: TableAlign[];
+}
+
+/** Cell-local caret position. `offset` is a utf16 offset into the cell's
+ *  concatenated spans; unlike ordinary DocPos offsets it does not address a
+ *  linear representation of the whole table. */
+export interface TablePos {
+  block: number;
+  row: number;
+  col: number;
+  offset: number;
+}
 
 export interface DiagramEmbed {
   /** Workspace page id when the diagram is a live reference. */
@@ -60,6 +82,8 @@ export interface Block {
   num?: number;
   /** Embedded whiteboard payload for diagram blocks. */
   diagram?: DiagramEmbed;
+  /** Structured cell payload for table blocks. */
+  table?: TableData;
 }
 
 export interface Doc {
@@ -77,6 +101,23 @@ export function blockText(b: Block): string {
   let s = "";
   for (const sp of b.spans) s += sp.text;
   return s;
+}
+
+export function spansText(spans: Span[]): string {
+  let s = "";
+  for (const sp of spans) s += sp.text;
+  return s;
+}
+
+export function tableCellText(cell: TableCell): string {
+  return spansText(cell.spans);
+}
+
+/** Human-readable table text for indexing/plain-text extraction. This is not
+ *  a caret-addressable representation — table cells have their own offsets. */
+export function tablePlainText(table: TableData | undefined): string {
+  if (!table) return "";
+  return table.rows.map(row => row.map(tableCellText).join("\t")).join("\n");
 }
 
 const wordChar = (c: string) => /\w/.test(c);

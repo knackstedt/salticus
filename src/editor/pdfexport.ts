@@ -15,9 +15,10 @@ import { loadFaces, FALLBACK_FACES } from "../text/fonts";
 import type { RunCache } from "../text/run-cache";
 import type { Rgba } from "../text/gpu-text";
 import {
-  DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment,
+  DocLayouter, INDENT, TABLE_CELL_PAD_X, TABLE_CELL_PAD_Y,
+  type DocLayout, type EditorTheme, type LaidLine, type LaidSegment,
 } from "./layout";
-import { blockText, type Block, type Doc } from "./model";
+import { blockText, spansText, type Block, type Doc } from "./model";
 import { docLinks } from "./links";
 import { loadPageContent } from "../app/workspace";
 import { loadAsset } from "../wb/assets";
@@ -51,6 +52,8 @@ function addTextFaces(keys: Set<string>, cache: RunCache, face: string, size: nu
 function collectFaceKeys(doc: Doc, layout: DocLayout, cache: RunCache, title: string, includeTitle = true): Set<string> {
   const keys = new Set<string>();
   layout.lines.forEach(line => line.segments.forEach(seg => keys.add(seg.faceKey)));
+  layout.tables.forEach(table => table.cells.forEach(cell =>
+    cell.layout.lines.forEach(line => line.segments.forEach(seg => keys.add(seg.faceKey)))));
   if (includeTitle) addTextFaces(keys, cache, TITLE_FACE, TITLE_PX, title || "Untitled");
   doc.blocks.forEach(block => {
     if (block.kind === "number") addTextFaces(keys, cache, "inter:400:normal", 16, `${block.num ?? 1}.`);
@@ -214,6 +217,78 @@ function drawEmbeddedDiagram(pdf: PdfContext, cache: RunCache, theme: EditorThem
   pdf.doc.restore();
 }
 
+function drawTables(pdf: PdfContext, doc: Doc, layout: DocLayout, cache: RunCache,
+  theme: EditorTheme, ox: number, oy: number, range: { start: number; end: number }): void {
+  layout.tables.forEach(table => {
+    if (table.y + table.height <= range.start || table.y >= range.end) return;
+    const tx = ox;
+    const tableBottom = table.y + table.height;
+    const visTop = Math.max(range.start, table.y);
+    const visBottom = Math.min(range.end, tableBottom);
+    if (visBottom <= visTop) return;
+    const headerH = table.rowHeights[0] ?? 0;
+    if (headerH > 0) {
+      const hs = Math.max(table.y, range.start);
+      const he = Math.min(table.y + headerH, range.end);
+      if (he > hs) {
+        rect(pdf, tx, oy + hs, table.width, he - hs,
+          [theme.codeBg[0], theme.codeBg[1], theme.codeBg[2], 0.72]);
+      }
+    }
+
+    const lineVisible = (absY: number, height: number) =>
+      absY + height > range.start && absY < range.end;
+
+    table.cells.forEach(cell => {
+      const cx = tx + cell.x + TABLE_CELL_PAD_X;
+      const cy = oy + table.y + cell.y + TABLE_CELL_PAD_Y;
+      cell.layout.lines.forEach(line => {
+        const absY = table.y + cell.y + TABLE_CELL_PAD_Y + line.y;
+        if (!lineVisible(absY, line.height)) return;
+        const ly = cy + line.y;
+        line.segments.forEach(seg => {
+          const segW = Math.abs((seg.run.clusterOffsets[seg.end] ?? 0) - (seg.run.clusterOffsets[seg.start] ?? 0));
+          if (segW <= 0) return;
+          if (seg.style.code) rr(pdf, cx + seg.x - 4, ly + line.height * 0.1, segW + 8, line.height * 0.8, 5, theme.codeBg);
+          if (seg.style.highlight) rect(pdf, cx + seg.x, ly + line.height * 0.12, segW, line.height * 0.76, seg.style.highlight);
+        });
+      });
+    });
+
+    const vy = oy + visTop;
+    const vh = visBottom - visTop;
+    if (table.y >= range.start && table.y < range.end) rect(pdf, tx, oy + table.y, table.width, 1, theme.divider);
+    if (tableBottom >= range.start && tableBottom <= range.end) {
+      rect(pdf, tx, oy + tableBottom - 1, table.width, 1, theme.divider);
+    }
+    let x = 0;
+    table.colWidths.forEach(w => {
+      rect(pdf, tx + x, vy, 1, vh, theme.divider);
+      x += w;
+    });
+    rect(pdf, tx + x - 1, vy, 1, vh, theme.divider);
+    let y = table.y;
+    table.rowHeights.forEach((h, ri) => {
+      y += h;
+      if (ri === table.rowHeights.length - 1) return;
+      if (y < range.start || y >= range.end) return;
+      const strong = ri === 0 ? 2 : 1;
+      rect(pdf, tx, oy + y - (strong === 2 ? 1 : 0), table.width, strong, theme.divider);
+    });
+
+    table.cells.forEach(cell => {
+      const block = doc.blocks[table.block]!;
+      const cx = tx + cell.x + TABLE_CELL_PAD_X;
+      const cy = oy + table.y + cell.y + TABLE_CELL_PAD_Y;
+      cell.layout.lines.forEach(line => {
+        const absY = table.y + cell.y + TABLE_CELL_PAD_Y + line.y;
+        if (!lineVisible(absY, line.height)) return;
+        line.segments.forEach(seg => drawSegment(pdf, cache, seg, block, line, cx, cy, theme));
+      });
+    });
+  });
+}
+
 function drawBody(pdf: PdfContext, doc: Doc, layout: DocLayout, cache: RunCache,
   theme: EditorTheme, ox: number, oy: number, range: { start: number; end: number },
   pageW: number, pageH: number, bodyTop: number, diagrams: ResolvedDiagram[]): void {
@@ -237,6 +312,8 @@ function drawBody(pdf: PdfContext, doc: Doc, layout: DocLayout, cache: RunCache,
         ox, by, pageW - ox * 2, lb.height);
     }
   }
+
+  drawTables(pdf, doc, layout, cache, theme, ox, oy, range);
 
   for (let li = 0; li < layout.lines.length; li++) {
     const line = layout.lines[li]!;
@@ -311,6 +388,34 @@ function emitLinkAnnotations(pdf: PdfContext, doc: Doc, layout: DocLayout,
       const target = link.kind === "url" ? link.target : `salticus://page/${encodeURIComponent(link.target)}`;
       const y = oy + line.y + line.height * 0.1;
       pdf.doc.link(x * UNIT, y * UNIT, w * UNIT, line.height * 0.8 * UNIT, target);
+    });
+  });
+  layout.tables.forEach((table) => {
+    if (table.y + table.height <= range.start || table.y >= range.end) return;
+    const block = doc.blocks[table.block];
+    if (!block?.table) return;
+    table.cells.forEach((cell) => {
+      const data = block.table!.rows[cell.row]?.[cell.col];
+      if (!data) return;
+      const links = docLinks(spansText(data.spans));
+      if (!links.length) return;
+      cell.layout.lines.forEach((line) => {
+        const absY = table.y + cell.y + TABLE_CELL_PAD_Y + line.y;
+        if (absY + line.height <= range.start || absY >= range.end) return;
+        links.forEach((link) => {
+          const lo = Math.max(link.start, line.blockStart);
+          const hi = Math.min(link.end, line.blockEnd);
+          if (hi <= lo) return;
+          const x0 = xForPos(line, lo);
+          const x1 = xForPos(line, hi);
+          const x = ox + cell.x + TABLE_CELL_PAD_X + Math.min(x0, x1);
+          const w = Math.abs(x1 - x0);
+          if (w <= 0) return;
+          const target = link.kind === "url" ? link.target : `salticus://page/${encodeURIComponent(link.target)}`;
+          const y = oy + table.y + cell.y + TABLE_CELL_PAD_Y + line.y + line.height * 0.1;
+          pdf.doc.link(x * UNIT, y * UNIT, w * UNIT, line.height * 0.8 * UNIT, target);
+        });
+      });
     });
   });
 }

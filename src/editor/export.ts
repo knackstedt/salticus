@@ -9,7 +9,7 @@ import { encodePNG } from "@downdraft/platform-native";
 import { pdfFromRgbaPageSource, type RgbaImage } from "../app/raster";
 import type { Rgba } from "../text/gpu-text";
 import type { ChunkPixels, RunCache } from "../text/run-cache";
-import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment } from "./layout";
+import { DocLayouter, INDENT, TABLE_CELL_PAD_X, TABLE_CELL_PAD_Y, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment } from "./layout";
 import type { Block, Doc } from "./model";
 
 export const DOC_EXPORT_PAGE_W = 794;
@@ -280,6 +280,85 @@ function drawCheckGlyph(canvas: SoftCanvas, cache: RunCache, x: number, y: numbe
   );
 }
 
+function drawTables(canvas: SoftCanvas, doc: Doc, layout: DocLayout, cache: RunCache,
+  theme: EditorTheme, ox: number, oy: number, range: DrawRange, scale: number): void {
+  layout.tables.forEach(table => {
+    if (table.y + table.height <= range.start || table.y >= range.end) return;
+    const tx = ox;
+    const tableBottom = table.y + table.height;
+    const visTop = Math.max(range.start, table.y);
+    const visBottom = Math.min(range.end, tableBottom);
+    if (visBottom <= visTop) return;
+    const headerH = table.rowHeights[0] ?? 0;
+    if (headerH > 0) {
+      const hs = Math.max(table.y, range.start);
+      const he = Math.min(table.y + headerH, range.end);
+      if (he > hs) {
+        canvas.rect(tx, oy + hs, table.width, he - hs,
+          [theme.codeBg[0], theme.codeBg[1], theme.codeBg[2], 0.72]);
+      }
+    }
+
+    const lineVisible = (absY: number, height: number) =>
+      absY + height > range.start && absY < range.end;
+
+    table.cells.forEach(cell => {
+      const cx = tx + cell.x + TABLE_CELL_PAD_X;
+      const cy = oy + table.y + cell.y + TABLE_CELL_PAD_Y;
+      cell.layout.lines.forEach(line => {
+        const absY = table.y + cell.y + TABLE_CELL_PAD_Y + line.y;
+        if (!lineVisible(absY, line.height)) return;
+        const ly = cy + line.y;
+        line.segments.forEach(seg => {
+          const segW = Math.abs((seg.run.clusterOffsets[seg.end] ?? 0) - (seg.run.clusterOffsets[seg.start] ?? 0));
+          if (segW <= 0) return;
+          if (seg.style.code) {
+            canvas.roundedRect(cx + seg.x - 4, ly + line.height * 0.1, segW + 8, line.height * 0.8, 5, theme.codeBg);
+          }
+          if (seg.style.highlight) {
+            canvas.rect(cx + seg.x, ly + line.height * 0.12, segW, line.height * 0.76, seg.style.highlight);
+          }
+        });
+      });
+    });
+
+    const vy = oy + visTop;
+    const vh = visBottom - visTop;
+    if (table.y >= range.start && table.y < range.end) {
+      canvas.rect(tx, oy + table.y, table.width, 1, theme.divider);
+    }
+    if (tableBottom >= range.start && tableBottom <= range.end) {
+      canvas.rect(tx, oy + tableBottom - 1, table.width, 1, theme.divider);
+    }
+    let x = 0;
+    table.colWidths.forEach(w => {
+      canvas.rect(tx + x, vy, 1, vh, theme.divider);
+      x += w;
+    });
+    canvas.rect(tx + x - 1, vy, 1, vh, theme.divider);
+    let y = table.y;
+    table.rowHeights.forEach((h, ri) => {
+      y += h;
+      // The final boundary is the bottom border already handled above.
+      if (ri === table.rowHeights.length - 1) return;
+      if (y < range.start || y >= range.end) return;
+      const strong = ri === 0 ? 2 : 1;
+      canvas.rect(tx, oy + y - (strong === 2 ? 1 : 0), table.width, strong, theme.divider);
+    });
+
+    table.cells.forEach(cell => {
+      const block = doc.blocks[table.block]!;
+      const cx = tx + cell.x + TABLE_CELL_PAD_X;
+      const cy = oy + table.y + cell.y + TABLE_CELL_PAD_Y;
+      cell.layout.lines.forEach(line => {
+        const absY = table.y + cell.y + TABLE_CELL_PAD_Y + line.y;
+        if (!lineVisible(absY, line.height)) return;
+        line.segments.forEach(seg => drawSegment(canvas, cache, seg, block, line, cx, cy, theme, scale));
+      });
+    });
+  });
+}
+
 function drawBody(canvas: SoftCanvas, doc: Doc, layout: DocLayout, cache: RunCache,
   theme: EditorTheme, ox: number, oy: number, range: DrawRange, scale: number, pageW: number, pageH: number, bodyTop: number): void {
   canvas.setClip(0, Math.max(0, bodyTop - 12), pageW, pageH - Math.max(0, bodyTop - 12));
@@ -297,6 +376,8 @@ function drawBody(canvas: SoftCanvas, doc: Doc, layout: DocLayout, cache: RunCac
       canvas.roundedRect(ox + INDENT - 14, by + 4, 3, lb.height - 8, 1.5, theme.quoteBar);
     }
   }
+
+  drawTables(canvas, doc, layout, cache, theme, ox, oy, range, scale);
 
   for (let li = 0; li < layout.lines.length; li++) {
     const line = layout.lines[li]!;
@@ -408,6 +489,16 @@ export function paginateDocLayout(layout: DocLayout,
         if (line.y >= start - 0.01 && line.y + line.height <= limit + 0.01) {
           breakY = Math.max(breakY, line.y + line.height);
         }
+      });
+      // Tables occupy one structural line, but row boundaries are safe break
+      // points too. Without these a long table is either pushed wholesale to
+      // the next page or truncated after its first slice.
+      layout.tables.forEach((table) => {
+        let rowY = table.y;
+        table.rowHeights.forEach((h) => {
+          rowY += h;
+          if (rowY >= start - 0.01 && rowY <= limit + 0.01) breakY = Math.max(breakY, rowY);
+        });
       });
       if (breakY > start + 1) end = breakY;
     }

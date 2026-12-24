@@ -14,7 +14,9 @@ import { join } from "node:path";
 import { resolveNativeUserDataDir } from "@downdraft/platform-native";
 import { createLogger } from "@downdraft/engine/util/logger";
 import { newId, store, type PageMeta } from "./store";
-import { type Doc } from "../editor/model";
+import { type Doc, type Span } from "../editor/model";
+import { normalizeTable } from "../editor/table";
+import { migrateLegacyTableCodeblocks } from "../editor/clipmd";
 import { demoDoc } from "./demo-doc";
 import { extractTextForType } from "./doctypes";
 
@@ -172,23 +174,34 @@ function sanitizeDoc(c: PageContent): void {
     [0.18, 0.18, 0.18, 1], // lightTheme().text
     [0.25, 0.25, 0.25, 1], // lightTheme().codeText
   ];
+  const cleanSpan = (sp: Span, map: string) => {
+    if (sp.text.includes("\r")) sp.text = sp.text.replace(/\r\n?/g, map).replace(/\r/g, map);
+    const col = sp.style?.color;
+    if (col && themeTexts.some(t => Math.abs(t[0]! - col[0]) < 0.02 && Math.abs(t[1]! - col[1]) < 0.02 && Math.abs(t[2]! - col[2]) < 0.02)) {
+      delete sp.style.color;
+    }
+    // Span styles are deltas over the block base — older saves baked the
+    // paragraph defaults into every span, which pins headings/code to
+    // body size+weight. Strip values that just restate the default.
+    if (sp.style?.family === "inter") delete sp.style.family;
+    if (sp.style?.weight === 400) delete sp.style.weight;
+    if (sp.style?.sizePx === 16) delete sp.style.sizePx;
+    if (sp.style?.italic === false) delete sp.style.italic;
+  };
   for (const b of doc.blocks) {
     const map = b.kind === "codeblock" ? "\n" : "";
-    for (const sp of b.spans) {
-      if (sp.text.includes("\r")) sp.text = sp.text.replace(/\r\n?/g, map).replace(/\r/g, map);
-      const col = sp.style?.color;
-      if (col && themeTexts.some(t => Math.abs(t[0]! - col[0]) < 0.02 && Math.abs(t[1]! - col[1]) < 0.02 && Math.abs(t[2]! - col[2]) < 0.02)) {
-        delete sp.style.color;
-      }
-      // Span styles are deltas over the block base — older saves baked the
-      // paragraph defaults into every span, which pins headings/code to
-      // body size+weight. Strip values that just restate the default.
-      if (sp.style?.family === "inter") delete sp.style.family;
-      if (sp.style?.weight === 400) delete sp.style.weight;
-      if (sp.style?.sizePx === 16) delete sp.style.sizePx;
-      if (sp.style?.italic === false) delete sp.style.italic;
+    b.spans.forEach(sp => cleanSpan(sp, map));
+    if (b.kind === "table") {
+      const table = normalizeTable(b.table);
+      b.table = table;
+      b.spans = [];
+      table.rows.forEach(row => row.forEach(cell => cell.spans.forEach(sp => cleanSpan(sp, " "))));
     }
   }
+  // Legacy migration — runs after the \r cleanup so codeblocks with stray
+  // carriage returns still parse. Pre-table-support saves stored pasted
+  // markdown tables as plain codeblocks holding the pipe source.
+  migrateLegacyTableCodeblocks(doc);
 }
 
 // ── Save ─────────────────────────────────────────────────────────────────────

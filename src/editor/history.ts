@@ -7,12 +7,15 @@
 // document surface and shares the undo stack.
 // ============================================================================
 
-import type { Block, DocPos } from "./model";
+import type { Block, DocPos, TablePos } from "./model";
+import { cloneBlockPayload } from "./table";
 
 export interface Snapshot {
   blocks: Block[];
   caret: DocPos;
   anchor: DocPos | null;
+  tableCaret: TablePos | null;
+  tableAnchor: TablePos | null;
   title: string;
 }
 
@@ -25,7 +28,8 @@ export class History {
   private readonly COALESCE_MS = 900;
 
   /** Call BEFORE mutating. `kind` groups coalescible edits ("type", etc). */
-  push(blocks: Block[], caret: DocPos, anchor: DocPos | null, kind = "edit", title = ""): void {
+  push(blocks: Block[], caret: DocPos, anchor: DocPos | null, kind = "edit", title = "",
+    tableCaret: TablePos | null = null, tableAnchor: TablePos | null = null): void {
     const now = Date.now();
     if (kind === this.lastKind && kind === "type" && now - this.lastTime < this.COALESCE_MS) {
       this.lastTime = now;
@@ -33,7 +37,7 @@ export class History {
     }
     this.lastKind = kind;
     this.lastTime = now;
-    this.undoStack.push(clone(blocks, caret, anchor, title));
+    this.undoStack.push(clone(blocks, caret, anchor, title, tableCaret, tableAnchor));
     if (this.undoStack.length > this.LIMIT) this.undoStack.shift();
     this.redoStack.length = 0;
   }
@@ -46,18 +50,20 @@ export class History {
   canUndo(): boolean { return this.undoStack.length > 0; }
   canRedo(): boolean { return this.redoStack.length > 0; }
 
-  undo(blocks: Block[], caret: DocPos, anchor: DocPos | null, title = ""): Snapshot | null {
+  undo(blocks: Block[], caret: DocPos, anchor: DocPos | null, title = "",
+    tableCaret: TablePos | null = null, tableAnchor: TablePos | null = null): Snapshot | null {
     const s = this.undoStack.pop();
     if (!s) return null;
-    this.redoStack.push(clone(blocks, caret, anchor, title));
+    this.redoStack.push(clone(blocks, caret, anchor, title, tableCaret, tableAnchor));
     this.lastKind = "";
     return s;
   }
 
-  redo(blocks: Block[], caret: DocPos, anchor: DocPos | null, title = ""): Snapshot | null {
+  redo(blocks: Block[], caret: DocPos, anchor: DocPos | null, title = "",
+    tableCaret: TablePos | null = null, tableAnchor: TablePos | null = null): Snapshot | null {
     const s = this.redoStack.pop();
     if (!s) return null;
-    this.undoStack.push(clone(blocks, caret, anchor, title));
+    this.undoStack.push(clone(blocks, caret, anchor, title, tableCaret, tableAnchor));
     this.lastKind = "";
     return s;
   }
@@ -69,14 +75,23 @@ export class History {
   }
 }
 
-function clone(blocks: Block[], caret: DocPos, anchor: DocPos | null, title: string): Snapshot {
+function clone(blocks: Block[], caret: DocPos, anchor: DocPos | null, title: string,
+  tableCaret: TablePos | null, tableAnchor: TablePos | null): Snapshot {
   return {
-    blocks: blocks.map((b) => ({
-      ...b,
-      spans: b.spans.map((s) => ({ ...s, style: { ...s.style } })),
-    })),
+    blocks: blocks.map((b) => {
+      const copy: Block = {
+        ...b,
+        spans: b.spans.map((s) => ({ ...s, style: { ...s.style } })),
+        table: undefined,
+        diagram: undefined,
+      };
+      cloneBlockPayload(b, copy);
+      return copy;
+    }),
     caret: { ...caret },
     anchor: anchor ? { ...anchor } : null,
+    tableCaret: tableCaret ? { ...tableCaret } : null,
+    tableAnchor: tableAnchor ? { ...tableAnchor } : null,
     title,
   };
 }

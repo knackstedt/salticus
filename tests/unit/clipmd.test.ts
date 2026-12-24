@@ -7,11 +7,11 @@
 
 import { describe, expect, test } from "bun:test";
 import {
-  itemToBlock, markdownToItems, mergeBlocksAtCaret, parseInline,
-  parseMarkdownBlocks, serializeBlocks, serializeInline,
+  itemToBlock, markdownToItems, mergeBlocksAtCaret, migrateLegacyTableCodeblocks,
+  parseInline, parseMarkdownBlocks, parsePipeTableText, serializeBlocks, serializeInline,
   type MdItem,
 } from "../../src/editor/clipmd";
-import { newBlockId, type Block, type Span, type TextStyle } from "../../src/editor/model";
+import { newBlockId, type Block, type Doc, type Span, type TextStyle } from "../../src/editor/model";
 
 const T = (over: Partial<TextStyle> = {}): TextStyle => ({
   family: "inter", weight: 400, italic: false, sizePx: 16, ...over,
@@ -68,12 +68,44 @@ describe("serializeBlocks — block kinds", () => {
     expect(serializeBlocks([blk("codeblock", "let x = 1", { lang: "ts" })]))
       .toBe("```ts\nlet x = 1\n```");
   });
+  test("table serializes a delimiter, alignment, escapes pipes, and round-trips", () => {
+    const table = blk("table", [], {
+      table: {
+        align: ["left", "right"],
+        rows: [
+          [{ spans: [sp("Name", { weight: 700 })] }, { spans: [sp("Value", { weight: 700 })] }],
+          [{ spans: [sp("a|b")] }, { spans: [sp("c", { weight: 700 })] }],
+        ],
+      },
+    });
+    const md = serializeBlocks([table]);
+    expect(md).toBe("| Name | Value |\n| --- | ---: |\n| a\\|b | **c** |");
+    const parsed = parseMarkdownBlocks(md)[0]!;
+    expect(parsed.kind).toBe("table");
+    expect(parsed.table!.rows[1]![0]!.spans[0]!.text).toBe("a|b");
+    expect(parsed.table!.rows[1]![1]!.spans[0]!.patch.weight).toBe(700);
+  });
   test("codeblock without lang", () => {
     expect(serializeBlocks([blk("codeblock", "code", { lang: "" })])).toBe("```\ncode\n```");
   });
   test("codeblock containing a fence gets a longer fence", () => {
     expect(serializeBlocks([blk("codeblock", "```nested```", { lang: "" })]))
       .toBe("````\n```nested```\n````");
+  });
+  test("significant edge whitespace in table cells round-trips", () => {
+    const table = blk("table", [], {
+      table: { align: ["left"], rows: [[{ spans: [sp("  pad  ")] }]] },
+    });
+    const parsed = parseMarkdownBlocks(serializeBlocks([table]))[0]!;
+    expect(parsed.table!.rows[0]![0]!.spans.map(s => s.text).join("")).toBe("  pad  ");
+  });
+
+  test("tables are blank-separated from neighboring prose", () => {
+    const table = blk("table", [], {
+      table: { align: ["left"], rows: [[{ spans: [sp("h")] }]] },
+    });
+    expect(serializeBlocks([blk("paragraph", "before"), table, blk("paragraph", "after")]))
+      .toBe("before\n\n| h |\n| --- |\n\nafter");
   });
   test("multi-block doc", () => {
     const md = serializeBlocks([
@@ -221,10 +253,43 @@ describe("parseMarkdownBlocks — block kinds", () => {
     expect(items.map(i => i.lang)).toEqual(["js", ""]);
     expect(mdSpans(items[1]!)).toBe("``` inside");
   });
-  test("tables become a codeblock", () => {
-    const items = parseMarkdownBlocks("| a | b |\n| - | - |\n| 1 | 2 |");
-    expect(items[0]!.kind).toBe("codeblock");
-    expect(mdSpans(items[0]!)).toContain("| a | b |");
+  test("tables parse into structured rows and alignment", () => {
+    const items = parseMarkdownBlocks("| a | b |\n| :-- | --: |\n| **1** | 2\\|x |");
+    expect(items.length).toBe(1);
+    expect(items[0]!.kind).toBe("table");
+    expect(items[0]!.table!.align).toEqual(["left", "right"]);
+    expect(items[0]!.table!.rows.length).toBe(2);
+    expect(items[0]!.table!.rows[0]!.map(c => c.spans[0]!.text)).toEqual(["a", "b"]);
+    expect(items[0]!.table!.rows[0]![0]!.spans[0]!.patch.weight).toBe(700);
+    expect(items[0]!.table!.rows[1]![0]!.spans[0]!.patch.weight).toBe(700);
+    expect(items[0]!.table!.rows[1]![1]!.spans[0]!.text).toBe("2|x");
+  });
+  test("escaped pipes decode inside inline code too", () => {
+    const item = parseMarkdownBlocks("| a |\n| - |\n| `x\\|y` |")[0]!;
+    expect(item.table!.rows[1]![0]!.spans[0]!.text).toBe("x|y");
+  });
+  test("table rows pad or trim to the delimiter width", () => {
+    const item = parseMarkdownBlocks("| a | b |\n| - | - |\n| 1 |\n| 1 | 2 | 3 |")[0]!;
+    expect(item.table!.rows[1]!.map(c => c.spans.map(x => x.text).join(""))).toEqual(["1", ""]);
+    expect(item.table!.rows[2]!.map(c => c.spans.map(x => x.text).join(""))).toEqual(["1", "2"]);
+  });
+  test("single-column rows may omit the closing outer pipe", () => {
+    const item = parseMarkdownBlocks("| a\n| -\n| x\\|y")[0]!;
+    expect(item.kind).toBe("table");
+    expect(item.table!.rows[1]![0]!.spans[0]!.text).toBe("x|y");
+  });
+
+  test("pipe lines without a delimiter remain ordinary paragraphs", () => {
+    const items = parseMarkdownBlocks("| a | b |\n| 1 | 2 |");
+    expect(items.map(i => i.kind)).toEqual(["paragraph", "paragraph"]);
+  });
+  test("a header/delimiter width mismatch is not a table", () => {
+    const items = parseMarkdownBlocks("| a | b |\n| --- |");
+    expect(items.map(i => i.kind)).toEqual(["paragraph", "paragraph"]);
+  });
+  test("four-space-indented pipe lines are not tables", () => {
+    const items = parseMarkdownBlocks("    | a |\n    | --- |");
+    expect(items.map(i => i.kind)).toEqual(["paragraph", "paragraph"]);
   });
   test("blank lines are skipped, not blocks", () => {
     const items = parseMarkdownBlocks("a\n\n\nb");
@@ -466,6 +531,45 @@ describe("mergeBlocksAtCaret", () => {
     expect(blocks[1]).toMatchObject({ kind: "number", num: 4 });
     expect(blocks[2]).toMatchObject({ kind: "codeblock", lang: "py" });
   });
+  test("a table pasted into non-empty prose is inserted atomically and preserves the tail", () => {
+    const table = blk("table", [], {
+      table: {
+        align: ["left", "right"],
+        rows: [
+          [{ spans: [sp("h1")] }, { spans: [sp("h2")] }],
+          [{ spans: [sp("a")] }, { spans: [sp("b")] }],
+        ],
+      },
+    });
+    const blocks = doc([["paragraph", "beforeafter"]]);
+    const pos = mergeBlocksAtCaret(blocks, { block: 0, offset: 6 }, [table]);
+    expect(blocks.map(b => b.kind)).toEqual(["paragraph", "table", "paragraph"]);
+    expect(text(blocks[0]!)).toBe("before");
+    expect(text(blocks[2]!)).toBe("after");
+    expect(blocks[1]!.table!.rows[1]![1]!.spans[0]!.text).toBe("b");
+    expect(pos).toEqual({ block: 2, offset: 0 });
+  });
+  test("a table pasted into an empty block replaces it and clones the payload", () => {
+    const table = blk("table", [], {
+      table: { align: ["left"], rows: [[{ spans: [sp("h")] }]] },
+    });
+    const blocks = doc([["paragraph", ""]]);
+    mergeBlocksAtCaret(blocks, { block: 0, offset: 0 }, [table]);
+    expect(blocks[0]!.kind).toBe("table");
+    expect(blocks[0]!.table).not.toBe(table.table);
+    expect(blocks[0]!.table!.rows[0]![0]!.spans[0]!.text).toBe("h");
+  });
+  test("a trailing table cannot swallow the caret block tail", () => {
+    const table = blk("table", [], {
+      table: { align: ["left"], rows: [[{ spans: [sp("h")] }]] },
+    });
+    const blocks = doc([["paragraph", "beforeafter"]]);
+    const pos = mergeBlocksAtCaret(blocks, { block: 0, offset: 6 }, [blk("paragraph", "x"), table]);
+    expect(blocks.map(b => b.kind)).toEqual(["paragraph", "table", "paragraph"]);
+    expect(text(blocks[0]!)).toBe("beforex");
+    expect(text(blocks[2]!)).toBe("after");
+    expect(pos).toEqual({ block: 2, offset: 0 });
+  });
   test("input spans are cloned, not aliased", () => {
     const blocks = doc([["paragraph", ""]]);
     const src = blk("paragraph", [sp("x", { weight: 700 })]);
@@ -632,5 +736,99 @@ describe("round-trip: doc → markdown → items → blocks", () => {
     const got = roundTrip(src);
     expect(got.map(b => b.kind)).toEqual(["paragraph", "h1"]); // blank paragraph dropped
     expect(text(got[1]!)).toBe("");
+  });
+});
+
+
+// ── Legacy pipe-table codeblock migration ─────────────────────────────────
+
+describe("parsePipeTableText / migrateLegacyTableCodeblocks", () => {
+  const tableSrc = [
+    "| Issue | Evidence |",
+    "|---|---|",
+    "| Public-key exposure denominator is unclear | Page 1 says **536** RSA/EC/DH uses; page 3 says **0 of 927** public-key uses are quantum-safe. |",
+    "| Connection count is unclear | Page 1 says **44** database/outside connections; page 7 says the scan found **67 links**. |",
+  ].join("\n");
+
+  test("strict parse accepts a whole-text table with a trailing newline", () => {
+    const t = parsePipeTableText(tableSrc + "\n");
+    expect(t).not.toBeNull();
+    expect(t!.rows.length).toBe(3);
+    expect(t!.rows[0]!.length).toBe(2);
+    expect(t!.align).toEqual(["left", "left"]);
+    // Header cells are bold; inline markdown inside body cells is decoded.
+    expect(t!.rows[0]![0]!.spans[0]!.patch.weight).toBe(700);
+    const body = t!.rows[1]![1]!.spans;
+    expect(body.some(s => s.patch.weight === 700 && s.text === "536")).toBe(true);
+    expect(body.map(s => s.text).join("")).not.toContain("**");
+  });
+
+  test("strict parse rejects non-table text and partial grids", () => {
+    expect(parsePipeTableText("just prose")).toBeNull();
+    expect(parsePipeTableText("a | b\nnot a delimiter row")).toBeNull();
+    // A trailing non-table line disqualifies the whole text.
+    expect(parsePipeTableText(tableSrc + "\nafterwards")).toBeNull();
+    // A leading non-table line disqualifies it too.
+    expect(parsePipeTableText("before\n" + tableSrc)).toBeNull();
+  });
+
+  test("strict parse rejects rows wider than the header (would drop cells)", () => {
+    const wide = "| a | b |\n|---|---|\n| x | y | z |";
+    expect(parsePipeTableText(wide)).toBeNull();
+  });
+
+  test("strict parse pads rows narrower than the header", () => {
+    const narrow = "| a | b |\n|---|---|\n| x |";
+    const t = parsePipeTableText(narrow);
+    expect(t).not.toBeNull();
+    expect(t!.rows[1]!.length).toBe(2);
+    expect(t!.rows[1]![1]!.spans.map(s => s.text).join("")).toBe("");
+  });
+
+  test("strict parse honors alignment delimiters", () => {
+    const t = parsePipeTableText("| a | b | c |\n|:---|:-:|---:|\n| 1 | 2 | 3 |");
+    expect(t!.align).toEqual(["left", "center", "right"]);
+  });
+
+  test("migration rewrites a lang-less table codeblock into a table block", () => {
+    const doc: Doc = { blocks: [
+      blk("paragraph", "before"),
+      blk("codeblock", tableSrc, { lang: "" }),
+      blk("paragraph", "after"),
+    ] };
+    const id = doc.blocks[1]!.id;
+    expect(migrateLegacyTableCodeblocks(doc)).toBe(true);
+    const b = doc.blocks[1]!;
+    expect(b.kind).toBe("table");
+    expect(b.id).toBe(id); // identity preserved — migration is in place
+    expect(b.spans).toEqual([]);
+    expect(b.lang).toBeUndefined();
+    expect(b.table!.rows.length).toBe(3);
+    expect(b.table!.rows[1]![0]!.spans.map(s => s.text).join(""))
+      .toBe("Public-key exposure denominator is unclear");
+    // Unaffected neighbors stay untouched.
+    expect(doc.blocks[0]!.kind).toBe("paragraph");
+    expect(doc.blocks[2]!.kind).toBe("paragraph");
+    // Idempotent — a second pass finds nothing to migrate.
+    expect(migrateLegacyTableCodeblocks(doc)).toBe(false);
+  });
+
+  test("migration skips language-tagged codeblocks and non-table codeblocks", () => {
+    const doc: Doc = { blocks: [
+      blk("codeblock", tableSrc, { lang: "md" }),
+      blk("codeblock", "const x = 1 | 2;\nconst y = a || b;"),
+    ] };
+    expect(migrateLegacyTableCodeblocks(doc)).toBe(false);
+    expect(doc.blocks[0]!.kind).toBe("codeblock");
+    expect(doc.blocks[1]!.kind).toBe("codeblock");
+  });
+
+  test("migrated table round-trips through the markdown codec", () => {
+    const doc: Doc = { blocks: [blk("codeblock", tableSrc)] };
+    migrateLegacyTableCodeblocks(doc);
+    const md = serializeBlocks(doc.blocks);
+    const items = parseMarkdownBlocks(md);
+    expect(items[0]!.kind).toBe("table");
+    expect(items[0]!.table!.rows.length).toBe(3);
   });
 });

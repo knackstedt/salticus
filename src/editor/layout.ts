@@ -63,9 +63,33 @@ export interface LaidBlock {
   height: number;
 }
 
+export interface TableCellLayout {
+  row: number;
+  col: number;
+  /** Cell frame relative to the table's top-left corner (doc space). */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Text layouts are relative to the cell's inner content box. Their caret
+   *  offsets address only this cell's concatenated spans. */
+  layout: DocLayout;
+}
+
+export interface TableLayout {
+  block: number;
+  y: number;
+  width: number;
+  height: number;
+  colWidths: number[];
+  rowHeights: number[];
+  cells: TableCellLayout[];
+}
+
 export interface DocLayout {
   lines: LaidLine[];
   blocks: LaidBlock[];
+  tables: TableLayout[];
   height: number;
   width: number;
 }
@@ -87,6 +111,11 @@ const CODE_SPACING = 1.38;
 const BLOCK_GAP = 4;         // px between blocks — writer-tight, not double-spaced
 const H_GAP = 8;             // extra gap around headings
 export const INDENT = 26;           // list/quote indent
+export const TABLE_CELL_PAD_X = 10;
+export const TABLE_CELL_PAD_Y = 7;
+const TABLE_MIN_COL_W = 42;
+const TABLE_EMPTY_COL_W = 64;
+const TABLE_MAX_INTRINSIC_COL_W = 320;
 const EOL_SELECTION_W = 6;
 
 interface Token {
@@ -115,6 +144,7 @@ export class DocLayouter {
   layout(doc: Doc, width: number, theme: EditorTheme): DocLayout {
     const lines: LaidLine[] = [];
     const blocks: LaidBlock[] = [];
+    const tables: TableLayout[] = [];
     let y = 0;
 
     for (let bi = 0; bi < doc.blocks.length; bi++) {
@@ -123,6 +153,21 @@ export class DocLayouter {
       const indent = (block.kind === "bullet" || block.kind === "number" ||
         block.kind === "todo" || block.kind === "quote") ? INDENT : 0;
       const avail = Math.max(40, width - indent);
+
+      if (block.kind === "table") {
+        const table = this.layoutTable(block, width, theme, bi, y);
+        tables.push(table);
+        blocks.push({ block: bi, y, height: table.height });
+        // One structural line reserves hit/navigation space for the table.
+        // Cell text does not participate in the document's linear offsets —
+        // the editor surface owns cell-level hit testing and carets.
+        lines.push({
+          y, height: table.height, baseline: y + table.height / 2, indent: 0,
+          segments: [], block: bi, blockStart: 0, blockEnd: 0, blockFirst: true,
+        });
+        y += table.height + BLOCK_GAP;
+        continue;
+      }
 
       if (block.kind === "divider") {
         const h = 22;
@@ -293,7 +338,82 @@ export class DocLayouter {
       y += isHead ? BLOCK_GAP + H_GAP : BLOCK_GAP;
     }
 
-    return { lines, blocks, height: y, width };
+    return { lines, blocks, tables, height: y, width };
+  }
+
+  /** Lay out a structured table at the full document column width. Cell text
+   *  reuses the ordinary paragraph layouter recursively, so wrapping, inline
+   *  styles, fallback fonts, bidirectional text, and link styling behave the
+   *  same inside cells as they do in prose. */
+  private layoutTable(block: Block, width: number, theme: EditorTheme, blockIndex: number, y0: number): TableLayout {
+    const data = block.table;
+    const rowCount = Math.max(1, data?.rows.length ?? 0);
+    let cols = Math.max(1, data?.align.length ?? 0);
+    data?.rows.forEach(row => { cols = Math.max(cols, row.length); });
+
+    // Intrinsic widths are measured on a very wide column (no soft wrap),
+    // then compressed proportionally into the document column. Tables always
+    // use the full column width — narrow grids otherwise read as floating
+    // fragments and their right border drifts with content edits.
+    const desired: number[] = [];
+    for (let c = 0; c < cols; c++) {
+      let intrinsic = 0;
+      for (let r = 0; r < rowCount; r++) {
+        const cell = data?.rows[r]?.[c];
+        if (!cell) continue;
+        const wide = this.layout({
+          blocks: [{ id: "measure", kind: "paragraph", spans: cell.spans }],
+        }, 10000, theme);
+        wide.lines.forEach(line => { intrinsic = Math.max(intrinsic, laidLineWidth(line)); });
+      }
+      desired.push(Math.max(
+        TABLE_EMPTY_COL_W,
+        Math.min(TABLE_MAX_INTRINSIC_COL_W, intrinsic + TABLE_CELL_PAD_X * 2),
+      ));
+    }
+    const total = desired.reduce((n, v) => n + v, 0);
+    const scale = width / Math.max(1, total);
+    const colWidths = desired.map(w => Math.max(TABLE_MIN_COL_W, w * scale));
+    // Exact-fit correction lands on the widest column so rounding and the
+    // minimum-width clamp don't leave a ragged right edge.
+    const fitted = colWidths.reduce((n, v) => n + v, 0);
+    let widest = 0;
+    for (let i = 1; i < colWidths.length; i++) if (colWidths[i]! > colWidths[widest]!) widest = i;
+    colWidths[widest] = Math.max(24, colWidths[widest]! + width - fitted);
+
+    const cells: TableCellLayout[] = [];
+    const rowHeights: number[] = [];
+    let y = 0;
+    for (let r = 0; r < rowCount; r++) {
+      const laid: { col: number; layout: DocLayout; contentH: number }[] = [];
+      let contentMax = 0;
+      for (let c = 0; c < cols; c++) {
+        const cell = data?.rows[r]?.[c];
+        const innerW = Math.max(20, colWidths[c]! - TABLE_CELL_PAD_X * 2);
+        const cellLayout = this.layout({
+          blocks: [{ id: "cell", kind: "paragraph", spans: cell?.spans ?? [] }],
+        }, innerW, theme);
+        alignCellLines(cellLayout, data?.align[c] ?? "left", innerW);
+        let contentH = 0;
+        cellLayout.lines.forEach(line => { contentH = Math.max(contentH, line.y + line.height); });
+        contentH = Math.max(contentH, 20);
+        laid.push({ col: c, layout: cellLayout, contentH });
+        contentMax = Math.max(contentMax, contentH);
+      }
+      const rowH = contentMax + TABLE_CELL_PAD_Y * 2;
+      rowHeights.push(rowH);
+      let x = 0;
+      laid.forEach(entry => {
+        const w = colWidths[entry.col]!;
+        cells.push({
+          row: r, col: entry.col, x, y, w, h: rowH, layout: entry.layout,
+        });
+        x += w;
+      });
+      y += rowH;
+    }
+
+    return { block: blockIndex, y: y0, width, height: Math.max(28, y), colWidths, rowHeights, cells };
   }
 
   private blockRuns(block: Block, theme: EditorTheme): BlockRun[] {
@@ -562,6 +682,27 @@ export class DocLayouter {
     }
     return -1;
   }
+}
+
+function segmentWidth(seg: LaidSegment): number {
+  return Math.abs((seg.run.clusterOffsets[seg.end] ?? 0) - (seg.run.clusterOffsets[seg.start] ?? 0));
+}
+
+function laidLineWidth(line: LaidLine): number {
+  let max = 0;
+  line.segments.forEach(seg => { max = Math.max(max, seg.x + segmentWidth(seg)); });
+  return max;
+}
+
+function alignCellLines(layout: DocLayout, align: "left" | "center" | "right", width: number): void {
+  if (align === "left") return;
+  layout.lines.forEach(line => {
+    const used = laidLineWidth(line);
+    const dx = align === "right" ? width - used : (width - used) / 2;
+    if (Math.abs(dx) < 0.01) return;
+    line.indent += dx;
+    line.segments.forEach(seg => { seg.x += dx; });
+  });
 }
 
 function isSpace(ch: string): boolean {

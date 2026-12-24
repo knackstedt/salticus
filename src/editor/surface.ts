@@ -21,13 +21,27 @@ import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engin
 import { GpuTextPass, drawTextChunk, fragmentCorners, type Rgba } from "../text/gpu-text";
 import { TextAtlas } from "../text/atlas";
 import { RunCache, type ChunkBitmap } from "../text/run-cache";
-import { DocLayouter, INDENT, type DocLayout, type EditorTheme, type LaidLine, type LaidSegment, type LineBias } from "./layout";
-import { docCompare, blockText, newBlockId, spliceSpans, takeSpansFrom, wordBackInDoc, wordEndOffset, wordForwardInDoc, wordStartOffset, type Block, type BlockKind, type Doc, type DocPos, type SpanStyle, type TextStyle } from "./model";
-import { itemToBlock, markdownToItems, mergeBlocksAtCaret, parseMarkdownBlocks, serializeBlocks, serializeFragment } from "./clipmd";
+import {
+  DocLayouter, INDENT, TABLE_CELL_PAD_X, TABLE_CELL_PAD_Y,
+  type DocLayout, type EditorTheme, type LaidLine, type LaidSegment, type LineBias,
+  type TableCellLayout, type TableLayout,
+} from "./layout";
+import {
+  docCompare, blockText, newBlockId, spansText, spliceSpans, takeSpansFrom,
+  wordBackInDoc, wordEndOffset, wordForwardInDoc, wordStartOffset,
+  type Block, type BlockKind, type Doc, type DocPos, type Span, type SpanStyle,
+  type TableCell, type TablePos, type TextStyle,
+} from "./model";
+import { itemToBlock, markdownToItems, mergeBlocksAtCaret, parseInline, parseMarkdownBlocks, serializeBlocks, serializeFragment } from "./clipmd";
 import { htmlToMarkdown } from "./htmlmd";
 import { History } from "./history";
 import { matchBlockShortcut, matchInlineShortcut, inlineMarkerLen, stripBlockPrefix, styleRange } from "./markdown";
 import { darkSyntax, lightSyntax } from "./highlight";
+import {
+  cellLength, cloneBlockPayload, createTableBlock, createTableData,
+  deleteTableColumn, deleteTableRow, insertTableColumn, insertTableRow,
+  normalizeTable, tableOf,
+} from "./table";
 import { docLinkAt, type DocLink } from "./links";
 import { store } from "../app/store";
 import { IS_ANDROID, textInputWindow } from "../app/ime";
@@ -73,7 +87,7 @@ export interface EditorRect { x: number; y: number; w: number; h: number }
 
 // ── Slash menu ──────────────────────────────────────────────────────────────
 
-interface SlashItem { kind: Block["kind"]; label: string; hint: string; kw: string }
+interface SlashItem { kind: Block["kind"]; label: string; hint: string; kw: string; insertOnly?: boolean }
 const SLASH_ITEMS: SlashItem[] = [
   { kind: "paragraph", label: "Text", hint: "Plain paragraph", kw: "text paragraph plain p" },
   { kind: "h1", label: "Heading 1", hint: "Big section title", kw: "h1 heading title" },
@@ -86,7 +100,12 @@ const SLASH_ITEMS: SlashItem[] = [
   { kind: "codeblock", label: "Code", hint: "Code block", kw: "code block pre" },
   { kind: "divider", label: "Divider", hint: "Horizontal rule", kw: "divider rule hr line" },
   { kind: "callout", label: "Callout", hint: "Highlighted note", kw: "callout note info" },
+  { kind: "table", label: "Table", hint: "Rows and columns", kw: "table grid rows columns", insertOnly: true },
 ];
+
+/** Block conversions offered by "Turn into". Structural insert-only blocks
+ *  (tables) can't represent arbitrary prose losslessly, so they stay out. */
+const TURN_INTO_ITEMS = SLASH_ITEMS.filter(item => !item.insertOnly);
 
 interface SlashState {
   block: number;
@@ -97,6 +116,15 @@ interface SlashState {
   rect: { x: number; y: number; w: number; h: number } | null;
   /** Surface time when the menu opened (rise-in animation). */
   t0: number;
+}
+
+// ── Table editing ───────────────────────────────────────────────────────────
+
+interface TableHit {
+  table: TableLayout;
+  cell: TableCellLayout;
+  pos: TablePos;
+  bias: LineBias;
 }
 
 // ── Format toolbar ──────────────────────────────────────────────────────────
@@ -143,6 +171,8 @@ interface CtxMenuState {
   subRect: { x: number; y: number; w: number; h: number } | null;
   /** Doc position where the menu was invoked — target for block ops. */
   pos: DocPos;
+  /** Cell position when invoked inside a table. */
+  tablePos?: TablePos;
   /** Link under the cursor when the menu opened on one (wiki or URL). */
   link?: DocLink;
   x: number;
@@ -205,6 +235,14 @@ export class EditorSurface implements ScreenUiCompositor {
   private disposed = false;
   private history = new History();
   private slash: SlashState | null = null;
+  /** Active cell editor. While set, ordinary block caret/selection state is
+   *  inert and key/text input routes through the table editing methods. */
+  private tableCaret: TablePos | null = null;
+  private tableAnchor: TablePos | null = null;
+  private tableCaretBias: LineBias = "prev";
+  private tableGoalX: number | null = null;
+  private tableDragging = false;
+  private tableDragStart: TablePos | null = null;
   private toolbar: ToolbarState | null = null;
   private toolbarPop: ToolbarTone | null = null;
   private toolbarPopRect: { x: number; y: number; w: number; h: number } | null = null;
@@ -320,6 +358,14 @@ export class EditorSurface implements ScreenUiCompositor {
     return out;
   }
 
+  debugTableCaret(): TablePos | null {
+    return this.tableCaret ? { ...this.tableCaret } : null;
+  }
+
+  debugTableAnchor(): TablePos | null {
+    return this.tableAnchor ? { ...this.tableAnchor } : null;
+  }
+
   get hasFocus(): boolean {
     return this.focused;
   }
@@ -345,7 +391,7 @@ export class EditorSurface implements ScreenUiCompositor {
   setActive(a: boolean): void {
     if (this.active === a) return;
     this.active = a;
-    if (!a) { this.focused = false; this.androidImeWanted = false; this.slash = null; this.hideToolbar(); this.ctxMenu = null; this.exportDialog = null; this.blockDrag = null; this.hoverBlock = -1; }
+    if (!a) { this.focused = false; this.androidImeWanted = false; this.slash = null; this.clearTableEdit(); this.hideToolbar(); this.ctxMenu = null; this.exportDialog = null; this.blockDrag = null; this.hoverBlock = -1; }
     this.syncAndroidTextInput();
     this.dirty = true; // damage gate: the activation transition needs a frame
   }
@@ -379,6 +425,15 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   setDoc(doc: Doc): void {
+    // Repair structured table payloads. Codeblocks that happen to contain
+    // pipe-table-looking text are left alone — code is user content, not a
+    // legacy encoding we can safely reinterpret without provenance.
+    doc.blocks.forEach(b => {
+      if (b.kind === "table") {
+        b.table = normalizeTable(b.table);
+        b.spans = [];
+      }
+    });
     // A doc always has ≥1 block so the caret has somewhere to land.
     this.doc = doc.blocks.length ? doc : { blocks: [{ id: newBlockId(), kind: "paragraph", spans: [] }] };
     this.caret = { block: 0, offset: 0 };
@@ -387,6 +442,7 @@ export class EditorSurface implements ScreenUiCompositor {
     this.anchor = null;
     this.history.clear();
     this.slash = null;
+    this.clearTableEdit();
     this.hideToolbar();
     this.ctxMenu = null;
     this.blockDrag = null;
@@ -514,6 +570,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (this.anchor?.block === TITLE_BLOCK) this.anchor = { ...this.anchor, offset: Math.min(this.anchor.offset, tt.length) };
     }
     this.slash = null;
+    this.clearTableEdit();
     this.hideToolbar();
     this.ctxMenu = null;
     this.ctx.requestFrame();
@@ -530,6 +587,7 @@ export class EditorSurface implements ScreenUiCompositor {
     this.goalX = null;
     this.lastCaretKey = `${this.caret.block}:${this.caret.offset}:prev`;
     this.anchor = null;
+    this.clearTableEdit();
     this.blinkT = 0;
   }
 
@@ -602,6 +660,7 @@ export class EditorSurface implements ScreenUiCompositor {
         return;
       }
       if (!inRect(e.clientX, e.clientY)) {
+        this.clearTableEdit();
         if (this.focused) { this.focused = false; this.history.barrier(); }
         this.wantAndroidTextInput(false);
         this.slash = null;
@@ -625,6 +684,19 @@ export class EditorSurface implements ScreenUiCompositor {
           this.blinkT = 0;
           return;
         }
+        const tableHit = this.hitTableAtSurface(e.clientX, e.clientY);
+        if (tableHit) {
+          const sel = this.tableSelRange();
+          const insideSel = sel !== null && this.sameTableCell(sel[0], tableHit.pos) &&
+            tableHit.pos.offset >= sel[0].offset && tableHit.pos.offset <= sel[1].offset;
+          if (!insideSel) this.activateTable(tableHit.pos, tableHit.bias);
+          this.dragging = false;
+          this.tableDragging = false;
+          this.blinkT = 0;
+          this.openCtxMenu(e.clientX, e.clientY, { block: tableHit.pos.block, offset: 0 }, "text", tableHit.pos);
+          return;
+        }
+        this.clearTableEdit();
         const hit = this.hitAtSurface(e.clientX, e.clientY);
         const pos = hit.pos;
         const sel = this.selRange();
@@ -643,6 +715,7 @@ export class EditorSurface implements ScreenUiCompositor {
 
       // Scrollbar lane — right edge of the surface, when content overflows.
       if (this.maxScroll() > 0 && e.clientX >= this.rect.x + this.rect.w - 14) {
+        this.clearTableEdit();
         this.scrollDrag = true;
         this.scrollActiveT = this.time;
         this.scrollbarJump(e.clientY);
@@ -655,6 +728,7 @@ export class EditorSurface implements ScreenUiCompositor {
 
       // Gutter drag grip — starts a block move instead of a caret click.
       if (this.gripRect && inside(e.clientX, e.clientY, this.gripRect) && this.hoverBlock >= 0) {
+        this.clearTableEdit();
         this.blockDrag = { src: this.hoverBlock, insert: this.hoverBlock, downY: e.clientY, moved: false };
         this.dragX = e.clientX;
         this.dragY = e.clientY;
@@ -665,6 +739,7 @@ export class EditorSurface implements ScreenUiCompositor {
       // Page-title strip — editable in place. Multi-click selects a word /
       // the whole title; drags stay char-granular.
       if (this.inTitleBand(e.clientY)) {
+        this.clearTableEdit();
         const off = this.titleOffsetAtX(e.clientX - this.rect.x - PAD_X);
         this.pending = null;
         const near = Math.abs(e.clientX - this.clickPX) < 8 && Math.abs(e.clientY - this.clickPY) < 8;
@@ -687,6 +762,47 @@ export class EditorSurface implements ScreenUiCompositor {
         this.dragging = true;
         return;
       }
+
+      // Table cells have their own hit/caret space — intercept before the
+      // structural document hit test collapses every click to the table block.
+      const tableHit = this.hitTableAtSurface(e.clientX, e.clientY);
+      if (tableHit) {
+        this.pending = null;
+        const link = this.tableLinkAt(tableHit.pos);
+        if (link && (store.getState().linkCtrlClick ? (e.ctrlKey || e.metaKey) : true)) {
+          this.focused = true;
+          this.dragging = false;
+          this.tableDragging = false;
+          this.followLink(link);
+          return;
+        }
+        const near = Math.abs(e.clientX - this.clickPX) < 8 && Math.abs(e.clientY - this.clickPY) < 8;
+        this.clickN = near && this.time - this.clickT < 0.5 ? this.clickN + 1 : 1;
+        this.clickT = this.time;
+        this.clickPX = e.clientX;
+        this.clickPY = e.clientY;
+        const prior = this.tableCaret ? { ...this.tableCaret } : null;
+        if (e.shiftKey && prior && this.sameTableCell(prior, tableHit.pos)) {
+          if (!this.tableAnchor) this.tableAnchor = prior;
+          this.activateTable(tableHit.pos, tableHit.bias, true);
+          this.tableDragging = false;
+          this.tableDragStart = null;
+        } else {
+          this.activateTable(tableHit.pos, tableHit.bias);
+          if (!e.shiftKey && this.clickN === 2) this.selectTableWordAt(tableHit.pos);
+          else if (!e.shiftKey && this.clickN >= 3) this.selectTableCell();
+          this.tableDragging = !e.shiftKey && this.clickN === 1;
+          this.tableDragStart = this.tableDragging && this.tableCaret ? { ...this.tableCaret } : null;
+        }
+        this.dragging = false;
+        this.dragMode = "char";
+        this.dragRange = null;
+        this.dragX = e.clientX;
+        this.dragY = e.clientY;
+        this.blinkT = 0;
+        return;
+      }
+      if (this.tableCaret) this.clearTableEdit();
 
       // Todo checkbox hit?
       const hit = this.hitAtSurface(e.clientX, e.clientY);
@@ -755,6 +871,23 @@ export class EditorSurface implements ScreenUiCompositor {
 
     this.unsubs.push(bus.onPointerMove((e, ctrl) => {
       e = this.loc(e);
+      if (this.tableDragging) {
+        ctrl.stopPropagation();
+        const hit = this.hitTableAtSurface(e.clientX, e.clientY);
+        if (hit && this.tableCaret) {
+          if (this.tableDragStart && this.sameTableCell(this.tableDragStart, hit.pos)) {
+            this.tableAnchor = { ...this.tableDragStart };
+          } else {
+            this.tableAnchor = null;
+          }
+          this.tableCaret = hit.pos;
+          this.tableCaretBias = hit.bias;
+          this.blinkT = 0;
+        }
+        this.dragX = e.clientX;
+        this.dragY = e.clientY;
+        return;
+      }
       if (this.blockDrag) {
         ctrl.stopPropagation();
         this.dragX = e.clientX;
@@ -796,6 +929,13 @@ export class EditorSurface implements ScreenUiCompositor {
 
     this.unsubs.push(bus.onPointerUp((_e, ctrl) => {
       this.scrollDrag = false;
+      if (this.tableDragging) {
+        ctrl.stopPropagation();
+        this.tableDragging = false;
+        this.tableDragStart = null;
+        if (this.tableSelRange()) this.showTableToolbar();
+        return;
+      }
       if (this.blockDrag) {
         ctrl.stopPropagation();
         const bd = this.blockDrag;
@@ -1047,49 +1187,95 @@ export class EditorSurface implements ScreenUiCompositor {
     return link;
   }
 
+  private tableLinkAt(pos: TablePos): DocLink | null {
+    const cell = this.tableCellAt(pos);
+    if (!cell) return null;
+    const link = docLinkAt(spansText(cell.spans), pos.offset);
+    if (!link) return null;
+    let off = 0;
+    for (const span of cell.spans) {
+      const end = off + span.text.length;
+      if (pos.offset > off && pos.offset <= end) return span.style.code ? null : link;
+      off = end;
+    }
+    return link;
+  }
+
   /** Follow a link: wiki targets open a doc page, URLs hand off to the OS. */
   private followLink(link: DocLink): void {
     if (link.kind === "url") { downdraft.openExternal(link.target); return; }
     openPageByTitle(link.target);
   }
 
-  private openCtxMenu(x: number, y: number, pos: DocPos, mode: "text" | "block"): void {
-    const hasSel = this.selRange() !== null;
-    const link = mode === "text" ? this.linkAtPos(pos) : null;
-    const rows: MenuRow[] = mode === "text" ? [
-      ...(link ? [
-        { id: "openLink", label: "Open link", hint: link.target } satisfies MenuRow,
-        { sep: true } satisfies MenuRow,
-      ] : []),
-      { id: "cut", label: "Cut", hint: "Ctrl+X", disabled: !hasSel },
-      { id: "copy", label: "Copy", hint: "Ctrl+C", disabled: !hasSel },
-      { id: "paste", label: "Paste", hint: "Ctrl+V" },
-      { sep: true },
-      { id: "turn", label: "Turn into", hint: "›" },
-      { sep: true },
-      { id: "duplicate", label: "Duplicate" },
-      { id: "delete", label: "Delete" },
-      { sep: true },
-      { id: "export", label: "Export" },
-    ] : [
-      { id: "turn", label: "Turn into", hint: "›" },
-      { sep: true },
-      { id: "insertBelow", label: "Insert below" },
-      { id: "duplicate", label: "Duplicate" },
-      { id: "moveUp", label: "Move up", hint: "Ctrl+⇧↑", disabled: pos.block === 0 },
-      { id: "moveDown", label: "Move down", hint: "Ctrl+⇧↓", disabled: pos.block >= this.doc.blocks.length - 1 },
-      { sep: true },
-      { id: "delete", label: "Delete" },
-      { sep: true },
-      { id: "export", label: "Export" },
-    ];
+  private openCtxMenu(x: number, y: number, pos: DocPos, mode: "text" | "block", tablePos?: TablePos): void {
+    const hasSel = tablePos ? this.tableSelRange() !== null : this.selRange() !== null;
+    const link = mode === "text" ? (tablePos ? this.tableLinkAt(tablePos) : this.linkAtPos(pos)) : null;
+    let rows: MenuRow[];
+    if (tablePos) {
+      const table = tableOf(this.doc.blocks[tablePos.block]);
+      const oneRow = (table?.rows.length ?? 1) <= 1;
+      const oneCol = (table?.rows[0]?.length ?? 1) <= 1;
+      const align = table?.align[tablePos.col] ?? "left";
+      rows = [
+        ...(link ? [
+          { id: "openLink", label: "Open link", hint: link.target } satisfies MenuRow,
+          { sep: true } satisfies MenuRow,
+        ] : []),
+        { id: "cut", label: "Cut", hint: "Ctrl+X", disabled: !hasSel },
+        { id: "copy", label: "Copy", hint: "Ctrl+C", disabled: !hasSel },
+        { id: "paste", label: "Paste", hint: "Ctrl+V" },
+        { sep: true },
+        { id: "insertRowAbove", label: "Insert row above" },
+        { id: "insertRowBelow", label: "Insert row below" },
+        { id: "insertColumnLeft", label: "Insert column left" },
+        { id: "insertColumnRight", label: "Insert column right" },
+        { id: "alignColumn", label: `Align column: ${align}` },
+        { sep: true },
+        { id: "deleteRow", label: "Delete row", disabled: oneRow },
+        { id: "deleteColumn", label: "Delete column", disabled: oneCol },
+        { sep: true },
+        { id: "duplicate", label: "Duplicate table" },
+        { id: "delete", label: "Delete table" },
+      ];
+    } else {
+      rows = mode === "text" ? [
+        ...(link ? [
+          { id: "openLink", label: "Open link", hint: link.target } satisfies MenuRow,
+          { sep: true } satisfies MenuRow,
+        ] : []),
+        { id: "cut", label: "Cut", hint: "Ctrl+X", disabled: !hasSel },
+        { id: "copy", label: "Copy", hint: "Ctrl+C", disabled: !hasSel },
+        { id: "paste", label: "Paste", hint: "Ctrl+V" },
+        { sep: true },
+        { id: "turn", label: "Turn into", hint: "›" },
+        { sep: true },
+        { id: "duplicate", label: "Duplicate" },
+        { id: "delete", label: "Delete" },
+        { sep: true },
+        { id: "export", label: "Export" },
+      ] : [
+        { id: "turn", label: "Turn into", hint: "›" },
+        { sep: true },
+        { id: "insertBelow", label: "Insert below" },
+        { id: "duplicate", label: "Duplicate" },
+        { id: "moveUp", label: "Move up", hint: "Ctrl+⇧↑", disabled: pos.block === 0 },
+        { id: "moveDown", label: "Move down", hint: "Ctrl+⇧↓", disabled: pos.block >= this.doc.blocks.length - 1 },
+        { sep: true },
+        { id: "delete", label: "Delete" },
+        { sep: true },
+        { id: "export", label: "Export" },
+      ];
+    }
     // Initial highlight lands on the first actionable row.
     let index = 0;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]!;
       if (!("sep" in r) && !r.disabled) { index = i; break; }
     }
-    this.ctxMenu = { rows, index, rect: null, subOpen: false, subIndex: 0, subRect: null, pos, link: link ?? undefined, x, y, t0: this.time };
+    this.ctxMenu = {
+      rows, index, rect: null, subOpen: false, subIndex: 0, subRect: null,
+      pos, tablePos, link: link ?? undefined, x, y, t0: this.time,
+    };
     this.slash = null;
     this.hideToolbar();
   }
@@ -1118,7 +1304,7 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private activateSubmenuEntry(m: CtxMenuState, index: number): void {
-    const item = SLASH_ITEMS[index];
+    const item = TURN_INTO_ITEMS[index];
     if (item) this.applyTurnInto(item.kind);
   }
 
@@ -1127,7 +1313,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!m) return;
     if (m.subOpen && m.subRect && inside(x, y, m.subRect)) {
       const idx = Math.floor((y - m.subRect.y - MENU_PAD) / MENU_ROW_H);
-      if (idx >= 0 && idx < SLASH_ITEMS.length) m.subIndex = idx;
+      if (idx >= 0 && idx < TURN_INTO_ITEMS.length) m.subIndex = idx;
       return;
     }
     if (m.rect && inside(x, y, m.rect)) {
@@ -1137,7 +1323,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const row = m.rows[hit]!;
       // Hovering the "Turn into" row opens its submenu; anything else closes it.
       m.subOpen = !("sep" in row) && row.id === "turn";
-      if (m.subOpen) m.subIndex = Math.min(m.subIndex, SLASH_ITEMS.length - 1);
+      if (m.subOpen) m.subIndex = Math.min(m.subIndex, TURN_INTO_ITEMS.length - 1);
     }
   }
 
@@ -1154,14 +1340,60 @@ export class EditorSurface implements ScreenUiCompositor {
       case "cut": this.copy(true); return;
       case "copy": this.copy(false); return;
       case "paste": this.paste(); return;
+      case "insertRowAbove": case "insertRowBelow":
+      case "insertColumnLeft": case "insertColumnRight":
+      case "deleteRow": case "deleteColumn": {
+        const tp = m.tablePos;
+        const table = tp ? tableOf(this.doc.blocks[tp.block]) : null;
+        if (!tp || !table) return;
+        this.mutate("table-structure");
+        let row = tp.row;
+        let col = tp.col;
+        if (id === "insertRowAbove") insertTableRow(table, row);
+        else if (id === "insertRowBelow") insertTableRow(table, row + 1);
+        else if (id === "insertColumnLeft") insertTableColumn(table, col);
+        else if (id === "insertColumnRight") insertTableColumn(table, col + 1);
+        else if (id === "deleteRow") {
+          deleteTableRow(table, row);
+          row = Math.min(row, table.rows.length - 1);
+          // Row 0 is the markdown header row. When the old header is deleted
+          // the promoted row takes over that presentation instead of staying
+          // visually body-weight until the next markdown round-trip.
+          if (tp.row === 0) {
+            table.rows[0]?.forEach(cell => cell.spans.forEach(sp => {
+              if ((sp.style.weight ?? 400) < 700) sp.style.weight = 700;
+            }));
+          }
+        } else if (id === "deleteColumn") {
+          deleteTableColumn(table, col);
+          col = Math.min(col, (table.rows[0]?.length ?? 1) - 1);
+        }
+        if (id === "insertRowBelow") row++;
+        if (id === "insertColumnRight") col++;
+        const next = this.clampTablePos({ block: tp.block, row, col, offset: 0 });
+        if (next) this.activateTable(next);
+        this.inserted();
+        return;
+      }
+      case "alignColumn": {
+        const tp = m.tablePos;
+        const table = tp ? tableOf(this.doc.blocks[tp.block]) : null;
+        if (!tp || !table) return;
+        this.mutate("table-structure");
+        const cur = table.align[tp.col] ?? "left";
+        table.align[tp.col] = cur === "left" ? "center" : cur === "center" ? "right" : "left";
+        this.inserted();
+        return;
+      }
       case "export": this.openExportDialog(); return;
       case "delete": {
         if (this.selRange()) { this.deleteSelection(); return; }
         this.mutate("delete");
+        if (this.tableCaret?.block === target) this.clearTableEdit();
         if (this.doc.blocks.length <= 1) {
           // Last block — clear it rather than leaving an empty document.
           const b = this.doc.blocks[0];
-          if (b) { b.kind = "paragraph"; b.spans = []; delete b.lang; delete b.checked; delete b.num; }
+          if (b) { b.kind = "paragraph"; b.spans = []; delete b.lang; delete b.checked; delete b.num; delete b.table; }
           this.caret = { block: 0, offset: 0 };
         } else {
           this.doc.blocks.splice(target, 1);
@@ -1178,11 +1410,18 @@ export class EditorSurface implements ScreenUiCompositor {
         const clone: Block = {
           id: newBlockId(), kind: b.kind,
           spans: b.spans.map(s => ({ text: s.text, style: { ...s.style } })),
-          lang: b.lang, checked: b.checked, num: b.num,
         };
+        cloneBlockPayload(b, clone);
         this.doc.blocks.splice(target + 1, 0, clone);
         this.caret = { block: target + 1, offset: this.caret.block === target ? this.caret.offset : 0 };
         this.anchor = null;
+        if (m.tablePos?.block === target && clone.kind === "table") {
+          const pos = this.clampTablePos({
+            block: target + 1, row: m.tablePos.row, col: m.tablePos.col,
+            offset: m.tablePos.offset,
+          });
+          if (pos) this.activateTable(pos);
+        }
         this.inserted();
         return;
       }
@@ -1215,13 +1454,22 @@ export class EditorSurface implements ScreenUiCompositor {
     for (let i = a; i <= b; i++) {
       const blk = this.doc.blocks[i];
       if (!blk) continue;
+      if (blk.kind === "table" && kind !== "table" && blk.table) {
+        // Turning a table back into prose preserves its contents as readable
+        // pipe-separated rows rather than silently dropping the cells.
+        const text = blk.table.rows.map(row =>
+          row.map(cell => spansText(cell.spans)).join(" | ")).join("\n");
+        blk.spans = text ? [{ text, style: {} }] : [];
+      }
       blk.kind = kind;
+      if (kind !== "table") delete blk.table;
       if (kind === "todo") blk.checked = false;
       if (kind === "number") blk.num = 1;
       if (kind === "codeblock" && !blk.lang) blk.lang = "ts";
       if (kind === "divider") blk.spans = [];
       if (this.animationsOn) this.flashAnim = { block: blk.id, t0: this.time };
     }
+    if (this.tableCaret && this.tableCaret.block >= a && this.tableCaret.block <= b) this.clearTableEdit();
     this.anchor = null;
     const cb = this.blockOf(this.caret);
     if (cb) this.caret = { ...this.caret, offset: Math.min(this.caret.offset, blockText(cb).length) };
@@ -1247,13 +1495,611 @@ export class EditorSurface implements ScreenUiCompositor {
     return this.doc.blocks[clamp(pos.block, 0, Math.max(0, this.doc.blocks.length - 1))];
   }
 
+  // ── Table cell editing ───────────────────────────────────────────────────
+
+  private tableLayoutAt(block: number): TableLayout | null {
+    return this.layout?.tables.find(t => t.block === block) ?? null;
+  }
+
+  private tableCellAt(pos: TablePos): TableCell | null {
+    const table = tableOf(this.doc.blocks[pos.block]);
+    return table?.rows[pos.row]?.[pos.col] ?? null;
+  }
+
+  private tableShape(pos: TablePos): { rows: number; cols: number } | null {
+    const table = tableOf(this.doc.blocks[pos.block]);
+    if (!table) return null;
+    return { rows: table.rows.length, cols: table.rows[0]?.length ?? table.align.length };
+  }
+
+  private clampTablePos(pos: TablePos): TablePos | null {
+    const shape = this.tableShape(pos);
+    if (!shape) return null;
+    const row = clamp(pos.row, 0, shape.rows - 1);
+    const col = clamp(pos.col, 0, shape.cols - 1);
+    const cell = this.tableCellAt({ ...pos, row, col });
+    return { block: pos.block, row, col, offset: clamp(pos.offset, 0, cell ? cellLength(cell) : 0) };
+  }
+
+  private clearTableEdit(): void {
+    this.tableCaret = null;
+    this.tableAnchor = null;
+    this.tableDragging = false;
+    this.tableGoalX = null;
+  }
+
+  private activateTable(pos: TablePos, bias: LineBias = "prev", keepAnchor = false): void {
+    const cp = this.clampTablePos(pos);
+    if (!cp) return;
+    this.tableCaret = cp;
+    this.tableCaretBias = bias;
+    if (!keepAnchor) this.tableAnchor = null;
+    this.caret = { block: cp.block, offset: 0 };
+    this.anchor = null;
+    this.slash = null;
+    this.focused = true;
+    this.blinkT = 0;
+    this.goalX = null;
+  }
+
+  private activateTableEnd(block: number): boolean {
+    const table = tableOf(this.doc.blocks[block]);
+    if (!table) return false;
+    const row = table.rows.length - 1;
+    const col = (table.rows[row]?.length ?? table.align.length) - 1;
+    const cell = table.rows[row]?.[col];
+    this.activateTable({
+      block, row, col,
+      offset: cell ? cellLength(cell) : 0,
+    });
+    return true;
+  }
+
+  private deactivateTable(pos?: DocPos): void {
+    const block = this.tableCaret?.block;
+    this.clearTableEdit();
+    if (pos) this.caret = pos;
+    else if (block !== undefined) this.caret = { block, offset: 0 };
+    this.anchor = null;
+    this.hideToolbar();
+    this.blinkT = 0;
+  }
+
+  private enterTableBlock(block: number, dir: -1 | 1, goalX?: number): boolean {
+    const table = tableOf(this.doc.blocks[block]);
+    if (!table) return false;
+    const rows = table.rows.length;
+    const cols = table.rows[0]?.length ?? table.align.length;
+    const row = dir > 0 ? 0 : rows - 1;
+    let col = dir > 0 ? 0 : cols - 1;
+    // Vertical entry preserves the caret's horizontal goal by choosing the
+    // nearest column; horizontal entry deliberately starts at the edge cell.
+    if (goalX !== undefined) {
+      const grid = this.tableLayoutAt(block);
+      if (grid) {
+        let best = Infinity;
+        let x = 0;
+        for (let c = 0; c < cols; c++) {
+          const w = grid.colWidths[c] ?? 0;
+          const d = Math.abs(goalX - (x + w / 2));
+          if (d < best) { best = d; col = c; }
+          x += w;
+        }
+      }
+    }
+    const cell = table.rows[row]?.[col];
+    this.activateTable({
+      block, row, col,
+      offset: dir > 0 ? 0 : cell ? cellLength(cell) : 0,
+    }, dir > 0 ? "next" : "prev");
+    return true;
+  }
+
+  private sameTableCell(a: TablePos, b: TablePos): boolean {
+    return a.block === b.block && a.row === b.row && a.col === b.col;
+  }
+
+  /** Normalized in-cell selection. Selections intentionally do not span
+   *  cells yet — crossing a cell boundary collapses the anchor and moves the
+   *  caret, which keeps editing/copy semantics unambiguous. */
+  private tableSelRange(): [TablePos, TablePos] | null {
+    if (!this.tableCaret || !this.tableAnchor) return null;
+    if (!this.sameTableCell(this.tableCaret, this.tableAnchor)) return null;
+    if (this.tableCaret.offset === this.tableAnchor.offset) return null;
+    return this.tableAnchor.offset <= this.tableCaret.offset
+      ? [this.tableAnchor, this.tableCaret]
+      : [this.tableCaret, this.tableAnchor];
+  }
+
+  private extendTableSelection(extend: boolean): void {
+    this.pending = null;
+    if (extend) {
+      if (!this.tableAnchor && this.tableCaret) this.tableAnchor = { ...this.tableCaret };
+    } else {
+      this.tableAnchor = null;
+      this.hideToolbar();
+    }
+  }
+
+  private tableCellLayout(pos: TablePos): { table: TableLayout; cell: TableCellLayout } | null {
+    const table = this.tableLayoutAt(pos.block);
+    const cell = table?.cells.find(c => c.row === pos.row && c.col === pos.col);
+    return table && cell ? { table, cell } : null;
+  }
+
+  /** Normal carets parked on a table block are structural (after Escape or
+   *  a fresh page load), not cell carets. The table occupies one very tall
+   *  placeholder line, so the ordinary line-derived caret would paint as a
+   *  full-height stripe; show a normal text-height caret at the grid corner
+   *  instead. */
+  private structuralTableCaretRect(block: number): { x: number; y: number; h: number } {
+    const table = this.tableLayoutAt(block);
+    if (!table) return { x: 0, y: 0, h: 20 };
+    return { x: 0, y: table.y + TABLE_CELL_PAD_Y, h: 20 };
+  }
+
+  /** Caret geometry in document-column coordinates (same space the ordinary
+   *  layouter reports). Padding is included here so rendering/scroll logic
+   *  can treat table and prose carets uniformly. */
+  private tableCaretRect(pos: TablePos, bias: LineBias = "prev"): { x: number; y: number; h: number } {
+    const found = this.tableCellLayout(pos);
+    if (!found) return { x: 0, y: 0, h: 20 };
+    const r = this.layouter.caretRect(found.cell.layout, { block: 0, offset: pos.offset }, bias);
+    return {
+      x: found.cell.x + TABLE_CELL_PAD_X + r.x,
+      y: found.table.y + found.cell.y + TABLE_CELL_PAD_Y + r.y,
+      h: r.h,
+    };
+  }
+
+  private hitTableAtSurface(sx: number, sy: number): TableHit | null {
+    if (!this.layout) return null;
+    const dx = sx - this.rect.x - PAD_X;
+    const dy = this.docY(sy);
+    for (const table of this.layout.tables) {
+      if (dx < 0 || dx > table.width || dy < table.y || dy > table.y + table.height) continue;
+      for (const cell of table.cells) {
+        const cy0 = table.y + cell.y;
+        if (dx < cell.x || dx > cell.x + cell.w || dy < cy0 || dy > cy0 + cell.h) continue;
+        const lx = dx - cell.x - TABLE_CELL_PAD_X;
+        let contentH = 0;
+        cell.layout.lines.forEach(line => { contentH = Math.max(contentH, line.y + line.height); });
+        const ly = clamp(dy - cy0 - TABLE_CELL_PAD_Y, 0, Math.max(0, contentH - 0.01));
+        const hit = this.layouter.posAtWithBias(cell.layout, lx, ly);
+        const pos = this.clampTablePos({
+          block: table.block, row: cell.row, col: cell.col, offset: hit.pos.offset,
+        });
+        if (pos) return { table, cell, pos, bias: hit.bias };
+      }
+      // Inside the table frame but outside a reconstructed cell (should only
+      // happen for malformed content) — target the first cell.
+      const first = table.cells[0];
+      if (first) {
+        const pos = this.clampTablePos({ block: table.block, row: first.row, col: first.col, offset: 0 });
+        if (pos) return { table, cell: first, pos, bias: "prev" };
+      }
+    }
+    return null;
+  }
+
+  private insertTableRaw(text: string, styled = true): void {
+    if (!this.tableCaret || !text) return;
+    const cp = this.clampTablePos(this.tableCaret);
+    if (!cp) { this.clearTableEdit(); return; }
+    this.tableCaret = cp;
+    const cell = this.tableCellAt(cp);
+    if (!cell) return;
+    if (this.tableSelRange()) this.deleteTableSelection(false);
+    const start = cp.offset;
+    if (cell.spans.length === 0) {
+      cell.spans.push({
+        text,
+        style: { ...FALLBACK_STYLE, ...(cp.row === 0 ? { weight: 700 } : {}) },
+      });
+    } else {
+      let off = 0;
+      for (let i = 0; i < cell.spans.length; i++) {
+        const sp = cell.spans[i]!;
+        if (cp.offset <= off + sp.text.length || i === cell.spans.length - 1) {
+          const inner = clamp(cp.offset - off, 0, sp.text.length);
+          sp.text = sp.text.slice(0, inner) + text + sp.text.slice(inner);
+          break;
+        }
+        off += sp.text.length;
+      }
+    }
+    const ps = styled ? this.pendingStyle() : null;
+    if (ps) styleRange(cell, start, start + text.length, ps);
+    this.tableCaret = { ...cp, offset: start + text.length };
+  }
+
+  /** Cell-local equivalent of checkInlineMarkdown — `**x**` + space/punct
+   *  collapses markers into real styled spans inside the active cell. */
+  private checkTableInlineMarkdown(): void {
+    if (!this.tableCaret) return;
+    const cell = this.tableCellAt(this.tableCaret);
+    if (!cell) return;
+    const text = spansText(cell.spans);
+    const scan = text.slice(0, this.tableCaret.offset - 1);
+    const m = matchInlineShortcut(scan);
+    if (!m) return;
+    const markerLen = inlineMarkerLen(scan);
+    const innerStart = m.start + markerLen;
+    const innerEnd = m.end - markerLen;
+    if (innerStart >= innerEnd) return;
+    spliceSpans(cell, innerEnd, markerLen);
+    spliceSpans(cell, m.start, markerLen);
+    styleRange(cell, m.start, innerEnd - markerLen, m.style);
+    this.tableCaret = { ...this.tableCaret, offset: this.tableCaret.offset - markerLen * 2 };
+  }
+
+  private insertTableText(text: string): void {
+    if (!this.tableCaret || !text) return;
+    this.mutate("type");
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      if (ch === "\n") this.tableEnter(false);
+      else {
+        this.insertTableRaw(ch);
+        if (ch === " " || /^[.,;:!?)]$/.test(ch)) this.checkTableInlineMarkdown();
+      }
+    }
+    this.inserted();
+  }
+
+  /** Insert already styled inline spans at the table caret (rich paste). */
+  private insertTableSpans(spans: { text: string; patch?: Partial<TextStyle>; style?: SpanStyle }[]): void {
+    if (!this.tableCaret) return;
+    this.mutate("paste");
+    spans.forEach(src => {
+      const cell = this.tableCellAt(this.tableCaret!);
+      if (!cell || !src.text) return;
+      const start = this.tableCaret!.offset;
+      this.insertTableRaw(src.text, false);
+      const patch = src.style ?? src.patch;
+      if (patch) styleRange(cell, start, start + src.text.length, patch);
+    });
+    this.inserted();
+  }
+
+  private deleteTableSelection(mutate = true): boolean {
+    const sel = this.tableSelRange();
+    if (!sel) return false;
+    if (mutate) this.mutate("delete");
+    const [a, b] = sel;
+    const cell = this.tableCellAt(a);
+    if (!cell) return false;
+    spliceSpans(cell, a.offset, b.offset - a.offset);
+    this.tableCaret = { ...a };
+    this.tableAnchor = null;
+    return true;
+  }
+
+  private stepTableCell(pos: TablePos, dir: -1 | 1): TablePos | null {
+    const shape = this.tableShape(pos);
+    if (!shape) return null;
+    const index = pos.row * shape.cols + pos.col + dir;
+    if (index < 0 || index >= shape.rows * shape.cols) return null;
+    const row = Math.floor(index / shape.cols);
+    const col = index % shape.cols;
+    const probe = this.clampTablePos({ block: pos.block, row, col, offset: 0 });
+    if (!probe) return null;
+    const cell = this.tableCellAt(probe);
+    return { ...probe, offset: dir < 0 && cell ? cellLength(cell) : 0 };
+  }
+
+  private tableEnter(addRowAtEnd = true): void {
+    if (!this.tableCaret) return;
+    const pos = this.tableCaret;
+    const shape = this.tableShape(pos);
+    if (!shape) return;
+    let row = pos.row + 1;
+    if (row >= shape.rows) {
+      if (!addRowAtEnd) return;
+      this.mutate("table-row");
+      const table = tableOf(this.doc.blocks[pos.block]);
+      if (!table) return;
+      insertTableRow(table, table.rows.length);
+      row = table.rows.length - 1;
+    }
+    this.tableCaret = { block: pos.block, row, col: pos.col, offset: 0 };
+    this.tableAnchor = null;
+    this.tableCaretBias = "prev";
+    this.tableGoalX = null;
+  }
+
+  private moveTableCellStep(dir: -1 | 1, shift: boolean): void {
+    if (!this.tableCaret) return;
+    this.extendTableSelection(shift);
+    const next = this.stepTableCell(this.tableCaret, dir);
+    if (!next) {
+      // At the far end, Tab creates another row; plain arrows leave the
+      // table instead of trapping the caret inside structure.
+      this.deactivateTable();
+      return;
+    }
+    if (!this.sameTableCell(next, this.tableCaret)) this.tableAnchor = shift ? this.tableAnchor : null;
+    this.tableCaret = next;
+    this.tableCaretBias = dir < 0 ? "next" : "prev";
+    this.tableGoalX = null;
+    this.blinkT = 0;
+  }
+
+  private moveTableHorizontal(dir: -1 | 1, shift: boolean): void {
+    if (!this.tableCaret) return;
+    this.extendTableSelection(shift);
+    const pos = this.tableCaret;
+    const cell = this.tableCellAt(pos);
+    if (!cell) return;
+    const len = cellLength(cell);
+    let offset = pos.offset + dir;
+    if (offset >= 0 && offset <= len) {
+      const text = spansText(cell.spans);
+      if (offset > 0 && offset < len && isLowSurrogate(text.charCodeAt(offset)) && isHighSurrogate(text.charCodeAt(offset - 1))) {
+        offset += dir;
+      }
+      this.tableCaret = { ...pos, offset: clamp(offset, 0, len) };
+      this.tableCaretBias = dir < 0 ? "next" : "prev";
+    } else {
+      const next = this.stepTableCell(pos, dir);
+      if (!next) {
+        this.deactivateTable();
+        this.moveCaret(dir, false);
+        return;
+      }
+      // Cross-cell selections are deliberately unsupported for now.
+      this.tableAnchor = null;
+      this.tableCaret = next;
+      this.tableCaretBias = dir < 0 ? "next" : "prev";
+    }
+    this.tableGoalX = null;
+    this.blinkT = 0;
+  }
+
+  private moveTableVertical(dir: -1 | 1, shift: boolean): void {
+    if (!this.tableCaret || !this.layout) return;
+    this.extendTableSelection(shift);
+    const pos = this.tableCaret;
+    const found = this.tableCellLayout(pos);
+    if (!found) return;
+    const cr = this.tableCaretRect(pos, this.tableCaretBias);
+    const gx = this.tableGoalX ?? (cr.x - found.cell.x - TABLE_CELL_PAD_X);
+    const li = this.layouter.lineIndexOf(found.cell.layout, { block: 0, offset: pos.offset }, this.tableCaretBias);
+    const targetIndex = li + dir;
+    if (li >= 0 && targetIndex >= 0 && targetIndex < found.cell.layout.lines.length) {
+      const target = found.cell.layout.lines[targetIndex]!;
+      const off = this.layouter.offsetNearX(target, gx);
+      this.tableCaret = { ...pos, offset: off };
+      this.tableCaretBias = off === target.blockStart ? "next" : "prev";
+    } else {
+      const shape = this.tableShape(pos);
+      const row = pos.row + dir;
+      if (!shape || row < 0 || row >= shape.rows) {
+        if (dir > 0 && pos.block >= this.doc.blocks.length - 1) return;
+        this.goalX = found.cell.x + TABLE_CELL_PAD_X + gx;
+        this.deactivateTable();
+        if (dir > 0) this.moveLine(1, false);
+        else this.moveLine(-1, false);
+        return;
+      }
+      const nextCell = this.tableCellLayout({ ...pos, row });
+      if (!nextCell) return;
+      const lines = nextCell.cell.layout.lines;
+      const target = dir > 0 ? lines[0] : lines[lines.length - 1];
+      const off = target ? this.layouter.offsetNearX(target, gx) : 0;
+      this.tableAnchor = null; // no cross-cell selection yet
+      this.tableCaret = { block: pos.block, row, col: pos.col, offset: off };
+      this.tableCaretBias = target && off === target.blockStart ? "next" : "prev";
+    }
+    this.tableGoalX = gx;
+    this.blinkT = 0;
+  }
+
+  private moveTableHomeEnd(dir: -1 | 1, shift: boolean): void {
+    if (!this.tableCaret) return;
+    this.extendTableSelection(shift);
+    const found = this.tableCellLayout(this.tableCaret);
+    if (!found) return;
+    const li = this.layouter.lineIndexOf(found.cell.layout, { block: 0, offset: this.tableCaret.offset }, this.tableCaretBias);
+    const line = found.cell.layout.lines[Math.max(0, li)];
+    this.tableCaret = { ...this.tableCaret, offset: line ? (dir < 0 ? line.blockStart : line.blockEnd) : 0 };
+    this.tableCaretBias = dir < 0 ? "next" : "prev";
+    this.tableGoalX = null;
+    this.blinkT = 0;
+  }
+
+  private backspaceTable(): void {
+    if (!this.tableCaret) return;
+    if (this.deleteTableSelection()) { this.inserted(); return; }
+    const pos = this.tableCaret;
+    const cell = this.tableCellAt(pos);
+    if (!cell) return;
+    if (pos.offset > 0) {
+      this.mutate("delete");
+      const text = spansText(cell.spans);
+      const n = pos.offset >= 2 && isLowSurrogate(text.charCodeAt(pos.offset - 1)) && isHighSurrogate(text.charCodeAt(pos.offset - 2)) ? 2 : 1;
+      spliceSpans(cell, pos.offset - n, n);
+      this.tableCaret = { ...pos, offset: pos.offset - n };
+      this.inserted();
+      return;
+    }
+    // At a cell boundary Backspace is navigation, not structural deletion.
+    const prev = this.stepTableCell(pos, -1);
+    if (prev) {
+      this.tableCaret = prev;
+      this.tableAnchor = null;
+      this.tableCaretBias = "prev";
+      this.blinkT = 0;
+    } else {
+      this.deactivateTable();
+    }
+  }
+
+  private forwardDeleteTable(): void {
+    if (!this.tableCaret) return;
+    if (this.deleteTableSelection()) { this.inserted(); return; }
+    const pos = this.tableCaret;
+    const cell = this.tableCellAt(pos);
+    if (!cell) return;
+    const len = cellLength(cell);
+    if (pos.offset < len) {
+      this.mutate("delete");
+      const text = spansText(cell.spans);
+      const n = pos.offset + 1 < len && isHighSurrogate(text.charCodeAt(pos.offset)) && isLowSurrogate(text.charCodeAt(pos.offset + 1)) ? 2 : 1;
+      spliceSpans(cell, pos.offset, n);
+      this.inserted();
+      return;
+    }
+    const next = this.stepTableCell(pos, 1);
+    if (next) {
+      this.tableCaret = next;
+      this.tableAnchor = null;
+      this.tableCaretBias = "next";
+      this.blinkT = 0;
+    } else {
+      this.deactivateTable();
+    }
+  }
+
+  private selectTableCell(): void {
+    if (!this.tableCaret) return;
+    const cell = this.tableCellAt(this.tableCaret);
+    this.tableAnchor = { ...this.tableCaret, offset: 0 };
+    this.tableCaret = { ...this.tableCaret, offset: cell ? cellLength(cell) : 0 };
+  }
+
+  private selectTableWordAt(pos: TablePos): void {
+    const cell = this.tableCellAt(pos);
+    if (!cell) return;
+    const len = cellLength(cell);
+    if (len === 0) {
+      this.tableCaret = { ...pos, offset: 0 };
+      this.tableAnchor = null;
+      return;
+    }
+    const [lo, hi] = this.wordBounds(spansText(cell.spans), pos.offset);
+    this.tableAnchor = { ...pos, offset: lo };
+    this.tableCaret = { ...pos, offset: hi };
+  }
+
+  private sliceTableSelection(): Span[] {
+    const sel = this.tableSelRange();
+    if (!sel) return [];
+    const [a, b] = sel;
+    const cell = this.tableCellAt(a);
+    if (!cell) return [];
+    const tmp = { spans: cell.spans.map(sp => ({ text: sp.text, style: { ...sp.style } })) };
+    spliceSpans(tmp, b.offset, Infinity);
+    spliceSpans(tmp, 0, a.offset);
+    return tmp.spans;
+  }
+
+  /** Paste a rectangular matrix into the table, expanding it as needed.
+   *  Like spreadsheet paste, the covered target cells are replaced rather
+   *  than concatenated. */
+  private pasteTableMatrix(matrix: Span[][][]): void {
+    if (!this.tableCaret || matrix.length === 0) return;
+    const start = this.tableCaret;
+    const table = tableOf(this.doc.blocks[start.block]);
+    if (!table) return;
+    this.mutate("paste");
+    const width = Math.max(...matrix.map(row => row.length));
+    while (start.row + matrix.length > table.rows.length) insertTableRow(table, table.rows.length);
+    while (start.col + width > (table.rows[0]?.length ?? 0)) insertTableColumn(table, table.rows[0]?.length ?? 0);
+    let endRow = start.row;
+    let endCol = start.col;
+    matrix.forEach((cells, ri) => {
+      const r = start.row + ri;
+      cells.forEach((spans, ci) => {
+        const c = start.col + ci;
+        const cell = table.rows[r]?.[c];
+        if (!cell) return;
+        cell.spans = spans.map(sp => ({
+          text: sp.text,
+          style: r === 0 ? { weight: 700, ...sp.style } : { ...sp.style },
+        }));
+        endRow = r;
+        endCol = c;
+      });
+    });
+    const endCell = table.rows[endRow]?.[endCol];
+    this.tableCaret = {
+      block: start.block, row: endRow, col: endCol,
+      offset: endCell ? cellLength(endCell) : 0,
+    };
+    this.tableAnchor = null;
+    this.inserted();
+  }
+
+  private pasteTableClipboard(text: string, html: string | undefined, plain: boolean): void {
+    if (!plain) {
+      const md = html ? htmlToMarkdown(html) : text;
+      const items = md ? parseMarkdownBlocks(md) : [];
+      if (items.length === 1 && items[0]!.kind === "table" && items[0]!.table) {
+        const matrix = items[0]!.table.rows.map((row) => row.map((cell) => {
+          const spans: Span[] = cell.spans
+            .filter(sp => sp.text)
+            .map(sp => ({ text: sp.text, style: { ...sp.patch } }));
+          return spans;
+        }));
+        this.pasteTableMatrix(matrix);
+        return;
+      }
+    }
+    // Row/column-separated clipboard text pastes as a cell matrix even when
+    // the user asked for plain text — "plain" controls formatting, not shape.
+    if (text.includes("\t") || text.includes("\n")) {
+      const matrixText = text.endsWith("\n") ? text.slice(0, -1) : text;
+      const matrix = matrixText.split("\n").map(line => line.split("\t").map(cellText =>
+        cellText ? [{ text: cellText, style: {} as SpanStyle }] : []));
+      this.pasteTableMatrix(matrix);
+      return;
+    }
+    if (!plain) {
+      const inlineSource = html ? (htmlToMarkdown(html) ?? text) : text;
+      const parsed = parseInline(inlineSource);
+      this.insertTableSpans(parsed.map(sp => ({ text: sp.text, patch: sp.patch })));
+      return;
+    }
+    this.insertTableText(text);
+  }
+
+  private applyTableFormat(id: string): void {
+    const f = FORMAT[id];
+    if (!f || !this.tableCaret) return;
+    const sel = this.tableSelRange();
+    if (!sel) {
+      const cell = this.tableCellAt(this.tableCaret);
+      const st = cell
+        ? this.typingStyle(cell, this.tableCaret.offset) ??
+          (this.tableCaret.row === 0 ? { weight: 700 } as SpanStyle : null)
+        : null;
+      const inherited = st ? f.has(st) : false;
+      const next = !(this.pending?.[id] ?? inherited);
+      const p = { ...this.pending };
+      if (next === inherited) delete p[id]; else p[id] = next;
+      this.pending = Object.keys(p).length ? p : null;
+      this.tableAnchor = null;
+      this.blinkT = 0;
+      return;
+    }
+    this.mutate("format");
+    const [a, b] = sel;
+    const cell = this.tableCellAt(a);
+    if (!cell) return;
+    const patch = rangeHasStyle(cell, a.offset, b.offset, id) ? f.off : f.on;
+    styleRange(cell, a.offset, b.offset, patch);
+    this.inserted();
+  }
+
   private mutate(kind: string): void {
-    this.history.push(this.doc.blocks, this.caret, this.anchor, kind, this.titleText());
+    this.history.push(this.doc.blocks, this.caret, this.anchor, kind, this.titleText(), this.tableCaret, this.tableAnchor);
   }
 
   private inserted(): void {
     this.renumberLists();
     this.goalX = null;
+    this.tableGoalX = null;
     this.caretBias = "prev";
     this.dirty = true;
     this.blinkT = 0;
@@ -1556,6 +2402,10 @@ export class EditorSurface implements ScreenUiCompositor {
     // (U+0080–U+009F) — never printable, always a paste/encoding accident.
     // oxlint-disable-next-line no-control-regex — intentional: strips control chars
     const clean = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+    if (this.tableCaret) {
+      this.insertTableText(clean);
+      return;
+    }
     if (this.caret.block === TITLE_BLOCK) {
       // Titles are single-line — line breaks collapse to spaces.
       const flat = clean.replace(/\n+/g, " ");
@@ -1576,6 +2426,15 @@ export class EditorSurface implements ScreenUiCompositor {
       this.caret = { block: this.caret.block + 1, offset: 0 };
       if (ch === "\n") { this.inserted(); return; }
       // Fall through — `ch` is processed in the new paragraph.
+    }
+
+    // A structural table caret position is only a parking spot (Escape /
+    // block navigation). Typing there re-enters the first cell instead of
+    // treating the table as empty prose.
+    if (!this.tableCaret && db?.kind === "table") {
+      this.activateTable({ block: this.caret.block, row: 0, col: 0, offset: 0 });
+      this.insertTableText(ch);
+      return;
     }
 
     // Slash menu stays open while its filter query grows.
@@ -1707,6 +2566,23 @@ export class EditorSurface implements ScreenUiCompositor {
 
   private backspace(): void {
     if (this.anchor !== null) { this.deleteSelection(); return; }
+    if (!this.tableCaret && this.blockOf(this.caret)?.kind === "table") {
+      this.activateTableEnd(this.caret.block);
+      return;
+    }
+    const beforeTable = this.caret.offset === 0 && this.caret.block > 0 &&
+      this.doc.blocks[this.caret.block - 1]?.kind === "table";
+    if (beforeTable) {
+      const cur = this.doc.blocks[this.caret.block];
+      const tableBlock = this.caret.block - 1;
+      if (cur && blockText(cur).length === 0) {
+        this.mutate("delete");
+        this.doc.blocks.splice(this.caret.block, 1);
+      }
+      this.activateTableEnd(tableBlock);
+      if (cur && blockText(cur).length === 0) this.inserted();
+      return;
+    }
     this.mutate("delete");
     if (this.caret.offset > 0) {
       const b = this.blockOf(this.caret);
@@ -1717,14 +2593,17 @@ export class EditorSurface implements ScreenUiCompositor {
       this.caret = { ...this.caret, offset: this.caret.offset - n };
     } else if (this.caret.block > 0) {
       const prev = this.doc.blocks[this.caret.block - 1]!;
-      const prevLen = blockText(prev).length;
-      const cur = this.doc.blocks.splice(this.caret.block, 1)[0]!;
-      if (cur.kind !== "paragraph" && cur.spans.length > 0) {
-        // Keep structural blocks: convert to paragraph, then merge text.
-        cur.kind = "paragraph";
+      if (prev.kind !== "table") {
+        const prevLen = blockText(prev).length;
+        const cur = this.doc.blocks.splice(this.caret.block, 1)[0]!;
+        if (cur.kind !== "paragraph" && cur.spans.length > 0) {
+          // Keep structural blocks: convert to paragraph, then merge text.
+          cur.kind = "paragraph";
+          delete cur.table;
+        }
+        prev.spans.push(...cur.spans);
+        this.caret = { block: this.caret.block - 1, offset: prevLen };
       }
-      prev.spans.push(...cur.spans);
-      this.caret = { block: this.caret.block - 1, offset: prevLen };
     } else {
       const b = this.blockOf(this.caret);
       if (b?.kind === "divider") {
@@ -1733,6 +2612,8 @@ export class EditorSurface implements ScreenUiCompositor {
         this.doc.blocks.splice(this.caret.block, 1);
       } else if (b && b.kind !== "paragraph") {
         b.kind = "paragraph"; // backspace at start unstyles the block
+        b.spans = [];
+        delete b.table;
       } else {
         // Backspace at the body's start ascends into the title (the block
         // itself is untouched — Notion parity).
@@ -1781,6 +2662,17 @@ export class EditorSurface implements ScreenUiCompositor {
 
   private forwardDelete(): void {
     if (this.anchor !== null) { this.deleteSelection(); return; }
+    if (!this.tableCaret && this.blockOf(this.caret)?.kind === "table") {
+      this.activateTable({ block: this.caret.block, row: 0, col: 0, offset: 0 });
+      return;
+    }
+    const beforeTable = this.caret.block + 1 < this.doc.blocks.length &&
+      this.caret.offset === blockText(this.doc.blocks[this.caret.block]!).length &&
+      this.doc.blocks[this.caret.block + 1]?.kind === "table";
+    if (beforeTable) {
+      this.activateTable({ block: this.caret.block + 1, row: 0, col: 0, offset: 0 });
+      return;
+    }
     this.mutate("delete");
     const b = this.blockOf(this.caret);
     const len = b ? blockText(b).length : 0;
@@ -1814,6 +2706,15 @@ export class EditorSurface implements ScreenUiCompositor {
       } else {
         this.insertRaw("\n");
       }
+      this.inserted();
+      return;
+    }
+    // Enter on a structural table (only reachable after leaving cell edit
+    // mode) inserts a paragraph below rather than manufacturing an empty,
+    // payload-less table block.
+    if (b.kind === "table") {
+      this.doc.blocks.splice(this.caret.block + 1, 0, { id: newBlockId(), kind: "paragraph", spans: [] });
+      this.caret = { block: this.caret.block + 1, offset: 0 };
       this.inserted();
       return;
     }
@@ -1882,12 +2783,38 @@ export class EditorSurface implements ScreenUiCompositor {
   private applySlash(idx: number): void {
     if (!this.slash) return;
     const item = this.slash.items[clamp(idx, 0, this.slash.items.length - 1)]!;
+    const slashOffset = this.slash.slashOffset;
     const b = this.doc.blocks[this.slash.block];
     this.slash = null;
     if (!b) return;
     this.mutate("format");
-    stripBlockPrefix(b, this.caret.offset); // remove "/query"
+    spliceSpans(b, slashOffset, Math.max(0, this.caret.offset - slashOffset)); // remove "/query"
+    if (item.kind === "table") {
+      // Tables are structural, not a restyle of prose. An empty slash block is
+      // reused; otherwise the grid inserts below the text that preceded it.
+      if (blockText(b).length === 0) {
+        b.kind = "table";
+        b.spans = [];
+        delete b.lang;
+        delete b.checked;
+        delete b.num;
+        b.table = createTableData(3, 2);
+        this.caret = { block: this.caret.block, offset: 0 };
+        if (this.animationsOn) this.flashAnim = { block: b.id, t0: this.time };
+        this.activateTable({ block: this.caret.block, row: 0, col: 0, offset: 0 });
+      } else {
+        const table = createTableBlock(3, 2);
+        const at = this.caret.block + 1;
+        this.doc.blocks.splice(at, 0, table);
+        this.caret = { block: at, offset: 0 };
+        if (this.animationsOn) this.flashAnim = { block: table.id, t0: this.time };
+        this.activateTable({ block: at, row: 0, col: 0, offset: 0 });
+      }
+      this.inserted();
+      return;
+    }
     b.kind = item.kind;
+    delete b.table;
     if (item.kind === "todo") b.checked = false;
     if (item.kind === "number") b.num = 1;
     if (item.kind === "codeblock") b.lang = "ts";
@@ -1922,6 +2849,31 @@ export class EditorSurface implements ScreenUiCompositor {
       rect: { x, y, w, h: 32 },
       t0: prev?.t0 ?? this.time,
       forA: { ...a }, forB: { ...b },
+    };
+  }
+
+  private showTableToolbar(): void {
+    const sel = this.tableSelRange();
+    if (!sel || !this.tableCaret) { this.hideToolbar(); return; }
+    const [a, b] = sel;
+    const found = this.tableCellLayout(a);
+    if (!found) { this.hideToolbar(); return; }
+    const rects = this.layouter.selectionRects(found.cell.layout,
+      { block: 0, offset: a.offset }, { block: 0, offset: b.offset });
+    const top = rects.find(r => !r.eol);
+    if (!top) { this.hideToolbar(); return; }
+    const w = formatBarWidth(TOOLBAR_BTNS);
+    const docX = found.cell.x + TABLE_CELL_PAD_X + top.x;
+    const docY = found.table.y + found.cell.y + TABLE_CELL_PAD_Y + top.y;
+    const x = clamp(this.rect.x + PAD_X + docX, this.rect.x + 4, this.rect.x + this.rect.w - w - 4);
+    const y = Math.max(this.rect.y + 4, this.rect.y + PAD_TOP + TITLE_H - this.scrollY + docY - 38);
+    const prev = this.toolbar;
+    this.toolbar = {
+      rect: { x, y, w, h: 32 },
+      t0: prev?.t0 ?? this.time,
+      // Table positions are repositioned every frame; these regular-position
+      // sentinels only satisfy the shared toolbar state shape.
+      forA: { block: a.block, offset: 0 }, forB: { block: b.block, offset: 0 },
     };
   }
 
@@ -1960,7 +2912,7 @@ export class EditorSurface implements ScreenUiCompositor {
 
   /** The style freshly typed text would inherit at `offset` — mirrors the
    *  span pick in insertRaw (first span whose end reaches the caret). */
-  private typingStyle(b: Block, offset: number): SpanStyle | null {
+  private typingStyle(b: { spans: Span[] }, offset: number): SpanStyle | null {
     let off = 0;
     for (let i = 0; i < b.spans.length; i++) {
       const sp = b.spans[i]!;
@@ -1971,6 +2923,7 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private applyFormat(id: string): void {
+    if (this.tableCaret) { this.applyTableFormat(id); return; }
     const f = FORMAT[id];
     if (!f) return;
     const collapsed = this.anchor === null ||
@@ -2014,6 +2967,20 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private applyTone(kind: ToolbarTone, value: Rgba | undefined): void {
+    if (this.tableCaret) {
+      const sel = this.tableSelRange();
+      if (!sel) return;
+      const cell = this.tableCellAt(sel[0]);
+      if (!cell) return;
+      this.mutate("format");
+      const patch: Partial<TextStyle> = kind === "color" ? { color: value } : { highlight: value };
+      styleRange(cell, sel[0].offset, sel[1].offset, patch);
+      this.toolbarPop = null;
+      this.toolbarPopRect = null;
+      this.toolbarPopCells = [];
+      this.inserted();
+      return;
+    }
     const sel = this.selRange();
     if (!sel) return;
     this.mutate("format");
@@ -2033,6 +3000,27 @@ export class EditorSurface implements ScreenUiCompositor {
 
   private selectionTone(kind: ToolbarTone): { value: Rgba | undefined; mixed: boolean } {
     const none = { value: undefined as Rgba | undefined, mixed: false };
+    if (this.tableCaret) {
+      const sel = this.tableSelRange();
+      if (!sel) return none;
+      const cell = this.tableCellAt(sel[0]);
+      if (!cell) return none;
+      let value: Rgba | undefined;
+      let seen = false;
+      let mixed = false;
+      let pos = 0;
+      for (const sp of cell.spans) {
+        const s0 = pos;
+        const s1 = pos + sp.text.length;
+        if (s1 > sel[0].offset && s0 < sel[1].offset) {
+          const v = sp.style[kind];
+          if (!seen) { value = v; seen = true; }
+          else if (!rgbaSame(value, v)) mixed = true;
+        }
+        pos = s1;
+      }
+      return { value, mixed };
+    }
     const sel = this.selRange();
     if (!sel) return none;
     const [a, b] = sel;
@@ -2063,6 +3051,19 @@ export class EditorSurface implements ScreenUiCompositor {
   /** Ctrl+\ — strip every inline mark from the selection (Notion). With a
    *  collapsed caret it just disarms pending typing styles. */
   private clearFormat(): void {
+    if (this.tableCaret) {
+      const sel = this.tableSelRange();
+      if (!sel) { this.pending = null; return; }
+      const cell = this.tableCellAt(sel[0]);
+      if (!cell) return;
+      this.mutate("format");
+      styleRange(cell, sel[0].offset, sel[1].offset, {
+        weight: undefined, italic: false, underline: false, strikethrough: false,
+        code: false, color: undefined, highlight: undefined,
+      });
+      this.inserted();
+      return;
+    }
     if (this.anchor === null) { this.pending = null; return; }
     const patch: Partial<TextStyle> = {
       weight: undefined, italic: false, underline: false, strikethrough: false,
@@ -2477,12 +3478,25 @@ export class EditorSurface implements ScreenUiCompositor {
       const tmp = { spans: src.spans.map(sp => ({ text: sp.text, style: { ...sp.style } })) };
       spliceSpans(tmp, e, Infinity);
       spliceSpans(tmp, 0, s);
-      out.push({ id: newBlockId(), kind: src.kind, spans: tmp.spans, lang: src.lang, checked: src.checked, num: src.num });
+      const copy: Block = { id: newBlockId(), kind: src.kind, spans: tmp.spans };
+      cloneBlockPayload(src, copy);
+      out.push(copy);
     }
     return out;
   }
 
   private copy(cut: boolean): void {
+    if (this.tableCaret) {
+      const spans = this.sliceTableSelection();
+      if (spans.length === 0) return;
+      const text = serializeFragment(spans);
+      clipboardSet(text);
+      // Cell fragments are inline-only; don't let a stale whole-document
+      // internal clipboard resurrect unrelated structure on paste.
+      this.internalClip = null;
+      if (cut && this.deleteTableSelection()) this.inserted();
+      return;
+    }
     if (this.anchor === null || docCompare(this.anchor, this.caret) === 0) return;
     const a = docCompare(this.anchor, this.caret) <= 0 ? this.anchor : this.caret;
     const b = docCompare(this.anchor, this.caret) <= 0 ? this.caret : this.anchor;
@@ -2505,7 +3519,18 @@ export class EditorSurface implements ScreenUiCompositor {
     // oxlint-disable-next-line no-control-regex — intentional: strips control chars
     const text = clip.text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
     if (!text && !clip.html) return;
+    if (this.tableCaret) {
+      this.pending = null;
+      this.pasteTableClipboard(text, clip.html, plain);
+      return;
+    }
     this.pending = null;
+    const parkedTable = this.blockOf(this.caret)?.kind === "table";
+    if (parkedTable) {
+      this.activateTableEnd(this.caret.block);
+      this.pasteTableClipboard(text, clip.html, plain);
+      return;
+    }
     this.mutate("paste");
     if (this.anchor !== null) this.deleteSelection(false);
     const cur = this.blockOf(this.caret);
@@ -2523,6 +3548,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const ic = this.internalClip;
       if (ic && ic.blocks.length > 0 && ic.text === text) {
         this.caret = mergeBlocksAtCaret(this.doc.blocks, this.caret, ic.blocks);
+        if (this.doc.blocks[this.caret.block]?.kind === "table") this.activateTableEnd(this.caret.block);
         this.inserted();
         return;
       }
@@ -2542,6 +3568,7 @@ export class EditorSurface implements ScreenUiCompositor {
         };
         this.caret = mergeBlocksAtCaret(this.doc.blocks, this.caret,
           items.map(it => itemToBlock(it, base)));
+        if (this.doc.blocks[this.caret.block]?.kind === "table") this.activateTableEnd(this.caret.block);
         this.inserted();
         return;
       }
@@ -2574,11 +3601,19 @@ export class EditorSurface implements ScreenUiCompositor {
   // ── Undo/redo ─────────────────────────────────────────────────────────────
 
   private undo(): void {
-    const s = this.history.undo(this.doc.blocks, this.caret, this.anchor, this.titleText());
+    const s = this.history.undo(this.doc.blocks, this.caret, this.anchor, this.titleText(),
+      this.tableCaret, this.tableAnchor);
     if (!s) return;
     this.doc.blocks = s.blocks;
     this.caret = s.caret;
     this.anchor = s.anchor;
+    this.tableCaret = s.tableCaret ? { ...s.tableCaret } : null;
+    this.tableAnchor = s.tableAnchor ? { ...s.tableAnchor } : null;
+    if (this.tableCaret) {
+      const cp = this.clampTablePos(this.tableCaret);
+      if (cp) this.tableCaret = cp;
+      else this.clearTableEdit();
+    }
     if (s.title !== this.titleText()) this.commitTitle(s.title);
     this.slash = null;
     this.hideToolbar();
@@ -2587,14 +3622,185 @@ export class EditorSurface implements ScreenUiCompositor {
   }
 
   private redo(): void {
-    const s = this.history.redo(this.doc.blocks, this.caret, this.anchor, this.titleText());
+    const s = this.history.redo(this.doc.blocks, this.caret, this.anchor, this.titleText(),
+      this.tableCaret, this.tableAnchor);
     if (!s) return;
     this.doc.blocks = s.blocks;
     this.caret = s.caret;
     this.anchor = s.anchor;
+    this.tableCaret = s.tableCaret ? { ...s.tableCaret } : null;
+    this.tableAnchor = s.tableAnchor ? { ...s.tableAnchor } : null;
+    if (this.tableCaret) {
+      const cp = this.clampTablePos(this.tableCaret);
+      if (cp) this.tableCaret = cp;
+      else this.clearTableEdit();
+    }
     if (s.title !== this.titleText()) this.commitTitle(s.title);
     this.pending = null;
     this.inserted();
+  }
+
+  private moveTableWord(dir: -1 | 1, shift: boolean): void {
+    if (!this.tableCaret) return;
+    this.extendTableSelection(shift);
+    const cell = this.tableCellAt(this.tableCaret);
+    if (!cell) return;
+    const text = spansText(cell.spans);
+    const offset = dir < 0
+      ? wordStartOffset(text, this.tableCaret.offset)
+      : wordEndOffset(text, this.tableCaret.offset);
+    if (offset === this.tableCaret.offset) {
+      const next = this.stepTableCell(this.tableCaret, dir);
+      if (next) {
+        this.tableAnchor = null;
+        this.tableCaret = next;
+      } else {
+        this.deactivateTable();
+        this.moveWord(dir, shift);
+      }
+    } else {
+      this.tableCaret = { ...this.tableCaret, offset };
+    }
+    this.tableCaretBias = dir < 0 ? "next" : "prev";
+    this.tableGoalX = null;
+    this.blinkT = 0;
+  }
+
+  private backspaceTableWord(): void {
+    if (!this.tableCaret) return;
+    if (this.deleteTableSelection()) { this.inserted(); return; }
+    const cell = this.tableCellAt(this.tableCaret);
+    if (!cell) { this.backspaceTable(); return; }
+    const start = wordStartOffset(spansText(cell.spans), this.tableCaret.offset);
+    if (start === this.tableCaret.offset) { this.backspaceTable(); return; }
+    this.mutate("delete");
+    spliceSpans(cell, start, this.tableCaret.offset - start);
+    this.tableCaret = { ...this.tableCaret, offset: start };
+    this.inserted();
+  }
+
+  private deleteTableWordForward(): void {
+    if (!this.tableCaret) return;
+    if (this.deleteTableSelection()) { this.inserted(); return; }
+    const cell = this.tableCellAt(this.tableCaret);
+    if (!cell) { this.forwardDeleteTable(); return; }
+    const end = wordEndOffset(spansText(cell.spans), this.tableCaret.offset);
+    if (end === this.tableCaret.offset) { this.forwardDeleteTable(); return; }
+    this.mutate("delete");
+    spliceSpans(cell, this.tableCaret.offset, end - this.tableCaret.offset);
+    this.inserted();
+  }
+
+  private moveTableDocBoundary(dir: -1 | 1, shift: boolean): void {
+    if (!this.tableCaret) return;
+    this.extendTableSelection(shift);
+    const shape = this.tableShape(this.tableCaret);
+    if (!shape) return;
+    const row = dir < 0 ? 0 : shape.rows - 1;
+    const col = dir < 0 ? 0 : shape.cols - 1;
+    const probe = this.clampTablePos({ ...this.tableCaret, row, col, offset: 0 });
+    if (!probe) return;
+    const cell = this.tableCellAt(probe);
+    this.tableCaret = { ...probe, offset: dir < 0 ? 0 : cell ? cellLength(cell) : 0 };
+    if (!this.sameTableCell(this.tableCaret, this.tableAnchor ?? this.tableCaret)) this.tableAnchor = null;
+    this.tableCaretBias = dir < 0 ? "next" : "prev";
+    this.tableGoalX = null;
+    this.blinkT = 0;
+  }
+
+  private moveTableBlock(dir: -1 | 1): void {
+    if (!this.tableCaret) return;
+    const i = this.tableCaret.block;
+    const j = i + dir;
+    if (j < 0 || j >= this.doc.blocks.length) return;
+    this.mutate("move");
+    const [blk] = this.doc.blocks.splice(i, 1);
+    this.doc.blocks.splice(j, 0, blk!);
+    this.tableCaret = { ...this.tableCaret, block: j };
+    if (this.tableAnchor?.block === i) this.tableAnchor = { ...this.tableAnchor, block: j };
+    this.caret = { block: j, offset: 0 };
+    this.anchor = null;
+    this.inserted();
+  }
+
+  private tableTab(shift: boolean): void {
+    if (!this.tableCaret) return;
+    const pos = this.tableCaret;
+    const shape = this.tableShape(pos);
+    if (!shape) return;
+    const atEnd = !shift && pos.row === shape.rows - 1 && pos.col === shape.cols - 1;
+    if (atEnd) {
+      this.mutate("table-row");
+      const table = tableOf(this.doc.blocks[pos.block]);
+      if (table) insertTableRow(table, table.rows.length);
+      this.tableCaret = { block: pos.block, row: pos.row + 1, col: 0, offset: 0 };
+      this.tableAnchor = null;
+      this.inserted();
+      return;
+    }
+    this.moveTableCellStep(shift ? -1 : 1, false);
+    this.ctx.requestFrame();
+  }
+
+  /** Key handling while a table cell owns the edit session. Returns true for
+   *  every key it consumes; unhandled chords fall through to global/chrome. */
+  private handleTableKey(e: KeyboardEvent): boolean {
+    if (!this.tableCaret) return false;
+    const k = e.key;
+    if (e.ctrlKey || e.metaKey) {
+      if (k === "Backspace") { this.backspaceTableWord(); return true; }
+      if (k === "Delete") { this.deleteTableWordForward(); return true; }
+      if (k === "ArrowLeft") { this.moveTableWord(-1, e.shiftKey); return true; }
+      if (k === "ArrowRight") { this.moveTableWord(1, e.shiftKey); return true; }
+      if (k === "Home") { this.moveTableDocBoundary(-1, e.shiftKey); return true; }
+      if (k === "End") { this.moveTableDocBoundary(1, e.shiftKey); return true; }
+      if (e.shiftKey && k === "ArrowUp") { this.moveTableBlock(-1); return true; }
+      if (e.shiftKey && k === "ArrowDown") { this.moveTableBlock(1); return true; }
+      switch ((k ?? "").toLowerCase()) {
+        case "a": this.selectTableCell(); return true;
+        case "c": this.copy(false); return true;
+        case "x":
+          if (e.shiftKey) { this.applyFormat("strike"); return true; }
+          this.copy(true);
+          return true;
+        case "v": this.paste(e.shiftKey); return true;
+        case "z": if (e.shiftKey) this.redo(); else this.undo(); return true;
+        case "y": this.redo(); return true;
+        case "b": this.applyFormat("bold"); return true;
+        case "i": this.applyFormat("italic"); return true;
+        case "u": this.applyFormat("underline"); return true;
+        case "e": this.applyFormat("code"); return true;
+        case "s": if (e.shiftKey) { this.applyFormat("strike"); return true; } return false;
+        case "\\": this.clearFormat(); return true;
+        default: return false;
+      }
+    }
+    switch (k) {
+      case "Backspace": this.backspaceTable(); return true;
+      case "Delete": this.forwardDeleteTable(); return true;
+      case "Enter":
+        this.tableEnter(true);
+        this.inserted();
+        return true;
+      case "Escape": this.deactivateTable(); return true;
+      case "ArrowLeft":
+        if (e.altKey) this.moveTableWord(-1, e.shiftKey); else this.moveTableHorizontal(-1, e.shiftKey);
+        return true;
+      case "ArrowRight":
+        if (e.altKey) this.moveTableWord(1, e.shiftKey); else this.moveTableHorizontal(1, e.shiftKey);
+        return true;
+      case "ArrowUp": this.moveTableVertical(-1, e.shiftKey); return true;
+      case "ArrowDown": this.moveTableVertical(1, e.shiftKey); return true;
+      case "Home": this.moveTableHomeEnd(-1, e.shiftKey); return true;
+      case "End": this.moveTableHomeEnd(1, e.shiftKey); return true;
+      case "Tab": this.tableTab(e.shiftKey); return true;
+      default:
+        if (k && k.length === 1 && !this.textInputActive) {
+          this.insertTableText(k);
+          return true;
+        }
+        return false;
+    }
   }
 
   // ── Keys ──────────────────────────────────────────────────────────────────
@@ -2605,7 +3811,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const m = this.ctxMenu;
       if (k === "Escape") { this.ctxMenu = null; return true; }
       if (m.subOpen) {
-        const count = SLASH_ITEMS.length;
+        const count = TURN_INTO_ITEMS.length;
         if (k === "ArrowDown") { m.subIndex = (m.subIndex + 1) % count; return true; }
         if (k === "ArrowUp") { m.subIndex = (m.subIndex - 1 + count) % count; return true; }
         if (k === "ArrowLeft") { m.subOpen = false; return true; }
@@ -2638,6 +3844,7 @@ export class EditorSurface implements ScreenUiCompositor {
       return true;
     }
     if (this.caret.block === TITLE_BLOCK) return this.handleTitleKey(e);
+    if (this.tableCaret && this.handleTableKey(e)) return true;
     if (this.slash) {
       if (k === "Escape") { this.slash = null; return true; }
       if (k === "ArrowDown") { this.slash.index = (this.slash.index + 1) % this.slash.items.length; return true; }
@@ -2766,7 +3973,13 @@ export class EditorSurface implements ScreenUiCompositor {
     if (offset > 0 && offset < t.length && isLowSurrogate(t.charCodeAt(offset)) && isHighSurrogate(t.charCodeAt(offset - 1))) {
       offset += dir;
     }
-    this.caret = { block, offset: Math.max(0, offset) };
+    const landedBlock = clamp(block, 0, Math.max(0, this.doc.blocks.length - 1));
+    if (this.caret.block !== block && this.doc.blocks[landedBlock]?.kind === "table" &&
+      this.enterTableBlock(landedBlock, dir)) {
+      return;
+    }
+    const endBlock = this.doc.blocks[landedBlock];
+    this.caret = { block, offset: clamp(offset, 0, endBlock ? blockText(endBlock).length : 0) };
     this.caretBias = dir < 0 ? "next" : "prev";
     this.goalX = null;
     this.blinkT = 0;
@@ -2811,6 +4024,14 @@ export class EditorSurface implements ScreenUiCompositor {
     const cr = this.layouter.caretRect(this.layout, this.caret, this.caretBias);
     const gx = this.goalX ?? cr.x;
     const off = this.layouter.offsetNearX(target, gx);
+    if (this.doc.blocks[target.block]?.kind === "table" &&
+      this.enterTableBlock(target.block, dir, gx)) {
+      if (this.tableCaret) {
+        const cell = this.tableCellLayout(this.tableCaret)?.cell;
+        this.tableGoalX = cell ? gx - cell.x - TABLE_CELL_PAD_X : gx;
+      }
+      return;
+    }
     this.caret = { block: target.block, offset: off };
     this.caretBias = this.biasAtLineEdge(target, this.caret);
     this.goalX = gx;
@@ -2945,9 +4166,13 @@ export class EditorSurface implements ScreenUiCompositor {
 
     if (this.layout) {
       // The title caret is measured off the title run, not the doc layout.
-      const r = this.caret.block === TITLE_BLOCK
-        ? { x: this.titleXAt(this.caret.offset), y: this.caretY, h: this.caretH }
-        : this.layouter.caretRect(this.layout, this.caret, this.caretBias);
+      const r = this.tableCaret
+        ? this.tableCaretRect(this.tableCaret, this.tableCaretBias)
+        : this.caret.block === TITLE_BLOCK
+          ? { x: this.titleXAt(this.caret.offset), y: this.caretY, h: this.caretH }
+          : this.doc.blocks[this.caret.block]?.kind === "table"
+            ? this.structuralTableCaretRect(this.caret.block)
+            : this.layouter.caretRect(this.layout, this.caret, this.caretBias);
       this.caretX = r.x; this.caretY = r.y; this.caretH = r.h;
       const snap = this.caretShownX === 0 && this.caretShownY === 0;
       const k = Math.min(1, dt * CARET_LERP);
@@ -2960,7 +4185,9 @@ export class EditorSurface implements ScreenUiCompositor {
       if (snap) { this.caretShownX = this.caretX; this.caretShownY = this.caretY; }
       // Keep the caret in view — but only after it actually moves, so opening
       // a doc (caret placed at end) doesn't yank the scroll position.
-      const ck = `${this.caret.block}:${this.caret.offset}:${this.caretBias}`;
+      const ck = this.tableCaret
+        ? `t${this.tableCaret.block}:${this.tableCaret.row}:${this.tableCaret.col}:${this.tableCaret.offset}:${this.tableCaretBias}`
+        : `${this.caret.block}:${this.caret.offset}:${this.caretBias}`;
       if (ck !== this.lastCaretKey) {
         this.lastCaretKey = ck;
         // The title strip is fixed and always in view — no scroll adjust.
@@ -3117,6 +4344,11 @@ export class EditorSurface implements ScreenUiCompositor {
       }
     }
 
+    // Structured tables are outside the linear line stream (their structural
+    // placeholder line has no segments), so paint their grid + cell text in
+    // one dedicated pass.
+    this.renderTables(p, ox, oy, viewTop, viewBot, t);
+
     // Visible lines.
     for (const line of this.layout.lines) {
       const ly = oy + line.y;
@@ -3179,6 +4411,97 @@ export class EditorSurface implements ScreenUiCompositor {
       { start: bodyStart, end: bodyEnd, scissor: [this.rect.x, clipY, this.rect.w, this.rect.y + this.rect.h - clipY] },
       { start: bodyEnd, end: p.quadCount },
     ], this.dpr);
+  }
+
+  /** Draw structured tables: header surface, hairline grid, cell selection,
+   *  inline backgrounds, then the wrapped cell text. Cell layouts are in
+   *  content-local coordinates; table/cell frames are document coordinates. */
+  private renderTables(p: GpuTextPass, ox: number, oy: number,
+    viewTop: number, viewBot: number, t: EditorTheme): void {
+    if (!this.layout) return;
+    for (const table of this.layout.tables) {
+      const tx = ox;
+      const ty = oy + table.y;
+      if (ty + table.height < viewTop || ty > viewBot) continue;
+
+      // Header surface — deliberately quieter than a codeblock, but distinct
+      // enough to read as a header row rather than zebra striping.
+      const headerH = table.rowHeights[0] ?? 0;
+      if (headerH > 0) {
+        p.rect(tx, ty, table.width, headerH,
+          [t.codeBg[0], t.codeBg[1], t.codeBg[2], 0.72]);
+      }
+
+      // Inline code/highlight backgrounds inside cells.
+      for (const cell of table.cells) {
+        const cellTop = ty + cell.y;
+        if (cellTop + cell.h < viewTop || cellTop > viewBot) continue;
+        const cx = tx + cell.x + TABLE_CELL_PAD_X;
+        const cy = ty + cell.y + TABLE_CELL_PAD_Y;
+        for (const line of cell.layout.lines) {
+          const ly = cy + line.y;
+          for (const seg of line.segments) {
+            const segW = Math.abs((seg.run.clusterOffsets[seg.end] ?? 0) - (seg.run.clusterOffsets[seg.start] ?? 0));
+            if (segW <= 0) continue;
+            if (seg.style.code) {
+              p.roundedRect(cx + seg.x - 4, ly + line.height * 0.1, segW + 8, line.height * 0.8, 5, t.codeBg);
+            }
+            if (seg.style.highlight) {
+              p.rect(cx + seg.x, ly + line.height * 0.12, segW, line.height * 0.76, seg.style.highlight);
+            }
+          }
+        }
+      }
+
+      // Active in-cell selection. Selections never cross cells, so a single
+      // cell layout answers all geometry.
+      const sel = this.tableSelRange();
+      if (sel && sel[0].block === table.block) {
+        const cell = table.cells.find(c => c.row === sel[0].row && c.col === sel[0].col);
+        if (cell) {
+          const rects = this.layouter.selectionRects(cell.layout,
+            { block: 0, offset: sel[0].offset }, { block: 0, offset: sel[1].offset });
+          const cx = tx + cell.x + TABLE_CELL_PAD_X;
+          const cy = ty + cell.y + TABLE_CELL_PAD_Y;
+          rects.forEach(r => {
+            p.roundedRect(cx + r.x, cy + r.y, Math.max(2, r.w), r.h,
+              Math.min(4.5, r.h * 0.22), t.selection);
+          });
+        }
+      }
+
+      // Hairline grid. Full-height verticals first, horizontals second; the
+      // header separator gets a touch more presence through a double-pixel
+      // line rather than a heavier color.
+      p.rect(tx, ty, table.width, 1, t.divider);
+      p.rect(tx, ty + table.height - 1, table.width, 1, t.divider);
+      let x = 0;
+      for (let c = 0; c < table.colWidths.length; c++) {
+        p.rect(tx + x, ty, 1, table.height, t.divider);
+        x += table.colWidths[c]!;
+      }
+      p.rect(tx + x - 1, ty, 1, table.height, t.divider);
+      let y = 0;
+      for (let r = 0; r < table.rowHeights.length; r++) {
+        y += table.rowHeights[r]!;
+        const strong = r === 0 ? 2 : 1;
+        p.rect(tx, ty + y - (strong === 2 ? 1 : 0), table.width, strong, t.divider);
+      }
+
+      // Cell text.
+      for (const cell of table.cells) {
+        const cellTop = ty + cell.y;
+        if (cellTop + cell.h < viewTop || cellTop > viewBot) continue;
+        const block = this.doc.blocks[table.block]!;
+        const cx = tx + cell.x + TABLE_CELL_PAD_X;
+        const cy = ty + cell.y + TABLE_CELL_PAD_Y;
+        for (const line of cell.layout.lines) {
+          for (const seg of line.segments) {
+            this.drawSegmentText(p, seg, block, line, cx, cy);
+          }
+        }
+      }
+    }
   }
 
   /** Draw one laid segment's text slice plus its underline/strike marks. */
@@ -3289,7 +4612,9 @@ export class EditorSurface implements ScreenUiCompositor {
    *  keeps fresh pages from looking broken. */
   private drawPlaceholder(p: GpuTextPass, t: EditorTheme, ox: number, oy: number): void {
     const empty = this.doc.blocks.length === 0
-      || this.doc.blocks.every((b) => b.spans.every((sp) => !sp.text));
+      || this.doc.blocks.every((b) =>
+        b.kind !== "table" && b.kind !== "divider" && b.kind !== "diagram" &&
+        b.spans.every((sp) => !sp.text));
     if (!empty || !this.layout?.lines.length) return;
     const hint = "Type '/' for commands, or just start writing";
     const chunk = this.rasterChunk("inter:400:normal", 15, hint);
@@ -3395,6 +4720,12 @@ export class EditorSurface implements ScreenUiCompositor {
 
   /** Whether the whole current selection already carries format `id`. */
   private selectionHas(id: string): boolean {
+    if (this.tableCaret) {
+      const sel = this.tableSelRange();
+      if (!sel) return false;
+      const cell = this.tableCellAt(sel[0]);
+      return cell ? rangeHasStyle(cell, sel[0].offset, sel[1].offset, id) : false;
+    }
     if (this.anchor === null) return false;
     const a = docCompare(this.anchor, this.caret) <= 0 ? this.anchor : this.caret;
     const b = docCompare(this.anchor, this.caret) <= 0 ? this.caret : this.anchor;
@@ -3410,26 +4741,38 @@ export class EditorSurface implements ScreenUiCompositor {
   private renderToolbar(p: GpuTextPass, t: EditorTheme): void {
     this.toolbarPopRect = null;
     this.toolbarPopCells = [];
-    // Collapsed-with-anchor (shift-arrows/drag back to origin) still counts
-    // as no selection — drop a stale toolbar, don't just stop repositioning.
-    if (this.anchor === null || docCompare(this.anchor, this.caret) === 0) {
-      this.hideToolbar();
-      return;
+    if (this.tableCaret) {
+      // Table selections are cell-local, so the regular anchor/caret checks
+      // can't see them. Reposition every frame — cell layout can change as
+      // the selection itself edits widths or wraps text.
+      if (!this.tableSelRange()) {
+        this.hideToolbar();
+        return;
+      }
+      if (!this.ctxMenu) this.showTableToolbar();
+      if (!this.toolbar) { this.toolbarPop = null; return; }
+    } else {
+      // Collapsed-with-anchor (shift-arrows/drag back to origin) still counts
+      // as no selection — drop a stale toolbar, don't just stop repositioning.
+      if (this.anchor === null || docCompare(this.anchor, this.caret) === 0) {
+        this.hideToolbar();
+        return;
+      }
+      // Lazily appear whenever a non-collapsed selection exists — covers
+      // keyboard-made selections (shift+arrows/home/end) which never hit the
+      // pointer-up showToolbar path. Suppressed while the context menu is up —
+      // otherwise it re-pops on the same selection every frame.
+      if (!this.ctxMenu && !this.toolbar) this.showToolbar();
+      if (!this.toolbar) { this.toolbarPop = null; return; }
+      // Keep the rect glued to the selection while it keeps changing (e.g.
+      // holding shift+arrow grows the highlight under a keyboard user's hand).
+      const [sa, sb] = docCompare(this.anchor, this.caret) <= 0
+        ? [this.anchor, this.caret] : [this.caret, this.anchor];
+      if (docCompare(sa, this.toolbar.forA) !== 0 || docCompare(sb, this.toolbar.forB) !== 0) {
+        this.showToolbar();
+      }
+      if (!this.toolbar) { this.toolbarPop = null; return; }
     }
-    // Lazily appear whenever a non-collapsed selection exists — covers
-    // keyboard-made selections (shift+arrows/home/end) which never hit the
-    // pointer-up showToolbar path. Suppressed while the context menu is up —
-    // otherwise it re-pops on the same selection every frame.
-    if (!this.ctxMenu && !this.toolbar) this.showToolbar();
-    if (!this.toolbar) { this.toolbarPop = null; return; }
-    // Keep the rect glued to the selection while it keeps changing (e.g.
-    // holding shift+arrow grows the highlight under a keyboard user's hand).
-    const [sa, sb] = docCompare(this.anchor, this.caret) <= 0
-      ? [this.anchor, this.caret] : [this.caret, this.anchor];
-    if (docCompare(sa, this.toolbar.forA) !== 0 || docCompare(sb, this.toolbar.forB) !== 0) {
-      this.showToolbar();
-    }
-    if (!this.toolbar) { this.toolbarPop = null; return; }
     const r = this.toolbar.rect;
     const e = this.animationsOn ? easeOutCubic(clamp01((this.time - this.toolbar.t0) / POP_DUR)) : 1;
     const dy = (1 - e) * 4;
@@ -3570,7 +4913,7 @@ export class EditorSurface implements ScreenUiCompositor {
     // "Turn into" submenu — same block-type list as the slash menu.
     if (!m.subOpen) { m.subRect = null; return; }
     const parentIdx = m.rows.findIndex(r => !("sep" in r) && r.id === "turn");
-    const items = SLASH_ITEMS;
+    const items = TURN_INTO_ITEMS;
     const sw = SUB_W;
     const sh = items.length * rowH + MENU_PAD * 2;
     const sx = x + w + 2 + sw > this.rect.x + this.rect.w - 4 ? x - sw - 2 : x + w + 2;
@@ -3639,7 +4982,7 @@ const FORMAT: Record<string, FormatDef> = {
   code:      { has: (s) => !!s.code, on: { code: true }, off: { code: false } },
 };
 
-function rangeHasStyle(b: Block, start: number, end: number, id: string): boolean {
+function rangeHasStyle(b: { spans: Span[] }, start: number, end: number, id: string): boolean {
   const f = FORMAT[id];
   if (!f) return false;
   let pos = 0;

@@ -143,8 +143,9 @@
   `src/editor/clipmd.ts` (serializer + recursive inline parser + gated
   block parser + `mergeBlocksAtCaret`, shared by the internal-clip path and
   `scripts/import-stackedit.ts`). Covered: all block kinds (`> [!x]` =
-  callout, tables → codeblock), inline `**`/`__` `*`/`_` `***` `~~` `` ` ``,
-  `<u>` + basic HTML tags, `[t](u)` links, `![i](u)` images, autolinks,
+  callout, GFM pipe tables → structured `kind:"table"` blocks), inline
+  `**`/`__` `*`/`_` `***` `~~` `` ` ``, `<u>` + basic HTML tags, `[t](u)` links,
+  `![i](u)` images, autolinks,
   backslash escapes, `&entities;`. Interior slices of a single block export
   marks only (no block marker). `markdownToItems` is the paste gate —
   returns null when the parse equals verbatim prose. Tests:
@@ -286,6 +287,43 @@ feature is actually user-visible.
   to the text-column edge (left edge for RTL), and break-only rects carry
   `eol: true` — `showToolbar` ignores them so bare-newline selections don't
   raise the format toolbar.
+
+## Document tables
+
+- Tables are structured blocks (`kind:"table"`, nested `table.rows` cells of
+  styled spans), not pipe text in `spans`. `src/editor/table.ts` owns shape
+  invariants/cloning/row-column surgery; `clipmd.ts` owns GFM pipe-table
+  markdown import/export (including escaped pipes and significant edge
+  whitespace). Header row semantics are row 0; alignment comes from the
+  delimiter row. Keep payloads rectangular through `normalizeTable`.
+- The editor surface keeps a separate cell-local caret (`TablePos`) because
+  table cells do not participate in linear block offsets. Structural table
+  lines in `DocLayout` are placeholders for document flow; real wrapped cell
+  layouts live in `DocLayout.tables`. Any feature that walks text, hit-tests,
+  copies, exports, or sanitizes docs must explicitly handle nested table cell
+  spans — `blockText(block)` is empty for tables. Never merge prose spans
+  into a table block: a parked structural caret re-enters an edge cell for
+  typing/paste, and Backspace/Delete at table boundaries navigates rather
+  than deleting the grid.
+- `/table` inserts a 3-column table. Cell editing supports Tab/Shift+Tab
+  navigation (Tab at the end appends a row), Enter moves down/appends at the
+  end, arrows move within/across cells, in-cell selections/inline formatting,
+  markdown-style inline shortcuts, spreadsheet/markdown matrix paste, and a
+  table context menu for row/column insertion/deletion/alignment. Cross-cell
+  selection is intentionally not implemented yet. Undo snapshots carry the
+  cell caret through `History` — preserve that when adding new history entry
+  points.
+- Export pagination may slice a tall table at row boundaries. Export table
+  painting must clip/omit content outside the current `DocPageSlice` range;
+  drawing the whole grid on every page leaks rows into neighboring slices.
+- Pre-table-support saves stored pasted markdown tables as plain codeblocks
+  holding the pipe source. `migrateLegacyTableCodeblocks` (clipmd.ts) runs in
+  `sanitizeDoc` on load and rewrites any lang-less codeblock whose entire
+  text is exactly one pipe table into a real table block — strict whole-text
+  match via `parsePipeTableText` (rows wider than the header reject, since
+  GFM would drop cells). A language tag skips the block: fenced source with
+  a declared language is deliberate example code. The migration persists
+  lazily on the page's next save.
 
 ## Export pipeline
 

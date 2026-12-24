@@ -41,6 +41,8 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
           focused: surf.hasFocus,
           caret: surf.caret,
           anchor: surf.anchor,
+          tableCaret: surf.debugTableCaret(),
+          tableAnchor: surf.debugTableAnchor(),
           blocks: surf.document.blocks.length,
           doc: surf.document.blocks.map((b) => ({
             kind: b.kind,
@@ -48,6 +50,15 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
             checked: b.checked,
             text: b.spans.map((s) => s.text).join(""),
             spans: b.spans.map((s) => ({ t: s.text, w: s.style.weight, i: s.style.italic, u: s.style.underline, s: s.style.strikethrough, c: s.style.code, color: s.style.color, highlight: s.style.highlight })),
+            table: b.table ? {
+              align: b.table.align,
+              rows: b.table.rows.map(row => row.map(cell => cell.spans.map(sp => sp.text).join(""))),
+              spans: b.table.rows.map(row => row.map(cell => cell.spans.map(sp => ({
+                t: sp.text, w: sp.style.weight, i: sp.style.italic, u: sp.style.underline,
+                s: sp.style.strikethrough, c: sp.style.code,
+                color: sp.style.color, highlight: sp.style.highlight,
+              })))),
+            } : undefined,
           })),
           cache: surf.runCache.stats,
           segs: surf.layoutDebug().map(s => ({ line: s.line, x: Math.round(s.x), face: s.face, text: s.text })),

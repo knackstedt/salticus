@@ -15,7 +15,7 @@
 // ============================================================================
 
 import { createLogger } from "@downdraft/engine/util/logger";
-import { newBlockId, type Doc } from "../editor/model";
+import { blockText, newBlockId, tablePlainText, type Doc } from "../editor/model";
 import { newColumn, type BoardContent } from "../board/model";
 import { emptyWhiteboard, type WbContent } from "../wb/model";
 import type { Doc as DocType } from "../editor/model";
@@ -98,7 +98,7 @@ export function unregisterPluginDocTypes(pluginId: string): void {
 function docText(data: unknown): string {
   const doc = data as DocType | undefined;
   if (!doc?.blocks) return "";
-  return doc.blocks.map((b) => b.spans.map((s) => s.text).join("")).join("\n");
+  return doc.blocks.map((b) => b.kind === "table" ? tablePlainText(b.table) : blockText(b)).join("\n");
 }
 
 function boardText(data: unknown): string {
