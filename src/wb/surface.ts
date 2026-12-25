@@ -1588,9 +1588,12 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
   private handleKey(e: KeyboardEvent): boolean {
     const k = e.key;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl && (k === "=" || k === "+")) { this.zoomStepBy(0.05); return true; }
+    if (ctrl && k === "-") { this.zoomStepBy(-0.05); return true; }
     if (this.editing) return this.editKey(e);
 
-    if (k === " " && !e.ctrlKey && !e.metaKey) {
+    if (k === " " && !ctrl) {
       this.spaceHeld = true;
       return true;
     }
@@ -1610,7 +1613,6 @@ export class WhiteboardSurface implements ScreenUiCompositor {
       return false;
     }
 
-    const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl) {
       if (e.altKey && k.toLowerCase() === "c") { this.copyStyle(); return true; }
       if (e.altKey && k.toLowerCase() === "v") { this.pasteStyle(); return true; }
@@ -1629,8 +1631,6 @@ export class WhiteboardSurface implements ScreenUiCompositor {
         case "0": this.zoomReset(); return true;
         case "1": if (e.shiftKey) { this.zoomToFit(); return true; } break;
         case "2": if (e.shiftKey) { this.zoomToSelection(); return true; } break;
-        case "=": case "+": this.zoomStep(1.25); return true;
-        case "-": this.zoomStep(1 / 1.25); return true;
         case "'": this.wb.grid = !this.wbGrid; this.dirty(); return true;
       }
       return false;
@@ -3169,15 +3169,22 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     this.dirty();
   }
 
-  private zoomStep(k: number): void {
-    const z = this.wb.cam.zoom;
+  private zoomSetCentered(zoom: number): void {
     const cx = this.rect.x + this.rect.w / 2, cy = this.rect.y + this.rect.h / 2;
     const wx = this.s2wX(cx), wy = this.s2wY(cy);
-    const nz = Math.max(0.1, Math.min(10, z * k));
+    const nz = Math.max(0.1, Math.min(10, zoom));
     this.wb.cam.x = wx - (cx - this.rect.x) / nz;
     this.wb.cam.y = wy - (cy - this.rect.y) / nz;
     this.wb.cam.zoom = nz;
     this.dirty();
+  }
+
+  private zoomStep(k: number): void {
+    this.zoomSetCentered(this.wb.cam.zoom * k);
+  }
+
+  private zoomStepBy(delta: number): void {
+    this.zoomSetCentered(this.wb.cam.zoom + delta);
   }
 
   private zoomReset(): void {

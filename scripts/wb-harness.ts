@@ -334,7 +334,19 @@ await check("camera zoom, pan, hit projection, grid toggle", async () => {
     await key("=", { ctrlKey: true });
     let st = await wb();
     const z0 = (st.cam as { zoom: number }).zoom;
-    assert(z0 > 1.2, `ctrl+= zoom ${z0}`);
+    assert(Math.abs(z0 - 1.05) < 1e-6, `ctrl+= zoom ${z0}`);
+    await key("-", { ctrlKey: true });
+    st = await wb();
+    const z1 = (st.cam as { zoom: number }).zoom;
+    assert(Math.abs(z1 - 1) < 1e-6, `ctrl+- zoom reset ${z1}`);
+    await key("-", { ctrlKey: true });
+    st = await wb();
+    const z2 = (st.cam as { zoom: number }).zoom;
+    assert(Math.abs(z2 - 0.95) < 1e-6, `ctrl+- zoom ${z2}`);
+    await key("=", { ctrlKey: true });
+    st = await wb();
+    const z3 = (st.cam as { zoom: number }).zoom;
+    assert(Math.abs(z3 - 1) < 1e-6, `ctrl+= zoom reset ${z3}`);
 
     await key("h");
     await drag(800, 500, 860, 545, 3);
