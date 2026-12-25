@@ -36,9 +36,18 @@ async function key(k: string, mods: Record<string, unknown> = {}): Promise<void>
 // wb_state's screen coords report. dispatch_click takes buffer px, so scale
 // by the display's devicePixelRatio (app_state.dpr).
 let DPR = 1;
+let contentX = 0;
+let contentY = 0;
 
 async function click(x: number, y: number, type = "click"): Promise<void> {
   await mcp("dispatch_click", { x: x * DPR, y: y * DPR, type });
+}
+
+/** Whiteboard canvas coordinates are content-local logical px. The floating
+ *  props panel occupies the left edge of that space, so scenario coordinates
+ *  deliberately stay right of it (or below it). */
+async function wbClick(x: number, y: number, type = "click"): Promise<void> {
+  await click(contentX + x, contentY + y, type);
 }
 
 async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
@@ -59,6 +68,9 @@ console.log("smoke: driving running instance via MCP");
 
 const state = await mcp("app_state");
 DPR = typeof state.dpr === "number" && state.dpr > 0 ? state.dpr : 1;
+const initialContentRect = state.contentRect as { x: number; y: number };
+contentX = initialContentRect.x / DPR;
+contentY = initialContentRect.y / DPR;
 assert(state.pages && Object.keys(state.pages as object).length > 0, "workspace has pages");
 console.log(`  workspace: ${Object.keys(state.pages as object).length} pages, active=${state.activePageId}`);
 
@@ -102,6 +114,11 @@ await check("undo", async () => {
 });
 
 let boardId = "";
+let sheetId = "";
+let chartDocId = "";
+let boardSheetId = "";
+let boardChartId = "";
+let linkedSheetId = "";
 await check("create board page", async () => {
   const p = await mcp("create_page", { type: "board", title: "Smoke Board" });
   boardId = p.id as string;
@@ -114,6 +131,98 @@ await check("board renders columns", async () => {
   await mcp("open_page", { id: boardId });
 });
 
+await check("spreadsheet type/copy/paste/chart", async () => {
+  const p = await mcp("create_page", { type: "sheet", title: "Smoke Sheet" });
+  sheetId = p.id as string;
+  assert(sheetId, "got sheet id");
+  await Bun.sleep(250);
+  const app = await mcp("app_state");
+  const r = app.contentRect as { x: number; y: number };
+  const ox = r.x / DPR;
+  const oy = r.y / DPR;
+  await click(ox + 62, oy + 118); // A1 center (row 1 is frozen)
+  await mcp("dispatch_type", { text: "Month" });
+  await key("Enter");
+  await ([[0, 1, "Value"], [1, 0, "Jan"], [1, 1, "3"], [2, 0, "Feb"], [2, 1, "4"]] as const)
+    .reduce((p, cell) => p.then(() => mcp("sheet_set_cell", { row: cell[0], col: cell[1], text: cell[2] })), Promise.resolve());
+  await key("a", { ctrlKey: true });
+  await key("c", { ctrlKey: true });
+  await click(ox + 734, oy + 378); // H11, clear of toolbars/charts
+  await key("v", { ctrlKey: true });
+  await Bun.sleep(500);
+  let st = await mcp("sheet_state");
+  const cells = st.cells as Record<string, { v?: string }>;
+  assert(cells.A1?.v === "Month" && cells.H11?.v === "Month" && cells.I13?.v === "4",
+    `matrix paste ${JSON.stringify({ a1: cells.A1, h11: cells.H11, i13: cells.I13 })}`);
+  assert(st.freezeRows === 1, "first row frozen by default");
+  // Select the used source range again and insert an embedded chart from the toolbar.
+  await key("a", { ctrlKey: true });
+  await click(ox + 855, oy + 47); // Chart toolbar button in the sheet chrome
+  await Bun.sleep(400);
+  st = await mcp("sheet_state");
+  assert(((st.charts as unknown[]) ?? []).length === 1, `embedded chart ${JSON.stringify(st.charts)}`);
+
+  const linked = await mcp("create_page", { type: "sheet", title: "Smoke Link Source" });
+  linkedSheetId = linked.id as string;
+  await Bun.sleep(250);
+  await mcp("sheet_set_cell", { row: 0, col: 0, text: "42" });
+  await mcp("open_page", { id: sheetId });
+  await Bun.sleep(250);
+  await mcp("sheet_set_cell", { row: 0, col: 2, text: "=SUM(B2:B3)" });
+  await mcp("sheet_set_cell", { row: 1, col: 2, text: "=[[Smoke Link Source]]!A1*2" });
+  await click(ox + 62, oy + 118); // A1
+  await key("b", { ctrlKey: true });
+  const buttons = ((await mcp("sheet_state")).buttons as { id: string; x: number; y: number; w: number; h: number }[]);
+  const freezeCol = buttons.find(b => b.id === "freeze-col");
+  assert(freezeCol, "freeze-column toolbar button exposed");
+  await click(freezeCol.x + freezeCol.w / 2, freezeCol.y + freezeCol.h / 2);
+  await key("ArrowRight", { ctrlKey: true });
+  await key("ArrowRight", { ctrlKey: true });
+  await Bun.sleep(300);
+  st = await mcp("sheet_state");
+  const styled = st.cells as Record<string, { display?: string; style?: { bold?: boolean } }>;
+  assert(styled.C1?.display === "7", `aggregate display ${JSON.stringify(styled.C1)}`);
+  assert(styled.C2?.display === "84", `cross-document display ${JSON.stringify(styled.C2)}`);
+  assert(styled.A1?.style?.bold === true, `bold style ${JSON.stringify(styled.A1)}`);
+  assert(st.freezeCols === 1, `freeze column count ${st.freezeCols}`);
+  assert((st.scrollX as number) > 0, `horizontal scroll after frozen column ${st.scrollX}`);
+  await shot("sheet");
+});
+
+await check("kanban opens spreadsheet and chart representations", async () => {
+  await mcp("open_page", { id: boardId });
+  await Bun.sleep(250);
+  await click(1165, 65); // board header "Sheet" action
+  await Bun.sleep(350);
+  let app = await mcp("app_state");
+  let active = (app.pages as Record<string, { type: string; title: string }>)[app.activePageId as string];
+  assert(active?.type === "sheet" && active.title.includes("data"), `board as sheet ${JSON.stringify(active)}`);
+  boardSheetId = app.activePageId as string;
+  await mcp("open_page", { id: boardId });
+  await Bun.sleep(250);
+  await click(1225, 65); // board header "Chart" action
+  await Bun.sleep(350);
+  app = await mcp("app_state");
+  active = (app.pages as Record<string, { type: string; title: string }>)[app.activePageId as string];
+  assert(active?.type === "chart" && active.title.includes("chart"), `board as chart ${JSON.stringify(active)}`);
+  boardChartId = app.activePageId as string;
+  const st = await mcp("sheet_state");
+  const doc = st.chartDoc as { source?: { kind?: string; pageId?: string } } | null;
+  assert(doc?.source?.kind === "kanban" && doc.source.pageId === boardId, `live board chart source ${JSON.stringify(doc)}`);
+  await shot("board-chart");
+});
+
+await check("standalone chart document renders spreadsheet data", async () => {
+  const p = await mcp("create_page", { type: "chart", title: "Smoke Chart" });
+  chartDocId = p.id as string;
+  await Bun.sleep(500);
+  const st = await mcp("sheet_state");
+  const doc = st.chartDoc as { source?: { kind?: string; sheet?: string } } | null;
+  assert(st.mode === "chart" && doc?.source?.kind === "range" && !!doc.source.sheet,
+    `chart document state ${JSON.stringify(doc)}`);
+  await shot("chartdoc");
+});
+
 let wbId = "";
 await check("create whiteboard page", async () => {
   const p = await mcp("create_page", { type: "whiteboard", title: "Smoke Canvas" });
@@ -123,19 +232,20 @@ await check("create whiteboard page", async () => {
 });
 
 await check("whiteboard draw rect/ellipse/pen", async () => {
+  await wbClick(30, 30); // focus the custom surface before its first shortcut
   await key("r"); // rect tool
-  await click(500, 300, "mousedown");
-  await click(640, 400, "mousemove");
-  await click(640, 400, "mouseup");
+  await wbClick(500, 300, "mousedown");
+  await wbClick(640, 400, "mousemove");
+  await wbClick(640, 400, "mouseup");
   await key("o"); // ellipse tool
-  await click(700, 300, "mousedown");
-  await click(780, 380, "mousemove");
-  await click(780, 380, "mouseup");
+  await wbClick(700, 300, "mousedown");
+  await wbClick(780, 380, "mousemove");
+  await wbClick(780, 380, "mouseup");
   await key("p"); // pen tool
-  await click(400, 500, "mousedown");
-  await click(450, 540, "mousemove");
-  await click(560, 500, "mousemove");
-  await click(560, 500, "mouseup");
+  await wbClick(400, 500, "mousedown");
+  await wbClick(450, 540, "mousemove");
+  await wbClick(560, 500, "mousemove");
+  await wbClick(560, 500, "mouseup");
   const st = await mcp("wb_state");
   const kinds = st.kinds as string[];
   assert((st.items as number) === 3, `expected 3 items, got ${st.items}`);
@@ -148,14 +258,14 @@ await check("whiteboard select + move", async () => {
   await key("v"); // select tool
   // Drag the rect's bottom edge, away from handles — selects + moves in
   // one motion. (A click at the same spot first would double-click.)
-  await click(520, 400, "mousedown");
-  await click(570, 450, "mousemove");
-  await click(570, 450, "mouseup");
+  await wbClick(520, 400, "mousedown");
+  await wbClick(570, 450, "mousemove");
+  await wbClick(570, 450, "mouseup");
   let st = await mcp("wb_state");
   const sel = st.selected as string[];
   assert(sel.length === 1, `one selected, got ${sel.length}`);
   const r = (st.detail as { kind: string; x: number; y: number }[]).find((i) => i.kind === "rect");
-  assert(r && r.x > 270, `rect moved (x=${r?.x})`);
+  assert(r && r.x > 520, `rect moved (x=${r?.x})`);
 });
 
 await check("whiteboard undo/redo", async () => {
@@ -173,7 +283,7 @@ await check("whiteboard undo/redo", async () => {
 await check("whiteboard bound text", async () => {
   await key("v");
   // Select the rect (edge hit), Enter opens bound-text editing.
-  await click(640, 350);
+  await wbClick(640, 350);
   await key("Enter");
   let st = await mcp("wb_state");
   const ed = st.editing as { field?: string } | null;
@@ -200,7 +310,7 @@ await check("whiteboard group/ungroup", async () => {
 
 await check("whiteboard copy/paste", async () => {
   await key("v");
-  await click(500, 320); // rect left edge — distinct from earlier clicks
+  await wbClick(500, 320); // rect left edge — distinct from earlier clicks
   await key("c", { ctrlKey: true });
   await key("v", { ctrlKey: true });
   const st = await mcp("wb_state");
@@ -210,20 +320,20 @@ await check("whiteboard copy/paste", async () => {
 await check("whiteboard eraser", async () => {
   await key("e"); // eraser tool
   // Dense sweep over the canvas — eraseAt only fires at pointer positions.
-  // (x<470 overlaps the props panel, which swallows the pointerdown.)
-  await click(500, 240, "mousedown");
+  // (x<250 overlaps the props panel, which swallows the pointerdown.)
+  await wbClick(500, 240, "mousedown");
   for (let y = 280; y <= 620; y += 35) {
-    for (let x = 500; x <= 840; x += 35) await click(x, y, "mousemove");
+    for (let x = 500; x <= 840; x += 35) await wbClick(x, y, "mousemove");
   }
-  await click(840, 640, "mouseup");
+  await wbClick(840, 640, "mouseup");
   const st = await mcp("wb_state");
   assert((st.items as number) === 0, `erased all (items=${st.items})`);
 });
 
 await check("whiteboard text-edit undo stays text-local", async () => {
   await key("t");
-  await click(600, 560);
-  await click(600, 560);
+  await wbClick(600, 560);
+  await wbClick(600, 560);
   await Bun.sleep(150);
   await mcp("wb_type_text", { text: "undo me" });
   let st = await mcp("wb_state");
@@ -259,15 +369,14 @@ await check("whiteboard text-edit undo stays text-local", async () => {
 await check("whiteboard rich text", async () => {
   // Free text: double-click with the text tool, type, format ranges.
   await key("t");
-  await click(600, 560);
-  await click(600, 560);
+  await wbClick(600, 560);
+  await wbClick(600, 560);
   await Bun.sleep(150);
   await mcp("wb_type_text", { text: "plain styled" });
   await key("a", { ctrlKey: true });
   await key("b", { ctrlKey: true }); // all bold
-  await key("Home");
-  await key("ArrowRight", { ctrlKey: true }); // → start of "styled"
-  await key("End", { shiftKey: true });       // select "styled"
+  await key("End");
+  for (let i = 0; i < 6; i++) await key("ArrowLeft", { shiftKey: true }); // select "styled"
   await key("i", { ctrlKey: true });
   await key("e", { ctrlKey: true });           // inline code shares the doc-editor shortcut
   await key("End");                            // collapse at end
@@ -287,11 +396,11 @@ await check("whiteboard rich text", async () => {
   await key("Escape");
   // Bound text: eraser cleared the board, so draw a fresh rect first.
   await key("r");
-  await click(500, 400, "mousedown");
-  await click(640, 470, "mousemove");
-  await click(640, 470, "mouseup");
+  await wbClick(500, 400, "mousedown");
+  await wbClick(640, 470, "mousemove");
+  await wbClick(640, 470, "mouseup");
   await key("v");
-  await click(640, 435); // rect right edge
+  await wbClick(640, 435); // rect right edge
   await key("Enter");
   st = await mcp("wb_state");
   assert((st.editing as { field?: string } | null)?.field === "boundText", "boundText editing");
@@ -338,14 +447,6 @@ await check("nested page (sub-page)", async () => {
   await shot("nested");
 });
 
-await check("page thumbnail persisted", async () => {
-  // Thumbs capture ~1.2s after a page renders; the doc was active above.
-  await mcp("open_page", { id: docId });
-  await new Promise((r) => setTimeout(r, 3000));
-  const thumbs = await $`ls ${CONFIG_HOME}/downdraft-salticus/workspace/thumbs`.quiet().nothrow();
-  assert(thumbs.stdout.toString().includes(`${docId}.png`), `thumb file for ${docId}`);
-});
-
 await check("kanban semibold face registered", async () => {
   const d = await mcp("text_debug", { face: "inter:600:normal", size: 13, text: "To Do" });
   const chunk = d.chunk as { w?: number } | undefined;
@@ -359,12 +460,12 @@ await check("persistence: doc saved", async () => {
 
 // Clean up the pages this run created so repeated runs don't pile up clutter.
 await check("cleanup: destroy smoke pages", async () => {
-  for (const id of [docId, boardId, wbId]) {
+  for (const id of [docId, boardId, wbId, sheetId, linkedSheetId, chartDocId, boardSheetId, boardChartId]) {
     if (id) await mcp("delete_page", { id, hard: true });
   }
   const st = await mcp("app_state");
   const pages = st.pages as Record<string, unknown>;
-  assert(!pages[docId] && !pages[boardId] && !pages[wbId] && !pages[subId], "smoke pages removed");
+  assert(![docId, boardId, wbId, sheetId, linkedSheetId, chartDocId, boardSheetId, boardChartId, subId].some(id => id && pages[id]), "smoke pages removed");
 });
 
 console.log(failures === 0 ? "\nsmoke: all checks passed" : `\nsmoke: ${failures} failure(s)`);

@@ -12,6 +12,7 @@ import { registerBuiltinPlugins } from "./plugins/builtin/index";
 import { EditorSurface, darkTheme, lightTheme } from "./editor/surface";
 import { KanbanSurface } from "./board/surface";
 import { WhiteboardSurface } from "./wb/surface";
+import { SheetSurface } from "./sheet/surface";
 import { PaletteSurface } from "./ui/palette";
 import { RunCache } from "./text/run-cache";
 import { TextAtlas } from "./text/atlas";
@@ -29,6 +30,7 @@ const log = createLogger();
 export let editorSurface: EditorSurface | null = null;
 export let kanbanSurface: KanbanSurface | null = null;
 export let wbSurface: WhiteboardSurface | null = null;
+export let sheetSurface: SheetSurface | null = null;
 /** Browser-backed UI tier — null until the webui module registers, stays
  *  null when no backend (CEF/WPE) is staged. Whiteboard web embeds use it. */
 export let webUiCtx: WebUiContext | null = null;
@@ -132,10 +134,12 @@ export const gameModule: AppModule = {
         const surf = new EditorSurface(mctx, cache);
         const board = new KanbanSurface(mctx, cache);
         const wb = new WhiteboardSurface(mctx, cache, webUiCtx);
+        const sheet = new SheetSurface(mctx, cache);
         const palette = new PaletteSurface(mctx, cache);
         editorSurface = surf;
         kanbanSurface = board;
         wbSurface = wb;
+        sheetSurface = sheet;
         // Chrome panels (html-ui) can't reach the editor's input bus — they
         // drop its focus through this hook so the caret stops blinking.
         store.setState({ blurEditor: () => surf.blur() });
@@ -143,16 +147,18 @@ export const gameModule: AppModule = {
         surf.setRect(s0.contentRect, s0.dpr);
         board.setRect(s0.contentRect, s0.dpr);
         wb.setRect(s0.contentRect, s0.dpr);
+        sheet.setRect(s0.contentRect, s0.dpr);
         palette.setRect(s0.contentRect, s0.dpr);
         mctx.registerUiCompositor?.(surf);
         mctx.registerUiCompositor?.(board);
         mctx.registerUiCompositor?.(wb);
+        mctx.registerUiCompositor?.(sheet);
         mctx.registerUiCompositor?.(palette);
         // Wake bridge for the damageOnly gate: store changes + textinput +
         // async loads mark frames the engine can't see itself.
         governor = new FrameGovernor(mctx, renderer);
         mctx.onFrame("afterFrame", (dt) => {
-          surf.tick(dt); board.update(dt); wb.update(dt); palette.update(dt);
+          surf.tick(dt); board.update(dt); wb.update(dt); sheet.update(dt); palette.update(dt);
         });
         surf.setAnimationsEnabled(store.getState().editorAnimations);
         let lastTheme = store.getState().theme;
@@ -160,6 +166,7 @@ export const gameModule: AppModule = {
           surf.setRect(s.contentRect, s.dpr);
           board.setRect(s.contentRect, s.dpr);
           wb.setRect(s.contentRect, s.dpr);
+          sheet.setRect(s.contentRect, s.dpr);
           palette.setRect(s.contentRect, s.dpr);
           surf.setAnimationsEnabled(s.editorAnimations);
           if (s.theme !== lastTheme) {
@@ -173,8 +180,9 @@ export const gameModule: AppModule = {
           for (const def of defs) cache.registerFace(def);
           // Faces landing may postdate the idle sleep — repaint with them.
           governor?.wake();
-          pageCtl = installPageController({ editor: surf, kanban: board, whiteboard: wb });
+          pageCtl = installPageController({ editor: surf, kanban: board, whiteboard: wb, sheet });
           surf.enableTextInput();
+          sheet.enableTextInput();
         }).catch((e) => log.warn("game", `editor init failed: ${e}`));
         mctx.onDispose(() => {
           pageCtl?.();
@@ -188,12 +196,14 @@ export const gameModule: AppModule = {
           surf.dispose();
           board.dispose();
           wb.dispose();
+          sheet.dispose();
           palette.dispose();
           cache.dispose();
           atlas.destroy();
           if (editorSurface === surf) editorSurface = null;
           if (kanbanSurface === board) kanbanSurface = null;
           if (wbSurface === wb) wbSurface = null;
+          if (sheetSurface === sheet) sheetSurface = null;
         });
       },
     };

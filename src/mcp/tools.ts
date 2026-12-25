@@ -8,7 +8,7 @@ import type { AppContext } from "@downdraft/engine/app/main";
 import { jsonResult, type McpToolRegistration } from "@downdraft/engine/app/main/mcp-harness";
 import { store } from "../app/store";
 import { createPage, deletePage, destroyPage, openPage, renamePage } from "../app/actions";
-import { editorSurface, kanbanSurface, wbSurface } from "../game-module";
+import { editorSurface, kanbanSurface, sheetSurface, wbSurface } from "../game-module";
 import { FALLBACK_FACES } from "../text/fonts";
 
 export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
@@ -90,12 +90,12 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
     {
       def: {
         name: "create_page",
-        description: "Create a page. Params: title?, type? (doc|board|whiteboard), parentId?, open?",
+        description: "Create a page. Params: title?, type? (doc|board|whiteboard|sheet|chart), parentId?, open?",
         inputSchema: {
           type: "object",
           properties: {
             title: { type: "string" },
-            type: { type: "string", description: "doc|board|whiteboard or a plugin type (<plugin>:<type>)" },
+            type: { type: "string", description: "doc|board|whiteboard|sheet|chart or a plugin type (<plugin>:<type>)" },
             parentId: { type: "string" },
             open: { type: "boolean" },
           },
@@ -235,6 +235,44 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
         const surf = kanbanSurface;
         if (!surf) return jsonResult({ ok: false, error: "board not ready" });
         surf.insertEditTextPublic(String(p.text ?? ""));
+        return jsonResult({ ok: true });
+      },
+    },
+    {
+      def: {
+        name: "sheet_state",
+        description: "Dump spreadsheet/chart surface state: caret, selection, cells, charts, freeze panes, undo depth.",
+        inputSchema: { type: "object", properties: {} },
+      },
+      handler: () => {
+        const surf = sheetSurface;
+        if (!surf) return jsonResult({ ok: false, error: "sheet not ready" });
+        return jsonResult({ ok: true, ...surf.debugState() });
+      },
+    },
+    {
+      def: {
+        name: "sheet_type_text",
+        description: "Insert text into the active spreadsheet cell edit (automation bypass for OS text input).",
+        inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      },
+      handler: (p) => {
+        const surf = sheetSurface;
+        if (!surf) return jsonResult({ ok: false, error: "sheet not ready" });
+        surf.insertEditTextPublic(String(p.text ?? ""));
+        return jsonResult({ ok: true });
+      },
+    },
+    {
+      def: {
+        name: "sheet_set_cell",
+        description: "Set one spreadsheet cell in the active sheet (automation fixture hook). Params: row, col, text (zero-based row/col).",
+        inputSchema: { type: "object", properties: { row: { type: "number" }, col: { type: "number" }, text: { type: "string" } }, required: ["row", "col", "text"] },
+      },
+      handler: (p) => {
+        const surf = sheetSurface;
+        if (!surf) return jsonResult({ ok: false, error: "sheet not ready" });
+        surf.setCellPublic(Number(p.row) || 0, Number(p.col) || 0, String(p.text ?? ""));
         return jsonResult({ ok: true });
       },
     },

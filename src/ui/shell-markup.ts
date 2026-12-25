@@ -462,9 +462,9 @@ export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x:
   let h = 10;
   const add = (html: string, hh: number) => { items += html; h += hh; };
   if (kind === "subpage") {
-    add(mi("ctx-new-sub", "Document", { icon: "doc", type: "doc" }), CTX_ROW);
-    add(mi("ctx-new-sub", "Board", { icon: "board", type: "board" }), CTX_ROW);
-    add(mi("ctx-new-sub", "Canvas", { icon: "canvas", type: "whiteboard" }), CTX_ROW);
+    creatableDocTypes().forEach((t) => {
+      add(mi("ctx-new-sub", t.displayName, { icon: t.icon, type: t.type }), CTX_ROW);
+    });
   } else if (kind === "trash") {
     add(mi("ctx-restore", "Restore", { icon: "undo" }), CTX_ROW);
     add(sep, CTX_SEP);
@@ -480,9 +480,9 @@ export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x:
     add(mi("ctx-rename", "Rename", { icon: "edit" }), CTX_ROW);
     add(mi("ctx-fav", p.favorite ? "Remove from favorites" : "Add to favorites", { icon: "star" }), CTX_ROW);
     add(mi("ctx-copy-link", "Copy link", { icon: "link" }), CTX_ROW);
-    add(mi("ctx-new-sub", "New document sub-page", { icon: "doc", type: "doc" }), CTX_ROW);
-    add(mi("ctx-new-sub", "New board sub-page", { icon: "board", type: "board" }), CTX_ROW);
-    add(mi("ctx-new-sub", "New canvas sub-page", { icon: "canvas", type: "whiteboard" }), CTX_ROW);
+    creatableDocTypes().forEach((t) => {
+      add(mi("ctx-new-sub", `New ${t.displayName} sub-page`, { icon: t.icon, type: t.type }), CTX_ROW);
+    });
     add(mi("ctx-dup", "Duplicate", { icon: "doc" }), CTX_ROW);
     add(sep, CTX_SEP);
     add(mi("ctx-trash", "Move to trash", { icon: "trash", danger: true }), CTX_ROW);
@@ -496,5 +496,6 @@ export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x:
 }
 
 function typeIconName(p: PageMeta): string {
-  return p.type === "doc" ? "doc" : p.type === "board" ? "board" : "canvas";
+  return getDocType(p.type)?.icon
+    ?? (p.type === "doc" ? "doc" : p.type === "board" ? "board" : p.type === "whiteboard" ? "canvas" : "puzzle");
 }

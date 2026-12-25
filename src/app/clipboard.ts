@@ -37,7 +37,7 @@ function wlBridge(): boolean {
 
 function wlPaste(type: string): string {
   try {
-    const r = Bun.spawnSync(["wl-paste", "-n", "-t", type], { stderr: "ignore" });
+    const r = Bun.spawnSync(["timeout", "0.35s", "wl-paste", "-n", "-t", type], { stderr: "ignore" });
     return r.exitCode === 0 ? r.stdout.toString() : "";
   } catch {
     return "";
@@ -51,10 +51,29 @@ function x11Paste(type: string): string {
   }
   if (!x11Ok) return "";
   try {
-    const r = Bun.spawnSync(["xclip", "-selection", "clipboard", "-o", "-t", type], { stderr: "ignore" });
+    const r = Bun.spawnSync(["timeout", "0.35s", "xclip", "-selection", "clipboard", "-o", "-t", type], { stderr: "ignore" });
     return r.exitCode === 0 ? r.stdout.toString() : "";
   } catch {
     return "";
+  }
+}
+
+
+/** wl-copy is a clipboard provider daemon: it intentionally keeps running
+ *  after receiving its data. Never spawnSync it on the UI thread — doing so
+ *  blocks input/MCP until some other clipboard owner replaces it. Fire it
+ *  asynchronously and detach; the provider process is the point. */
+function wlCopyAsync(args: string[], input: Uint8Array): boolean {
+  try {
+    const proc = Bun.spawn(["wl-copy", ...args], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+    const stdin = proc.stdin as { write(data: Uint8Array): unknown; end(): unknown } | undefined;
+    stdin?.write(input);
+    stdin?.end();
+    (proc as { unref?: () => void }).unref?.();
+    void proc.exited.catch(() => undefined);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -66,9 +85,7 @@ export function clipboardSet(text: string): void {
   lastSet = text;
   try { nw()?.setClipboardText?.(text); } catch (e) { log.warn("clipboard", `set failed: ${e}`); }
   if (!wlBridge()) return;
-  try {
-    Bun.spawnSync(["wl-copy"], { stdin: new TextEncoder().encode(text), stderr: "ignore" });
-  } catch { /* wl-clipboard is optional */ }
+  wlCopyAsync([], new TextEncoder().encode(text));
 }
 
 
@@ -79,23 +96,13 @@ export function clipboardSetImage(width: number, height: number, rgba: Uint8Arra
   if (width <= 0 || height <= 0 || rgba.length !== width * height * 4) return false;
   let ok = false;
   if (wlBridge() && process.env.WAYLAND_DISPLAY) {
-    try {
-      // Wayland clipboard MIME data is PNG-encoded; the native arboard API
-      // performs the same conversion internally for X11.
-      const r = Bun.spawnSync(["wl-copy", "-t", "image/png"], {
-        stdin: encodePNG(width, height, rgba), stderr: "ignore",
-      });
-      ok = r.exitCode === 0;
-    } catch { /* optional bridge */ }
+    // Wayland clipboard MIME data is PNG-encoded; the native arboard API
+    // performs the same conversion internally for X11.
+    ok = wlCopyAsync(["-t", "image/png"], encodePNG(width, height, rgba)) || ok;
   }
   try { ok = nw()?.setClipboardImage?.(width, height, rgba) === true || ok; } catch { /* optional */ }
   if (!ok && wlBridge()) {
-    try {
-      const r = Bun.spawnSync(["wl-copy", "-t", "image/png"], {
-        stdin: encodePNG(width, height, rgba), stderr: "ignore",
-      });
-      ok = r.exitCode === 0;
-    } catch { /* optional bridge */ }
+    ok = wlCopyAsync(["-t", "image/png"], encodePNG(width, height, rgba));
   }
   return ok;
 }
@@ -106,13 +113,8 @@ export function clipboardSetFile(path: string): boolean {
   let ok = false;
   try { ok = nw()?.setClipboardFile?.(path) === true; } catch { /* optional */ }
   if (!ok && wlBridge()) {
-    try {
-      const uri = `${pathToFileURL(path).href}\r\n`;
-      const r = Bun.spawnSync(["wl-copy", "-t", "text/uri-list"], {
-        stdin: new TextEncoder().encode(uri), stderr: "ignore",
-      });
-      ok = r.exitCode === 0;
-    } catch { /* optional bridge */ }
+    const uri = `${pathToFileURL(path).href}\r\n`;
+    ok = wlCopyAsync(["-t", "text/uri-list"], new TextEncoder().encode(uri));
   }
   return ok;
 }

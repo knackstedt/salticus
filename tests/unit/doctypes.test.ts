@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { normalizeContent } from "../../src/app/workspace";
+import { store, type PageMeta } from "../../src/app/store";
+import { ctxMenuMarkup } from "../../src/ui/shell-markup";
 import {
   installBuiltinDocTypes, registerDocType, getDocType, listDocTypes,
   extractTextForType, emptyContentForType, unregisterPluginDocTypes,
@@ -35,7 +37,26 @@ describe("document type registry", () => {
     expect(getDocType("doc")).toBeTruthy();
     expect(getDocType("board")).toBeTruthy();
     expect(getDocType("whiteboard")).toBeTruthy();
-    expect(listDocTypes().length).toBeGreaterThanOrEqual(3);
+    expect(getDocType("sheet")).toBeTruthy();
+    expect(getDocType("chart")).toBeTruthy();
+    expect(listDocTypes().length).toBeGreaterThanOrEqual(5);
+  });
+
+  test("sub-page creation menus offer spreadsheet and chart types", () => {
+    const page: PageMeta = {
+      id: "p", title: "Parent", type: "doc", parentId: null, children: [],
+      icon: null, favorite: false, deleted: false, expanded: true,
+      createdAt: 0, updatedAt: 0,
+    };
+    const state = { ...store.getState(), pages: { p: page }, windowW: 1280, windowH: 720, dpr: 1 };
+    const subpage = ctxMenuMarkup(state, "p", "subpage", 20, 20);
+    expect(subpage).toContain('data-type="sheet"');
+    expect(subpage).toContain('data-type="chart"');
+    expect(subpage).toContain("Spreadsheet");
+    expect(subpage).toContain("Chart");
+    const pageMenu = ctxMenuMarkup(state, "p", "page", 20, 20);
+    expect(pageMenu).toContain("New Spreadsheet sub-page");
+    expect(pageMenu).toContain("New Chart sub-page");
   });
 
   test("extractText for doc pulls span text", () => {

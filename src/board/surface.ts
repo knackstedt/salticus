@@ -16,6 +16,7 @@ import { store } from "../app/store";
 import { IS_ANDROID, textInputWindow } from "../app/ime";
 import { hex } from "../text/color";
 import { newCard, newColumn, type BoardContent, type BoardCard, type BoardColumn } from "./model";
+import { openBoardAsChart, openBoardAsSpreadsheet } from "../sheet/integrations";
 
 const COL_W = 272;
 const COL_GAP = 14;
@@ -61,6 +62,7 @@ interface EditState {
 }
 
 interface CardGeom { card: BoardCard; x: number; y: number; w: number; h: number }
+interface BoardButton { id: "sheet" | "chart"; label: string; x: number; y: number; w: number; h: number }
 
 export class KanbanSurface implements ScreenUiCompositor {
   order = -10;
@@ -81,6 +83,7 @@ export class KanbanSurface implements ScreenUiCompositor {
   private time = 0;
   private lastTickMs = 0;
   private hoverCard: string | null = null;
+  private buttons: BoardButton[] = [];
   /** Wrapped desc lines per card — shaping lookups are expensive, so cache
    *  by card text (column width is constant). Bounded; oldest evicts. */
   private descCache = new Map<string, string[]>();
@@ -284,6 +287,22 @@ export class KanbanSurface implements ScreenUiCompositor {
       y >= this.rect.y + COL_TOP && y <= this.rect.y + COL_TOP + 40;
   }
 
+  private hitButton(x: number, y: number): BoardButton | null {
+    for (let i = 0; i < this.buttons.length; i++) {
+      const b = this.buttons[i]!;
+      if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b;
+    }
+    return null;
+  }
+
+  private openIntegration(kind: "sheet" | "chart"): void {
+    const s = store.getState();
+    const page = s.activePageId ? s.pages[s.activePageId] : null;
+    const title = (page?.title || "Board").trim();
+    if (kind === "sheet") openBoardAsSpreadsheet(this.board, title);
+    else openBoardAsChart(this.board, title, page?.id ?? null);
+  }
+
   // ----- input --------------------------------------------------------------
 
   private installInput(): void {
@@ -297,6 +316,12 @@ export class KanbanSurface implements ScreenUiCompositor {
       if (!inRect(e.clientX, e.clientY)) return;
       ctrl.stopPropagation();
       const x = e.clientX, y = e.clientY;
+      const integrationButton = this.hitButton(x, y);
+      if (integrationButton) {
+        this.commitEdit();
+        this.openIntegration(integrationButton.id);
+        return;
+      }
       if (this.editing && this.hitEditingCard(x, y)) this.syncAndroidTextInput(true);
       else if (this.editing) this.commitEdit();
 
@@ -572,6 +597,17 @@ export class KanbanSurface implements ScreenUiCompositor {
     const sub = `${this.board.columns.length} lists · ${this.board.columns.reduce((n, c) => n + c.cards.length, 0)} cards`;
     this.text(this.rect.x + COL_X + this.measure("inter:600:normal", 20, title) + 14,
       this.rect.y + 10, "inter:400:normal", 12, sub, hex(t.textFaint));
+    this.buttons = [];
+    let bx = this.rect.x + this.rect.w - 12;
+    const by = this.rect.y + 8;
+    ([["chart", "Chart"], ["sheet", "Sheet"]] as const).forEach(([id, label]) => {
+      const w = this.measure("inter:500:normal", 11, label) + 22;
+      bx -= w;
+      this.buttons.unshift({ id, label, x: bx, y: by, w, h: 22 });
+      p.roundedRect(bx, by, w, 22, 6, hex(t.bgPanel));
+      this.text(bx + 11, by + 5, "inter:500:normal", 11, label, hex(t.textDim));
+      bx -= 7;
+    });
     ranges[0]!.end = p.quadCount;
 
     for (let i = 0; i < this.board.columns.length; i++) {

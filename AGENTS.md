@@ -352,6 +352,54 @@ feature is actually user-visible.
   a declared language is deliberate example code. The migration persists
   lazily on the page's next save.
 
+## Spreadsheets + native charts
+
+- Built-in page types: `sheet` (surfaceKind `sheet`) and `chart`
+  (surfaceKind `chart`) share the singleton `src/sheet/surface.ts` compositor
+  because chart documents are intentionally lightweight configured chart
+  views. Page routing/persistence lives in `src/app/page-controller.ts`;
+  content envelopes are the normal v2 `{type,data}` files.
+- Spreadsheet model/pure logic is in `src/sheet/model.ts` and formulas in
+  `src/sheet/formula.ts`. Keep those modules UI-free and unit-testable.
+  Structural row/column mutation must adjust local formula references;
+  internal matrix copy/paste translates relative references through
+  `translateFormulaRefs`. Cross-document formulas use
+  `[[Page Title]]!A1` (optionally `[[Page Title]]!Sheet2!A1`) and resolve
+  through `src/sheet/links.ts`; Ctrl/Cmd-click a cell whose whole value is
+  `[[Page Title]]` to open it.
+- Multi-cell clipboard interop uses quoted TSV (`parseTsvMatrix` /
+  `matrixToTsv`). Internal copy carries styles and a source origin; external
+  copy writes displayed values. All clipboard access must continue through
+  `src/app/clipboard.ts` — `wl-copy` must be spawned asynchronously because
+  it is a clipboard-provider daemon and synchronous spawns freeze input.
+- Sheet UX supports freeze rows/columns, resizing, fill-drag numeric series,
+  multi-line cells (Alt+Enter), row/column insertion/deletion, sorting,
+  styles/number formats, sheet add + double-click rename, embedded movable
+  charts, and XLSX/PDF export. MCP hooks: `sheet_state`, `sheet_type_text`,
+  `sheet_set_cell`. Smoke coverage lives in `scripts/smoke.ts` under
+  "spreadsheet type/copy/paste/chart" and the board/chart integration checks.
+- Kanban integrations are in `src/sheet/integrations.ts` / `kanban.ts`:
+  boards can materialize as spreadsheet rows (a snapshot page) or open a
+  standalone live chart document referencing the board by stable page id.
+  Chart documents can cycle sheet/board sources, edit ranges directly, and
+  export PNG.
+- Charts use Apache ECharts headlessly, but NOT a browser/DOM canvas.
+  `src/charts/native-painter.ts` registers a zrender painter backed by
+  `src/charts/native-canvas.ts` (CPU RGBA rasterizer); ECharts retains
+  scales/layout/scene semantics. The resulting bitmap is uploaded to the
+  sheet chart atlas premultiplied and reused for PNG/PDF export. Do not
+  embed a webview for chart rendering. RunCache may be null in unit/export
+  contexts; text drawing then degrades but geometry must still rasterize.
+- `src/charts/native-canvas.ts` compositing expects straight-alpha RGBA;
+  fill coverage is normalized 0..255 before compositing. Preserve the opaque
+  alpha regression assertion in `tests/unit/sheet-charts.test.ts` — a past
+  coverage-scaling bug produced alpha=1 pixels that looked correct only
+  because image viewers ignored alpha.
+- XLSX export uses ExcelJS and preserves freeze panes, dimensions, formulas
+  with cached results, styles, hidden rows/cols, and multiline wrapping.
+  Cross-document `[[...]]` formulas are exported as cached/static values
+  because Excel has no equivalent reference syntax.
+
 ## Export pipeline
 
 - Document exports are software-rendered in `src/editor/export.ts` rather than

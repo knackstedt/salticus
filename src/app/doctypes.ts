@@ -18,6 +18,8 @@ import { createLogger } from "@downdraft/engine/util/logger";
 import { blockText, newBlockId, tablePlainText, type Doc } from "../editor/model";
 import { newColumn, type BoardContent } from "../board/model";
 import { emptyWhiteboard, type WbContent } from "../wb/model";
+import { emptySpreadsheet, normalizeSpreadsheet, plainText } from "../sheet/model";
+import { chartText, emptyChartDocument, normalizeChartDocument } from "../chartdoc/model";
 import type { Doc as DocType } from "../editor/model";
 
 const log = createLogger();
@@ -25,7 +27,7 @@ const log = createLogger();
 /** Which editing surface implementation renders this type. Built-ins use
  *  the singleton GPU surfaces; plugin types register "panel" (or supply a
  *  trusted custom surface through the plugin API). */
-export type SurfaceKind = "editor" | "kanban" | "whiteboard" | "panel" | "custom" | "none";
+export type SurfaceKind = "editor" | "kanban" | "whiteboard" | "sheet" | "chart" | "panel" | "custom" | "none";
 
 export interface DocumentTypeDef {
   /** Type id — built-ins are bare ("doc"); plugin types are namespaced
@@ -161,6 +163,26 @@ export function installBuiltinDocTypes(): void {
     surfaceKind: "whiteboard",
     createEmpty: (): WbContent => emptyWhiteboard(),
     extractText: wbText,
+  });
+
+  registerDocType({
+    type: "sheet",
+    displayName: "Spreadsheet",
+    icon: "grid",
+    surfaceKind: "sheet",
+    createEmpty: () => emptySpreadsheet(),
+    migrate: (data) => normalizeSpreadsheet(data),
+    extractText: (data) => plainText(normalizeSpreadsheet(data)),
+  });
+
+  registerDocType({
+    type: "chart",
+    displayName: "Chart",
+    icon: "chart",
+    surfaceKind: "chart",
+    createEmpty: () => emptyChartDocument(),
+    migrate: (data) => normalizeChartDocument(data),
+    extractText: (data) => chartText(normalizeChartDocument(data)),
   });
 }
 

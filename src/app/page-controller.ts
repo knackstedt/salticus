@@ -20,9 +20,12 @@ import { getDocType, emptyContentForType } from "./doctypes";
 import type { EditorSurface } from "../editor/surface";
 import type { KanbanSurface } from "../board/surface";
 import type { WhiteboardSurface } from "../wb/surface";
+import type { SheetSurface } from "../sheet/surface";
 import { type Doc } from "../editor/model";
 import type { BoardContent } from "../board/model";
 import type { WbContent } from "../wb/model";
+import { normalizeSpreadsheet, type SpreadsheetContent } from "../sheet/model";
+import { normalizeChartDocument, type ChartDocument } from "../chartdoc/model";
 
 const log = createLogger();
 const SAVE_MS = 700;
@@ -31,6 +34,7 @@ export interface ViewSurfaces {
   editor: EditorSurface;
   kanban: KanbanSurface;
   whiteboard: WhiteboardSurface;
+  sheet: SheetSurface;
 }
 
 export function installPageController(views: ViewSurfaces): () => void {
@@ -39,6 +43,8 @@ export function installPageController(views: ViewSurfaces): () => void {
   let pendingDoc: Doc | null = null;
   let pendingBoard: BoardContent | null = null;
   let pendingWb: WbContent | null = null;
+  let pendingSheet: SpreadsheetContent | null = null;
+  let pendingChart: ChartDocument | null = null;
 
   const flushSave = () => {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
@@ -53,6 +59,14 @@ export function installPageController(views: ViewSurfaces): () => void {
       savePageContent(currentId, { v: 2, type: "whiteboard", data: pendingWb });
       pendingWb = null;
       store.setState({ saveIndicator: "saved" });
+    } else if (p?.type === "sheet" && pendingSheet) {
+      savePageContent(currentId, { v: 2, type: "sheet", data: pendingSheet });
+      pendingSheet = null;
+      store.setState({ saveIndicator: "saved" });
+    } else if (p?.type === "chart" && pendingChart) {
+      savePageContent(currentId, { v: 2, type: "chart", data: pendingChart });
+      pendingChart = null;
+      store.setState({ saveIndicator: "saved" });
     } else if (p?.type === "doc" && pendingDoc) {
       savePageContent(currentId, { v: 2, type: "doc", data: pendingDoc });
       pendingDoc = null;
@@ -63,6 +77,8 @@ export function installPageController(views: ViewSurfaces): () => void {
       pendingDoc = null;
       pendingBoard = null;
       pendingWb = null;
+      pendingSheet = null;
+      pendingChart = null;
       return;
     }
   };
@@ -94,9 +110,21 @@ export function installPageController(views: ViewSurfaces): () => void {
     saveTimer = setTimeout(flushSave, SAVE_MS);
   };
 
+
+  const scheduleSheetSave = () => {
+    if (!currentId) return;
+    pinTab(currentId);
+    if (views.sheet.getMode() === "chart") pendingChart = views.sheet.getChartDoc();
+    else pendingSheet = views.sheet.getSheet();
+    store.setState({ saveIndicator: "saving" });
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSave, SAVE_MS);
+  };
+
   views.editor.onChange = scheduleDocSave;
   views.kanban.onChange = scheduleBoardSave;
   views.whiteboard.onChange = scheduleWbSave;
+  views.sheet.onChange = scheduleSheetSave;
 
   const routeViews = () => {
     const s = store.getState();
@@ -105,6 +133,8 @@ export function installPageController(views: ViewSurfaces): () => void {
     views.editor.setActive(!p || kind === "editor");
     views.kanban.setActive(kind === "kanban");
     views.whiteboard.setActive(kind === "whiteboard");
+    views.sheet.setActive(kind === "sheet" || kind === "chart");
+    if (kind === "sheet" || kind === "chart") views.sheet.setMode(kind);
   };
 
   const loadInto = (id: string | null) => {
@@ -115,6 +145,7 @@ export function installPageController(views: ViewSurfaces): () => void {
       views.editor.setActive(true);
       views.kanban.setActive(false);
       views.whiteboard.setActive(false);
+      views.sheet.setActive(false);
       return;
     }
     const c = loadPageContent(id!);
@@ -128,6 +159,14 @@ export function installPageController(views: ViewSurfaces): () => void {
       const wb = (c?.data as WbContent | undefined) ?? emptyContentForType("whiteboard") as WbContent;
       views.whiteboard.setContent(wb);
       if (!c) scheduleWbSave();
+    } else if (kind === "sheet") {
+      const book = (c?.data as SpreadsheetContent | undefined) ?? emptyContentForType("sheet") as SpreadsheetContent;
+      views.sheet.setSheet(normalizeSpreadsheet(book));
+      if (!c) scheduleSheetSave();
+    } else if (kind === "chart") {
+      const chart = (c?.data as ChartDocument | undefined) ?? emptyContentForType("chart") as ChartDocument;
+      views.sheet.setChartDoc(normalizeChartDocument(chart));
+      if (!c) scheduleSheetSave();
     } else if (kind === "editor") {
       const doc = c?.data as Doc | undefined;
       if (doc?.blocks?.length) {

@@ -30,6 +30,7 @@ export const ICONS: Record<string, string> = {
   image: S(`<rect x="2" y="2.5" width="12" height="11" rx="1"/><circle cx="5.4" cy="6" r="1.2"/><path d="M2.5 11.5l3.5-3.5 2.5 2.5 3-3 2.5 2.5"/>`),
   calendar: S(`<rect x="2" y="3" width="12" height="11" rx="1"/><path d="M2 6.4h12M5.2 1.8V4M10.8 1.8V4"/>`),
   grid: S(`<rect x="2" y="2" width="12" height="12" rx="1"/><path d="M2 6h12M2 10h12M6 2v12M10 2v12"/>`),
+  chart: S(`<path d="M2.5 13.5h11"/><path d="M4 11V7M8 11V3.8M12 11V6"/>`),
   check: S(`<path d="M2.5 8.5l3.5 3.5 7.5-8"/>`),
   edit: S(`<path d="M9.8 3.2l3 3L6 13H3v-3z"/><path d="M8.5 4.5l3 3"/>`),
   music: S(`<path d="M6 12.5V4l7-1.5V11"/><circle cx="4" cy="12.5" r="2"/><circle cx="11" cy="11" r="2"/>`),
