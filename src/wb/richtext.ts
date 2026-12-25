@@ -13,6 +13,10 @@ import {
   type MeasureFn, type WbFont, type WbItem, type WbSpan, type WbSpanStyle,
 } from "./model";
 import { connectorBasePoints, pointAtPolylineFraction, type Frame } from "./geometry";
+import {
+  deleteRichRange, insertRichSpansAt, normalizeRichSpans, sliceRichSpans, styleRichRange,
+  type RichInlineSpan, type RichInlineStyle,
+} from "../text/rich-edit";
 
 export type SpanField = "text" | "boundText";
 
@@ -54,17 +58,86 @@ export function stEq(a: WbSpanStyle | undefined, b: WbSpanStyle | undefined): bo
     A.m === B.m && A.c === B.c && A.h === B.h && A.f === B.f && A.px === B.px;
 }
 
+// ── shared-core adapters ─────────────────────────────────────────────────────
+// Whiteboard spans use compact persistent keys and palette indexes; the shared
+// editor core uses explicit inline-text field names. These adapters are
+// lossless for every WbSpanStyle key, while all partition/splice/style surgery
+// below is performed by src/text/rich-edit.ts.
+
+export function wbStyleToRich(st: WbSpanStyle | undefined): RichInlineStyle | undefined {
+  const n = stNorm(st);
+  if (!n) return undefined;
+  const out: RichInlineStyle = {};
+  if (n.b) out.weight = 700;
+  if (n.i) out.italic = true;
+  if (n.u) out.underline = true;
+  if (n.s) out.strikethrough = true;
+  if (n.m) out.code = true;
+  if (n.c !== undefined) out.colorIndex = n.c;
+  if (n.h !== undefined) out.highlightIndex = n.h;
+  if (n.f) out.family = n.f === "mono" ? "jetbrains" : n.f;
+  if (n.px !== undefined) out.sizePx = n.px;
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function richStyleToWb(style: RichInlineStyle | undefined): WbSpanStyle | undefined {
+  if (!style) return undefined;
+  const out: WbSpanStyle = {};
+  if ((style.weight ?? 400) >= 700) out.b = true;
+  if (style.italic) out.i = true;
+  if (style.underline) out.u = true;
+  if (style.strikethrough) out.s = true;
+  if (style.code) out.m = true;
+  if (style.colorIndex !== undefined) out.c = style.colorIndex;
+  if (style.highlightIndex !== undefined) out.h = style.highlightIndex;
+  if (style.family) out.f = style.family === "jetbrains" ? "mono" : style.family;
+  if (style.sizePx !== undefined) out.px = style.sizePx;
+  return stNorm(out);
+}
+
+/** Lossless pending-style conversion. Unlike normalized span conversion,
+ *  explicit false/400 values are meaningful here: they disarm an inherited mark. */
+export function wbPatchToRichStyle(patch: Partial<WbSpanStyle> | null | undefined): RichInlineStyle | null {
+  if (!patch) return null;
+  const out: RichInlineStyle = {};
+  if ("b" in patch) out.weight = patch.b ? 700 : 400;
+  if ("i" in patch) out.italic = !!patch.i;
+  if ("u" in patch) out.underline = !!patch.u;
+  if ("s" in patch) out.strikethrough = !!patch.s;
+  if ("m" in patch) out.code = !!patch.m;
+  if ("c" in patch) out.colorIndex = patch.c;
+  if ("h" in patch) out.highlightIndex = patch.h;
+  if ("f" in patch) out.family = patch.f ? (patch.f === "mono" ? "jetbrains" : patch.f) : undefined;
+  if ("px" in patch) out.sizePx = patch.px;
+  return Object.keys(out).length ? out : null;
+}
+
+export function richStyleToWbPatch(style: RichInlineStyle | null | undefined): Partial<WbSpanStyle> | null {
+  if (!style) return null;
+  const out: Partial<WbSpanStyle> = {};
+  if ("weight" in style) out.b = (style.weight ?? 400) >= 700;
+  if ("italic" in style) out.i = !!style.italic;
+  if ("underline" in style) out.u = !!style.underline;
+  if ("strikethrough" in style) out.s = !!style.strikethrough;
+  if ("code" in style) out.m = !!style.code;
+  if ("colorIndex" in style) out.c = style.colorIndex;
+  if ("highlightIndex" in style) out.h = style.highlightIndex;
+  if ("family" in style) out.f = style.family === undefined ? undefined : style.family === "jetbrains" ? "mono" : style.family;
+  if ("sizePx" in style) out.px = style.sizePx;
+  return Object.keys(out).length ? out : null;
+}
+
+export function wbSpansToRich(spans: WbSpan[]): RichInlineSpan[] {
+  return spans.map(span => ({ text: span.text, style: wbStyleToRich(span.st) }));
+}
+
+export function richSpansToWb(spans: RichInlineSpan[]): WbSpan[] {
+  return spans.map(span => ({ text: span.text, st: richStyleToWb(span.style) }));
+}
+
 /** Drop empty spans and coalesce adjacent spans with equal styles. */
 export function mergeSpans(spans: WbSpan[]): WbSpan[] {
-  const out: WbSpan[] = [];
-  for (const sp of spans) {
-    if (!sp.text) continue;
-    const st = stNorm(sp.st);
-    const last = out[out.length - 1];
-    if (last && stEq(last.st, st)) last.text += sp.text;
-    else out.push({ text: sp.text, st });
-  }
-  return out;
+  return richSpansToWb(normalizeRichSpans(wbSpansToRich(spans)));
 }
 
 /** Write spans back to the item: joins the text and drops the field entirely
@@ -93,26 +166,7 @@ export function styleAt(spans: WbSpan[], off: number): WbSpanStyle {
 
 /** Splice `ins` spans into `spans` at `off`. Returns a new merged list. */
 export function insertSpansAt(spans: WbSpan[], off: number, ins: WbSpan[]): WbSpan[] {
-  if (!ins.length) return spans.slice();
-  const out: WbSpan[] = [];
-  let pos = 0;
-  let done = false;
-  for (const sp of spans) {
-    const s0 = pos, s1 = pos + sp.text.length;
-    if (!done && off <= s1) {
-      const head = sp.text.slice(0, off - s0);
-      const tail = sp.text.slice(off - s0);
-      if (head) out.push({ text: head, st: sp.st });
-      out.push(...ins);
-      if (tail) out.push({ text: tail, st: sp.st });
-      done = true;
-    } else {
-      out.push(sp);
-    }
-    pos = s1;
-  }
-  if (!done) out.push(...ins);
-  return mergeSpans(out);
+  return richSpansToWb(insertRichSpansAt(wbSpansToRich(spans), off, wbSpansToRich(ins)));
 }
 
 /** Insert styled text at `off`. */
@@ -123,45 +177,24 @@ export function insertSpans(spans: WbSpan[], off: number, text: string, st?: WbS
 
 /** Remove `count` utf16 units starting at `off`. */
 export function spliceSpans(spans: WbSpan[], off: number, count: number): WbSpan[] {
-  if (count <= 0) return spans.slice();
-  const end = off + count;
-  const out: WbSpan[] = [];
-  let pos = 0;
-  for (const sp of spans) {
-    const s0 = pos, s1 = pos + sp.text.length;
-    if (s1 <= off || s0 >= end) {
-      out.push(sp);
-    } else {
-      const keepStart = Math.max(0, off - s0);
-      const delEnd = Math.min(sp.text.length, end - s0);
-      const text = sp.text.slice(0, keepStart) + sp.text.slice(delEnd);
-      if (text) out.push({ text, st: sp.st });
-    }
-    pos = s1;
-  }
-  return mergeSpans(out);
+  return richSpansToWb(deleteRichRange(wbSpansToRich(spans), off, off + count));
 }
 
 /** Apply a style patch over [start,end) — splits spans at the edges.
  *  Patch values of `false`/`undefined` REMOVE the mark (inherit). */
 export function styleSpans(spans: WbSpan[], start: number, end: number,
   patch: Partial<WbSpanStyle>): WbSpan[] {
-  if (start >= end) return spans.slice();
-  const out: WbSpan[] = [];
-  let pos = 0;
-  for (const sp of spans) {
-    const s0 = pos, s1 = pos + sp.text.length;
-    if (s1 <= start || s0 >= end) {
-      out.push(sp);
-    } else {
-      if (s0 < start) out.push({ text: sp.text.slice(0, start - s0), st: sp.st });
-      const m0 = Math.max(s0, start), m1 = Math.min(s1, end);
-      out.push({ text: sp.text.slice(m0 - s0, m1 - s0), st: { ...sp.st, ...patch } });
-      if (s1 > end) out.push({ text: sp.text.slice(end - s0), st: sp.st });
-    }
-    pos = s1;
-  }
-  return mergeSpans(out);
+  const rp: RichInlineStyle = {};
+  if ("b" in patch) rp.weight = patch.b ? 700 : undefined;
+  if ("i" in patch) rp.italic = patch.i ? true : undefined;
+  if ("u" in patch) rp.underline = patch.u ? true : undefined;
+  if ("s" in patch) rp.strikethrough = patch.s ? true : undefined;
+  if ("m" in patch) rp.code = patch.m ? true : undefined;
+  if ("c" in patch) rp.colorIndex = patch.c;
+  if ("h" in patch) rp.highlightIndex = patch.h;
+  if ("f" in patch) rp.family = patch.f ? (patch.f === "mono" ? "jetbrains" : patch.f) : undefined;
+  if ("px" in patch) rp.sizePx = patch.px;
+  return richSpansToWb(styleRichRange(wbSpansToRich(spans), start, end, rp));
 }
 
 /** True when every covered char satisfies `has` — toggle direction +
@@ -201,15 +234,7 @@ export function rangeAttr<T>(spans: WbSpan[], lo: number, hi: number,
 
 /** Copy of the [s,e) range as a fresh span list (rich clipboard slices). */
 export function sliceSpans(spans: WbSpan[], s: number, e: number): WbSpan[] {
-  const out: WbSpan[] = [];
-  let pos = 0;
-  for (const sp of spans) {
-    const s0 = pos, s1 = pos + sp.text.length;
-    const a = Math.max(s0, s), b = Math.min(s1, e);
-    if (b > a) out.push({ text: sp.text.slice(a - s0, b - s0), st: sp.st });
-    pos = s1;
-  }
-  return mergeSpans(out);
+  return richSpansToWb(normalizeRichSpans(sliceRichSpans(wbSpansToRich(spans), s, e)));
 }
 
 // ── resolved style ────────────────────────────────────────────────────────────

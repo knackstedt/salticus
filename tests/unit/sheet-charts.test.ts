@@ -17,6 +17,12 @@ test("spreadsheet ranges become category chart data with headers", () => {
   const data = rangeChartData(book, sheet, "A1:B3");
   expect(data?.categories).toEqual(["Jan", "Feb"]);
   expect(data?.series).toEqual([{ name: "Revenue", values: [10, 20] }]);
+
+  setCellInput(sheet, 0, 1, "**Revenue** `ops`");
+  setCellInput(sheet, 1, 0, "*Jan*");
+  const rich = rangeChartData(book, sheet, "A1:B3");
+  expect(rich?.categories[0]).toBe("Jan");
+  expect(rich?.series[0]?.name).toBe("Revenue ops");
 });
 
 test("kanban boards convert to spreadsheet rows and chart metrics", () => {

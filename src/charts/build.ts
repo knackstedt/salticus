@@ -5,6 +5,8 @@ import type { BoardContent } from "../board/model";
 import { boardChartData, type CategorySeries } from "../sheet/kanban";
 import { evaluateRangeValues, scalarDisplay } from "../sheet/formula";
 import { activeSheet, colName, parseRange, type Sheet, type SheetChart, type SheetChartSource, type SpreadsheetContent } from "../sheet/model";
+import { sheetRichSpans } from "../sheet/richtext";
+import { plainRichText } from "../text/rich-text";
 
 export interface ChartRenderInput {
   type: SheetChart["type"];
@@ -19,6 +21,10 @@ export interface ChartRenderInput {
 
 function isNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
+}
+
+function chartLabel(text: string): string {
+  return plainRichText(sheetRichSpans(text));
 }
 
 export function rangeChartData(book: SpreadsheetContent, sheet: Sheet, rangeText: string): CategorySeries | null {
@@ -37,7 +43,7 @@ export function rangeChartData(book: SpreadsheetContent, sheet: Sheet, rangeText
   if (r0 >= rows || c0 >= cols) return null;
   const categories: string[] = [];
   for (let r = r0; r < rows; r++) {
-    const label = headerCol ? scalarDisplay(values[r]![0] ?? "") : `${r + 1}`;
+    const label = headerCol ? chartLabel(scalarDisplay(values[r]![0] ?? "")) : `${r + 1}`;
     categories.push(label || `Row ${r + 1}`);
   }
   const series: CategorySeries["series"] = [];
@@ -51,7 +57,7 @@ export function rangeChartData(book: SpreadsheetContent, sheet: Sheet, rangeText
       vals.push(n);
     }
     if (!numeric) continue;
-    const rawName = headerRow ? scalarDisplay(values[0]![c] ?? "") : "";
+    const rawName = headerRow ? chartLabel(scalarDisplay(values[0]![c] ?? "")) : "";
     series.push({ name: rawName || colName(c), values: vals });
   }
   if (!series.length) {

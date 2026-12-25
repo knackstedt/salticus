@@ -27,7 +27,7 @@ import {
   type TableCellLayout, type TableLayout,
 } from "./layout";
 import {
-  docCompare, blockText, newBlockId, spansText, spliceSpans, takeSpansFrom,
+  docCompare, blockBaseStyle, blockText, newBlockId, spansText, spliceSpans, takeSpansFrom,
   wordBackInDoc, wordEndOffset, wordForwardInDoc, wordStartOffset,
   type Block, type BlockKind, type Doc, type DocPos, type Span, type SpanStyle,
   type TableCell, type TablePos, type TableStylePreset, type TextStyle,
@@ -35,7 +35,8 @@ import {
 import { itemToBlock, markdownToItems, mergeBlocksAtCaret, parseInline, parseMarkdownBlocks, serializeBlocks, serializeFragment } from "./clipmd";
 import { htmlToMarkdown } from "./htmlmd";
 import { History } from "./history";
-import { matchBlockShortcut, matchInlineShortcut, inlineMarkerLen, stripBlockPrefix, styleRange } from "./markdown";
+import { matchBlockShortcut, stripBlockPrefix, styleRange } from "./markdown";
+import { collapseRichInlineMarkdown, insertRichText, rangeAllRichStyle, richStyleAt, sliceRichSpans, RICH_FORMATS } from "../text/rich-edit";
 import { darkSyntax, lightSyntax } from "./highlight";
 import {
   cellLength, cloneBlockPayload, createTableBlock, createTableData,
@@ -420,10 +421,11 @@ export class EditorSurface implements ScreenUiCompositor {
   private dpr = 1;
 
   setRect(r: EditorRect, dpr = 1): void {
+    const scaleChanged = this.dpr !== dpr;
     this.dpr = dpr;
     // All surface math is logical px; the caller's rect is buffer px.
     const lr = { x: r.x / dpr, y: r.y / dpr, w: r.w / dpr, h: r.h / dpr };
-    if (lr.x === this.rect.x && lr.y === this.rect.y &&
+    if (!scaleChanged && lr.x === this.rect.x && lr.y === this.rect.y &&
       lr.w === this.rect.w && lr.h === this.rect.h) return;
     this.rect = lr;
     this.dirty = true;
@@ -1899,6 +1901,19 @@ export class EditorSurface implements ScreenUiCompositor {
     return null;
   }
 
+  /** Shared inline-span insertion. The typing style is the container base,
+   *  overlaid by the span inherited at the caret, then by armed pending marks. */
+  private insertSpansText(target: { spans: Span[] }, offset: number, text: string,
+    base: SpanStyle = {}, styled = true): void {
+    const inherited = richStyleAt(target.spans, offset);
+    const pending = styled ? this.pendingStyle() : null;
+    const style: SpanStyle = { ...base, ...inherited, ...pending };
+    target.spans = insertRichText(target.spans, offset, text, style).map(span => ({
+      text: span.text,
+      style: { ...span.style },
+    }));
+  }
+
   private insertTableRaw(text: string, styled = true): void {
     if (!this.tableCaret || !text) return;
     const cp = this.clampTablePos(this.tableCaret);
@@ -1908,25 +1923,7 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!cell) return;
     if (this.tableSelRange()) this.deleteTableSelection(false);
     const start = cp.offset;
-    if (cell.spans.length === 0) {
-      cell.spans.push({
-        text,
-        style: { ...FALLBACK_STYLE, ...(cp.row === 0 ? { weight: 700 } : {}) },
-      });
-    } else {
-      let off = 0;
-      for (let i = 0; i < cell.spans.length; i++) {
-        const sp = cell.spans[i]!;
-        if (cp.offset <= off + sp.text.length || i === cell.spans.length - 1) {
-          const inner = clamp(cp.offset - off, 0, sp.text.length);
-          sp.text = sp.text.slice(0, inner) + text + sp.text.slice(inner);
-          break;
-        }
-        off += sp.text.length;
-      }
-    }
-    const ps = styled ? this.pendingStyle() : null;
-    if (ps) styleRange(cell, start, start + text.length, ps);
+    this.insertSpansText(cell, start, text, cp.row === 0 ? { weight: 700 } : FALLBACK_STYLE, styled);
     this.tableCaret = { ...cp, offset: start + text.length };
   }
 
@@ -1936,18 +1933,10 @@ export class EditorSurface implements ScreenUiCompositor {
     if (!this.tableCaret) return;
     const cell = this.tableCellAt(this.tableCaret);
     if (!cell) return;
-    const text = spansText(cell.spans);
-    const scan = text.slice(0, this.tableCaret.offset - 1);
-    const m = matchInlineShortcut(scan);
-    if (!m) return;
-    const markerLen = inlineMarkerLen(scan);
-    const innerStart = m.start + markerLen;
-    const innerEnd = m.end - markerLen;
-    if (innerStart >= innerEnd) return;
-    spliceSpans(cell, innerEnd, markerLen);
-    spliceSpans(cell, m.start, markerLen);
-    styleRange(cell, m.start, innerEnd - markerLen, m.style);
-    this.tableCaret = { ...this.tableCaret, offset: this.tableCaret.offset - markerLen * 2 };
+    const out = collapseRichInlineMarkdown(cell.spans, this.tableCaret.offset);
+    if (!out) return;
+    cell.spans = out.spans.map(span => ({ text: span.text, style: { ...span.style } }));
+    this.tableCaret = { ...this.tableCaret, offset: out.caret };
   }
 
   private insertTableText(text: string): void {
@@ -2211,10 +2200,10 @@ export class EditorSurface implements ScreenUiCompositor {
     const [a, b] = sel;
     const cell = this.tableCellAt(a);
     if (!cell) return [];
-    const tmp = { spans: cell.spans.map(sp => ({ text: sp.text, style: { ...sp.style } })) };
-    spliceSpans(tmp, b.offset, Infinity);
-    spliceSpans(tmp, 0, a.offset);
-    return tmp.spans;
+    return sliceRichSpans(cell.spans, a.offset, b.offset).map(span => ({
+      text: span.text,
+      style: { ...span.style },
+    }));
   }
 
   /** Paste a rectangular matrix into the table, expanding it as needed.
@@ -2297,7 +2286,8 @@ export class EditorSurface implements ScreenUiCompositor {
         ? this.typingStyle(cell, this.tableCaret.offset) ??
           (this.tableCaret.row === 0 ? { weight: 700 } as SpanStyle : null)
         : null;
-      const inherited = st ? f.has(st) : false;
+      const host = this.tableCaret.row === 0 ? { weight: 700 } as SpanStyle : null;
+      const inherited = st || host ? f.has({ ...host, ...st }) : false;
       const next = !(this.pending?.[id] ?? inherited);
       const p = { ...this.pending };
       if (next === inherited) delete p[id]; else p[id] = next;
@@ -2310,7 +2300,7 @@ export class EditorSurface implements ScreenUiCompositor {
     const [a, b] = sel;
     const cell = this.tableCellAt(a);
     if (!cell) return;
-    const patch = rangeHasStyle(cell, a.offset, b.offset, id) ? f.off : f.on;
+    const patch = rangeHasStyle(cell, a.offset, b.offset, id, a.row === 0 ? { weight: 700 } : undefined) ? f.off : f.on;
     styleRange(cell, a.offset, b.offset, patch);
     this.inserted();
   }
@@ -2723,47 +2713,20 @@ export class EditorSurface implements ScreenUiCompositor {
     if (this.anchor !== null) this.deleteSelection(false);
     const b = this.blockOf(this.caret);
     if (!b) return;
-    const applyPending = (start: number) => {
-      const ps = styled ? this.pendingStyle() : null;
-      if (ps) styleRange(b, start, start + text.length, ps);
-    };
-    if (b.spans.length === 0) {
-      b.spans.push({ text, style: { ...FALLBACK_STYLE } });
-      applyPending(0);
-      this.caret = { block: this.caret.block, offset: text.length };
-      return;
-    }
-    let off = 0;
-    for (let i = 0; i < b.spans.length; i++) {
-      const sp = b.spans[i]!;
-      if (this.caret.offset <= off + sp.text.length || i === b.spans.length - 1) {
-        const inner = clamp(this.caret.offset - off, 0, sp.text.length);
-        sp.text = sp.text.slice(0, inner) + text + sp.text.slice(inner);
-        applyPending(off + inner);
-        this.caret = { block: this.caret.block, offset: off + inner + text.length };
-        return;
-      }
-      off += sp.text.length;
-    }
+    const start = this.caret.offset;
+    this.insertSpansText(b, start, text, FALLBACK_STYLE, styled);
+    this.caret = { block: this.caret.block, offset: start + text.length };
   }
 
   /** After a space/punct: wrap trailing `**x**`-style patterns into spans. */
   private checkInlineMarkdown(): void {
     const b = this.blockOf(this.caret);
     if (!b || b.kind === "codeblock") return;
-    const text = blockText(b);
     // The trigger char sits just before the caret — the pattern ends before it.
-    const scan = text.slice(0, this.caret.offset - 1);
-    const m = matchInlineShortcut(scan);
-    if (!m) return;
-    const markerLen = inlineMarkerLen(scan);
-    const innerStart = m.start + markerLen;
-    const innerEnd = m.end - markerLen;
-    if (innerStart >= innerEnd) return;
-    spliceSpans(b, innerEnd, markerLen);
-    spliceSpans(b, m.start, markerLen);
-    styleRange(b, m.start, innerEnd - markerLen, m.style);
-    this.caret = { block: this.caret.block, offset: this.caret.offset - markerLen * 2 };
+    const out = collapseRichInlineMarkdown(b.spans, this.caret.offset);
+    if (!out) return;
+    b.spans = out.spans.map(span => ({ text: span.text, style: { ...span.style } }));
+    this.caret = { block: this.caret.block, offset: out.caret };
   }
 
   private deleteSelection(mutate = true): void {
@@ -3136,13 +3099,7 @@ export class EditorSurface implements ScreenUiCompositor {
   /** The style freshly typed text would inherit at `offset` — mirrors the
    *  span pick in insertRaw (first span whose end reaches the caret). */
   private typingStyle(b: { spans: Span[] }, offset: number): SpanStyle | null {
-    let off = 0;
-    for (let i = 0; i < b.spans.length; i++) {
-      const sp = b.spans[i]!;
-      if (offset <= off + sp.text.length || i === b.spans.length - 1) return sp.style;
-      off += sp.text.length;
-    }
-    return null;
+    return b.spans.length ? richStyleAt(b.spans, offset) : null;
   }
 
   private applyFormat(id: string): void {
@@ -3157,7 +3114,8 @@ export class EditorSurface implements ScreenUiCompositor {
       // "type plain from here" rather than re-arming bold forever.
       const b = this.blockOf(this.caret);
       const st = b ? this.typingStyle(b, this.caret.offset) : null;
-      const inherited = st ? f.has(st) : false;
+      const host = b ? blockBaseStyle(b.kind) : null;
+      const inherited = st || host ? f.has({ ...host, ...st }) : false;
       const next = !(this.pending?.[id] ?? inherited);
       const p = { ...this.pending };
       if (next === inherited) delete p[id]; else p[id] = next;
@@ -3177,7 +3135,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const blk = this.doc.blocks[bi]!;
       const s = bi === a.block ? a.offset : 0;
       const e = bi === b.block ? b.offset : blockText(blk).length;
-      if (e > s) { seen = true; if (!rangeHasStyle(blk, s, e, id)) all = false; }
+      if (e > s) { seen = true; if (!rangeHasStyle(blk, s, e, id, blockBaseStyle(blk.kind))) all = false; }
     }
     const patch = seen && all ? f.off : f.on;
     for (let bi = a.block; bi <= b.block; bi++) {
@@ -5059,7 +5017,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const sel = this.tableSelRange();
       if (!sel) return false;
       const cell = this.tableCellAt(sel[0]);
-      return cell ? rangeHasStyle(cell, sel[0].offset, sel[1].offset, id) : false;
+      return cell ? rangeHasStyle(cell, sel[0].offset, sel[1].offset, id, sel[0].row === 0 ? { weight: 700 } : undefined) : false;
     }
     if (this.anchor === null) return false;
     const a = docCompare(this.anchor, this.caret) <= 0 ? this.anchor : this.caret;
@@ -5068,7 +5026,7 @@ export class EditorSurface implements ScreenUiCompositor {
       const blk = this.doc.blocks[bi]!;
       const s = bi === a.block ? a.offset : 0;
       const e = bi === b.block ? b.offset : blockText(blk).length;
-      if (e > s && !rangeHasStyle(blk, s, e, id)) return false;
+      if (e > s && !rangeHasStyle(blk, s, e, id, blockBaseStyle(blk.kind))) return false;
     }
     return true;
   }
@@ -5386,30 +5344,13 @@ interface FormatDef {
   off: Partial<TextStyle>;
 }
 
-const FORMAT: Record<string, FormatDef> = {
-  bold:      { has: (s) => (s.weight ?? 400) >= 700, on: { weight: 700 }, off: { weight: 400 } },
-  italic:    { has: (s) => !!s.italic, on: { italic: true }, off: { italic: false } },
-  underline: { has: (s) => !!s.underline, on: { underline: true }, off: { underline: false } },
-  strike:    { has: (s) => !!s.strikethrough, on: { strikethrough: true }, off: { strikethrough: false } },
-  code:      { has: (s) => !!s.code, on: { code: true }, off: { code: false } },
-};
+const FORMAT: Record<string, FormatDef> = RICH_FORMATS;
 
-function rangeHasStyle(b: { spans: Span[] }, start: number, end: number, id: string): boolean {
+function rangeHasStyle(b: { spans: Span[] }, start: number, end: number, id: string,
+  hostBase: SpanStyle = {}): boolean {
   const f = FORMAT[id];
-  if (!f) return false;
-  let pos = 0;
-  let all = true;
-  let seen = false;
-  for (const sp of b.spans) {
-    const s0 = pos;
-    const s1 = pos + sp.text.length;
-    if (s1 > start && s0 < end) {
-      seen = true;
-      if (!f.has(sp.style)) all = false;
-    }
-    pos = s1;
-  }
-  return seen && all;
+  return f ? rangeAllRichStyle(b.spans, start, end,
+    style => f.has({ ...hostBase, ...style })) : false;
 }
 
 function inside(x: number, y: number, r: { x: number; y: number; w: number; h: number }): boolean {

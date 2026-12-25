@@ -11,6 +11,8 @@ import { buildChartOption } from "../charts/build";
 import { renderNativeChart } from "../charts/native-render";
 import { resolveBoardPage, resolveSpreadsheetPage } from "./links";
 import type { RunCache } from "../text/run-cache";
+import { plainRichText, sliceRichSpans, splitRichLines, type RichInlineSpan, type RichInlineStyle } from "../text/rich-text";
+import { sheetDisplayRichSpans, sheetRichSpans } from "./richtext";
 
 function safeName(title: string): string {
   return (title || "spreadsheet").replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, "-").replace(/^-+|-+$/g, "") || "spreadsheet";
@@ -62,6 +64,32 @@ function xlsxFormat(format?: string): string | undefined {
   return undefined;
 }
 
+function xlsxRichText(raw: string, style?: SheetCellStyle, spansInput?: RichInlineSpan[]): ExcelJS.CellRichTextValue | null {
+  const spans = spansInput ?? sheetRichSpans(raw);
+  const plain = plainRichText(spans);
+  const styled = spans.some(span => span.style && Object.values(span.style).some(v => v !== undefined));
+  if (!styled && plain === raw) return null;
+  return {
+    richText: spans.map((span) => {
+      const st = span.style;
+      const code = !!st?.code;
+      const family = st?.family ?? (code ? "jetbrains" : "inter");
+      return {
+        text: span.text,
+        font: {
+          name: family === "jetbrains" ? "JetBrains Mono" : family === "hand" ? "Comic Sans MS" : "Inter",
+          size: st?.sizePx ?? style?.fontSize ?? 11,
+          bold: st?.weight !== undefined ? st.weight >= 600 : !!style?.bold,
+          italic: st?.italic ?? !!style?.italic,
+          underline: st?.underline ?? !!style?.underline,
+          strike: st?.strikethrough ?? !!style?.strike,
+          color: st?.color || style?.color ? { argb: argb(st?.color ?? style?.color, "FF000000") } : undefined,
+        },
+      };
+    }),
+  };
+}
+
 export async function exportSpreadsheetXlsx(book: SpreadsheetContent, title: string): Promise<string> {
   const wb = new ExcelJS.Workbook();
   wb.creator = "salticus";
@@ -99,7 +127,7 @@ export async function exportSpreadsheetXlsx(book: SpreadsheetContent, title: str
         } else if (/^false$/i.test(raw)) {
           xc.value = false;
         } else {
-          xc.value = raw;
+          xc.value = xlsxRichText(raw, cell.style, sheetDisplayRichSpans(cell, raw)) ?? raw;
         }
         const style = cell.style;
         if (style) {
@@ -139,6 +167,114 @@ function cssColor(style: SheetCellStyle | undefined, key: "color" | "bg", tokens
   const v = style?.[key];
   if (!v) return key === "color" ? tokens.text : tokens.bg;
   return colorHex(v);
+}
+
+interface PdfCellBase {
+  size: number;
+  color: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+}
+
+function pdfSpanProps(span: RichInlineSpan, base: PdfCellBase): {
+  font: string;
+  size: number;
+  color?: string;
+  underline: boolean;
+  strike: boolean;
+  code: boolean;
+  highlight?: [number, number, number, number];
+} {
+  const st: RichInlineStyle | undefined = span.style;
+  const bold = st?.weight !== undefined ? st.weight >= 600 : base.bold;
+  const italic = st?.italic ?? base.italic;
+  const code = !!st?.code;
+  const font = code
+    ? bold ? "Courier-Bold" : "Courier"
+    : bold ? italic ? "Helvetica-BoldOblique" : "Helvetica-Bold" : italic ? "Helvetica-Oblique" : "Helvetica";
+  return {
+    font,
+    size: Math.min(10, (st?.sizePx ?? base.size) * 0.72),
+    color: st?.color ? colorHex(st.color) : undefined,
+    underline: st?.underline ?? base.underline,
+    strike: st?.strikethrough ?? base.strike,
+    code,
+    highlight: st?.highlight,
+  };
+}
+
+function measurePdfSpan(doc: PDFKit.PDFDocument, span: RichInlineSpan, base: PdfCellBase): number {
+  const props = pdfSpanProps(span, base);
+  doc.font(props.font).fontSize(props.size);
+  return doc.widthOfString(span.text);
+}
+
+function measurePdfSpans(doc: PDFKit.PDFDocument, spans: RichInlineSpan[], base: PdfCellBase): number {
+  let width = 0;
+  spans.forEach(span => { width += measurePdfSpan(doc, span, base); });
+  return width;
+}
+
+function fitPdfSpans(doc: PDFKit.PDFDocument, spans: RichInlineSpan[], base: PdfCellBase, maxWidth: number): RichInlineSpan[] {
+  if (measurePdfSpans(doc, spans, base) <= maxWidth) return spans;
+  const ellipsisWidth = measurePdfSpans(doc, [{ text: "…" }], base);
+  if (maxWidth <= ellipsisWidth + 1) return [];
+  const total = plainRichText(spans).length;
+  let lo = 0;
+  let hi = total;
+  for (; lo < hi;) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const width = measurePdfSpans(doc, sliceRichSpans(spans, 0, mid), base) + ellipsisWidth;
+    if (width <= maxWidth) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo > 0 ? [...sliceRichSpans(spans, 0, lo), { text: "…" }] : [];
+}
+
+function drawPdfRichCell(doc: PDFKit.PDFDocument, text: string, sourceSpans: RichInlineSpan[], x: number, y: number, w: number, rowH: number,
+  style: SheetCellStyle | undefined, t: ThemeTokens): void {
+  const base: PdfCellBase = {
+    size: style?.fontSize ?? 12,
+    color: cssColor(style, "color", t),
+    bold: !!style?.bold,
+    italic: !!style?.italic,
+    underline: !!style?.underline,
+    strike: !!style?.strike,
+  };
+  const fontSize = Math.min(10, base.size * 0.72);
+  const maxW = Math.max(8, w - 6);
+  const line = splitRichLines(sourceSpans)[0] ?? [];
+  const spans = fitPdfSpans(doc, line, base, maxW);
+  if (!spans.length) return;
+  const width = measurePdfSpans(doc, spans, base);
+  let penX = x + 3;
+  if (style?.align === "center") penX = x + Math.max(3, (w - width) / 2);
+  else if (style?.align === "right") penX = x + w - width - 3;
+  const top = y + Math.max(3, (rowH - fontSize * 1.25) / 2);
+  const metrics = spans.map(span => ({ span, props: pdfSpanProps(span, base), width: measurePdfSpan(doc, span, base) }));
+  let bx = penX;
+  metrics.forEach((m) => {
+    if (m.props.code) {
+      doc.save().rect(bx - 1.5, top - 1, m.width + 3, fontSize * 1.35).fill(t.codeBg).restore();
+    }
+    if (m.props.highlight) {
+      doc.save().opacity(colorAlpha(m.props.highlight)).rect(bx, top - 1, m.width, fontSize * 1.35).fill(colorHex(m.props.highlight)).restore();
+    }
+    bx += m.width;
+  });
+  metrics.forEach((m) => {
+    const color = m.props.color ?? (m.props.code ? t.accentText : base.color);
+    doc.font(m.props.font).fontSize(m.props.size).fillColor(color).text(m.span.text, penX, top, { lineBreak: false });
+    if (m.props.underline) {
+      doc.save().moveTo(penX, top + m.props.size + 1.5).lineTo(penX + m.width, top + m.props.size + 1.5).lineWidth(0.6).stroke(color).restore();
+    }
+    if (m.props.strike) {
+      doc.save().moveTo(penX, top + m.props.size * 0.58).lineTo(penX + m.width, top + m.props.size * 0.58).lineWidth(0.6).stroke(color).restore();
+    }
+    penX += m.width;
+  });
 }
 
 export async function exportSpreadsheetPdf(book: SpreadsheetContent, title: string,
@@ -190,16 +326,7 @@ export async function exportSpreadsheetPdf(book: SpreadsheetContent, title: stri
           doc.save().rect(x, y, scaled[c]!, rowH).lineWidth(0.35).stroke(t.lineSoft).restore();
           const value = evaluateCell(exportEvalCtx(book, sheet), r, c);
           const text = formatCellDisplay(value, style);
-          if (text) {
-            doc.font(style?.bold ? "Helvetica-Bold" : "Helvetica").fontSize(Math.min(10, (style?.fontSize ?? 12) * 0.72))
-              .fillColor(cssColor(style, "color", t))
-              .text(text, x + 3, y + 5, {
-                width: Math.max(8, scaled[c]! - 6),
-                height: rowH - 4,
-                ellipsis: true,
-                align: style?.align === "center" ? "center" : style?.align === "right" ? "right" : "left",
-              });
-          }
+          if (text) drawPdfRichCell(doc, text, sheetDisplayRichSpans(cell, text), x, y, scaled[c]!, rowH, style, t);
           x += scaled[c]!;
         }
       }

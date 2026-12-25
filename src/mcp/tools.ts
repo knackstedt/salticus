@@ -82,6 +82,8 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
           theme: s.theme,
           saveIndicator: s.saveIndicator,
           dpr: s.dpr,
+          displayDpr: s.displayDpr,
+          uiZoom: s.uiZoom,
           windowW: s.windowW,
           windowH: s.windowH,
         });

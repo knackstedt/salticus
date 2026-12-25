@@ -64,6 +64,11 @@ export interface AppState {
   topbarHeight: number;
   windowW: number;
   windowH: number;
+  /** Physical display density (buffer px per unzoomed CSS px). */
+  displayDpr: number;
+  /** Browser-style app zoom multiplier — 1 is 100%. */
+  uiZoom: number;
+  /** Effective pixel scale used by chrome and view surfaces: displayDpr × uiZoom. */
   dpr: number;
   theme: ThemeName;
   /** Cosmetic editor animations (typewriter pop, flashes, pop-ins). */
@@ -117,6 +122,8 @@ export const store = createStore<AppState>(() => ({
   topbarHeight: 46,
   windowW: 1280,
   windowH: 720,
+  displayDpr: 1,
+  uiZoom: 1,
   dpr: 1,
   theme: "dark",
   editorAnimations: true,
@@ -135,6 +142,31 @@ export const store = createStore<AppState>(() => ({
   renamingDraft: "",
   reorderUndo: null,
 }));
+
+export const UI_ZOOM_STEP = 0.05;
+export const UI_ZOOM_MIN = 0.25;
+export const UI_ZOOM_MAX = 4;
+
+export function clampUiZoom(z: number): number {
+  return Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, z));
+}
+
+export function effectivePixelScale(displayDpr: number, uiZoom: number): number {
+  return Math.max(0.1, displayDpr * clampUiZoom(uiZoom));
+}
+
+export function setUiZoom(z: number): void {
+  const s = store.getState();
+  const uiZoom = clampUiZoom(z);
+  if (uiZoom === s.uiZoom) return;
+  store.setState({ uiZoom, dpr: effectivePixelScale(s.displayDpr, uiZoom) });
+}
+
+/** Zoom in additive percentage-point steps (100% → 105% → 110%). */
+export function stepUiZoom(direction: 1 | -1): void {
+  const z = store.getState().uiZoom;
+  setUiZoom(Math.round((z + direction * UI_ZOOM_STEP) * 100) / 100);
+}
 
 export function pageIcon(type: PageType): string {
   return type === "doc" ? "📄" : type === "board" ? "📋" : type === "whiteboard" ? "🎨" : "🧩";

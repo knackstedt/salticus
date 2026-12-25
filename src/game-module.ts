@@ -5,7 +5,7 @@ import { createHtmlUi } from "@downdraft/engine/modules/html-ui";
 import { createWebUi, type WebUiContext } from "@downdraft/engine/modules/webui";
 import { createLogger } from "@downdraft/engine/util/logger";
 import { mountShell } from "./ui/shell";
-import { store } from "./app/store";
+import { setUiZoom, stepUiZoom, store } from "./app/store";
 import { gameMcpTools } from "./mcp/tools";
 import { installSalticusMcp } from "./mcp/server";
 import { registerBuiltinPlugins } from "./plugins/builtin/index";
@@ -129,6 +129,21 @@ export const gameModule: AppModule = {
       name: "salticus-surfaces",
       version: "0.1.0",
       register(mctx) {
+        // Browser-style app zoom — app-level rather than surface-specific, so
+        // it wins over focused html-ui inputs and custom editor key handlers.
+        const unsubZoomKeys = mctx.getInputBus().onKeyDown((e, ctrl) => {
+          if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+          const k = e.key, c = e.code;
+          if (!e.shiftKey && (k === "0" || c === "Digit0" || c === "Numpad0")) {
+            setUiZoom(1);
+            return;
+          }
+          if (k === "=" || k === "+" || c === "Equal" || c === "NumpadAdd") stepUiZoom(1);
+          else if (k === "-" || k === "_" || c === "Minus" || c === "NumpadSubtract") stepUiZoom(-1);
+          else return;
+          ctrl.stopPropagation();
+        }, -40);
+
         const atlas = new TextAtlas(mctx.getDevice(), 2048);
         const cache = new RunCache(atlas);
         const surf = new EditorSurface(mctx, cache);
@@ -163,11 +178,16 @@ export const gameModule: AppModule = {
         surf.setAnimationsEnabled(store.getState().editorAnimations);
         let lastTheme = store.getState().theme;
         const unsub = store.subscribe((s) => {
-          surf.setRect(s.contentRect, s.dpr);
-          board.setRect(s.contentRect, s.dpr);
-          wb.setRect(s.contentRect, s.dpr);
-          sheet.setRect(s.contentRect, s.dpr);
-          palette.setRect(s.contentRect, s.dpr);
+          // Chrome layout can nested-set contentRect while answering a zoom or
+          // resize mutation. Read the live store rather than this listener's
+          // immutable snapshot so a later stale notification can't reapply the
+          // pre-layout rect.
+          const cur = store.getState();
+          surf.setRect(cur.contentRect, cur.dpr);
+          board.setRect(cur.contentRect, cur.dpr);
+          wb.setRect(cur.contentRect, cur.dpr);
+          sheet.setRect(cur.contentRect, cur.dpr);
+          palette.setRect(cur.contentRect, cur.dpr);
           surf.setAnimationsEnabled(s.editorAnimations);
           if (s.theme !== lastTheme) {
             lastTheme = s.theme;
@@ -190,6 +210,7 @@ export const gameModule: AppModule = {
           governor?.dispose();
           governor = null;
           unsub();
+          unsubZoomKeys();
           unsubAutosave();
           store.setState({ blurEditor: undefined });
           flushNow();

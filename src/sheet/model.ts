@@ -1,5 +1,6 @@
 import type { Rgba } from "../text/gpu-text";
 import { newId } from "../app/store";
+import { normalizeRichSpans, richSpansText, type RichInlineSpan, type RichInlineStyle } from "../text/rich-edit";
 
 export type SheetAlign = "left" | "center" | "right";
 export type SheetNumberFormat = "auto" | "text" | "number" | "currency" | "percent" | "date";
@@ -18,7 +19,10 @@ export interface SheetCellStyle {
 }
 
 export interface SheetCell {
+  /** Plain-text/formula source. When `spans` is present it partitions this
+   *  string exactly and carries inline WYSIWYG formatting. */
   v?: string;
+  spans?: RichInlineSpan[];
   style?: SheetCellStyle;
 }
 
@@ -78,7 +82,7 @@ export interface SpreadsheetContent {
 }
 
 export interface ClipboardMatrix {
-  cells: Array<Array<{ v: string; style?: SheetCellStyle }>>;
+  cells: Array<Array<{ v: string; spans?: RichInlineSpan[]; style?: SheetCellStyle }>>;
   cut?: boolean;
   /** Source top-left — used to make pasted relative formula references act
    *  like spreadsheet copy/paste rather than verbatim text duplication. */
@@ -226,6 +230,47 @@ export function emptySpreadsheet(): SpreadsheetContent {
   return { v: 1, sheets: [newSheet()], activeSheet: 0 };
 }
 
+function normRgba(raw: unknown): Rgba | undefined {
+  return Array.isArray(raw) && raw.length === 4 && raw.every(v => Number.isFinite(Number(v)))
+    ? [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])] as Rgba
+    : undefined;
+}
+
+function normInlineStyle(raw: unknown): RichInlineStyle | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const src = raw as RichInlineStyle;
+  const out: RichInlineStyle = {};
+  if (src.family === "inter" || src.family === "jetbrains" || src.family === "hand") out.family = src.family;
+  if (Number.isFinite(src.weight)) out.weight = Math.max(100, Math.min(900, Number(src.weight)));
+  if (typeof src.italic === "boolean") out.italic = src.italic;
+  if (Number.isFinite(src.sizePx)) out.sizePx = Math.max(4, Math.min(96, Number(src.sizePx)));
+  const color = normRgba(src.color);
+  if (color) out.color = color;
+  const highlight = normRgba(src.highlight);
+  if (highlight) out.highlight = highlight;
+  if (typeof src.code === "boolean") out.code = src.code;
+  if (typeof src.underline === "boolean") out.underline = src.underline;
+  if (typeof src.strikethrough === "boolean") out.strikethrough = src.strikethrough;
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function cloneCellSpans(spans: RichInlineSpan[] | undefined): RichInlineSpan[] | undefined {
+  return spans?.map(span => ({
+    text: span.text,
+    style: span.style ? { ...span.style } : undefined,
+  }));
+}
+
+function normalizeCellSpans(raw: unknown, text: string): RichInlineSpan[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const spans = normalizeRichSpans(raw.map((span) => ({
+    text: typeof span?.text === "string" ? span.text : "",
+    style: normInlineStyle(span?.style),
+  })));
+  if (richSpansText(spans) !== text) return undefined;
+  return spans.some(span => span.style) ? spans : undefined;
+}
+
 export function normalizeSpreadsheet(data: unknown): SpreadsheetContent {
   const raw = data as Partial<SpreadsheetContent> | undefined;
   const sheets = Array.isArray(raw?.sheets) && raw!.sheets.length
@@ -246,6 +291,8 @@ function normalizeSheet(raw: Partial<Sheet>, index: number): Sheet {
     if (at.row < 0 || at.col < 0 || at.row >= base.rowCount || at.col >= base.colCount) return;
     const v = typeof cell?.v === "string" ? cell.v : cell?.v == null ? "" : String(cell.v);
     const out: SheetCell = { v };
+    const spans = normalizeCellSpans(cell?.spans, v);
+    if (spans && !v.startsWith("=")) out.spans = spans;
     if (cell?.style && typeof cell.style === "object") out.style = { ...cell.style };
     if (v || out.style) base.cells[cellKey(at.row, at.col)] = out;
   });
@@ -288,8 +335,30 @@ export function setCellInput(sheet: Sheet, row: number, col: number, value: stri
   const key = cellKey(row, col);
   const old = sheet.cells[key];
   if (!value && !old?.style) delete sheet.cells[key];
-  else if (old) old.v = value;
-  else sheet.cells[key] = { v: value };
+  else if (old) {
+    old.v = value;
+    delete old.spans;
+  } else sheet.cells[key] = { v: value };
+  sheet.rowCount = Math.max(sheet.rowCount, Math.min(MAX_ROWS, row + 1));
+  sheet.colCount = Math.max(sheet.colCount, Math.min(MAX_COLS, col + 1));
+}
+
+/** Commit a WYSIWYG inline-edited cell. The concatenated span text remains
+ *  `v` for formulas, chart data, search, copy/paste interop, and caret offsets. */
+export function setCellRich(sheet: Sheet, row: number, col: number, spans: RichInlineSpan[]): void {
+  const normalized = normalizeRichSpans(spans);
+  const value = richSpansText(normalized);
+  const key = cellKey(row, col);
+  const old = sheet.cells[key];
+  const rich = !value.startsWith("=") && normalized.some(span => span.style) ? normalized : undefined;
+  if (!value && !old?.style) delete sheet.cells[key];
+  else if (old) {
+    old.v = value;
+    if (rich) old.spans = cloneCellSpans(rich);
+    else delete old.spans;
+  } else {
+    sheet.cells[key] = { v: value, spans: cloneCellSpans(rich) };
+  }
   sheet.rowCount = Math.max(sheet.rowCount, Math.min(MAX_ROWS, row + 1));
   sheet.colCount = Math.max(sheet.colCount, Math.min(MAX_COLS, col + 1));
 }
@@ -318,6 +387,7 @@ export function clearRange(sheet: Sheet, range: SheetRange, includeStyle = false
       const cell = sheet.cells[key];
       if (!cell) continue;
       delete cell.v;
+      delete cell.spans;
       if (includeStyle) delete cell.style;
       if (!cell.v && !cell.style) delete sheet.cells[key];
     }
@@ -331,7 +401,11 @@ export function copyRange(sheet: Sheet, range: SheetRange, cut = false): Clipboa
     const outRow: ClipboardMatrix["cells"][number] = [];
     for (let col = r.c0; col <= r.c1; col++) {
       const cell = getCell(sheet, row, col);
-      outRow.push({ v: cell?.v ?? "", style: cell?.style ? { ...cell.style } : undefined });
+      outRow.push({
+        v: cell?.v ?? "",
+        spans: cloneCellSpans(cell?.spans),
+        style: cell?.style ? { ...cell.style } : undefined,
+      });
     }
     cells.push(outRow);
   }
@@ -354,6 +428,10 @@ export function pasteMatrix(sheet: Sheet, row: number, col: number, matrix: Clip
       if (!value && !(typeof source !== "string" && source.style) && !old?.style) delete sheet.cells[key];
       else {
         const next: SheetCell = { v: value };
+        if (typeof source !== "string" && source.spans && !value.startsWith("=")) {
+          const spans = cloneCellSpans(source.spans);
+          if (spans && richSpansText(spans) === value) next.spans = spans;
+        }
         if (typeof source !== "string" && source.style) next.style = { ...source.style };
         else if (old?.style) next.style = { ...old.style };
         sheet.cells[key] = next;
@@ -521,7 +599,7 @@ export function sortRange(sheet: Sheet, range: SheetRange, descending = false): 
     const cells: SheetCell[] = [];
     for (let col = r.c0; col <= r.c1; col++) {
       const cell = getCell(sheet, row, col);
-      cells.push(cell ? { v: cell.v, style: cell.style ? { ...cell.style } : undefined } : {});
+      cells.push(cell ? { v: cell.v, spans: cloneCellSpans(cell.spans), style: cell.style ? { ...cell.style } : undefined } : {});
     }
     rows.push(cells);
   }
@@ -539,7 +617,7 @@ export function sortRange(sheet: Sheet, range: SheetRange, descending = false): 
     cells.forEach((cell, ci) => {
       const key = cellKey(r.r0 + ri, r.c0 + ci);
       if (!cell.v && !cell.style) delete sheet.cells[key];
-      else sheet.cells[key] = { v: cell.v, style: cell.style ? { ...cell.style } : undefined };
+      else sheet.cells[key] = { v: cell.v, spans: cloneCellSpans(cell.spans), style: cell.style ? { ...cell.style } : undefined };
     });
   });
 }

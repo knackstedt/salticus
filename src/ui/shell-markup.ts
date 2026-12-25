@@ -322,7 +322,7 @@ export function sidebarMarkup(s: AppState): string {
       <div class="sc-col" data-nav-scroll="1" style="gap:1px;padding:0 6px;flex:1;min-height:0;overflow-y:auto">
         ${pagesHtml}
       </div>`;
-  const insets = systemBarInsets(s.dpr);
+  const insets = systemBarInsets(s.displayDpr);
   const sidebarCssH = Math.max(1, Math.round((s.windowH - insets.top - insets.bottom) / s.dpr));
   return `
     <div class="sc-col" style="height:${sidebarCssH}px;overflow:hidden">

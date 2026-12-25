@@ -9,8 +9,9 @@ import {
 } from "../../src/wb/model";
 import {
   commitSpans, insertSpans, insertSpansAt, lineAtY, lineBaseX, lineForOff,
-  mergeSpans, offsetAtX, rangeAllHave, rangeAttr, richLayout, sliceSpans,
-  spansOf, spliceSpans, stEq, stNorm, styleAt, styleSpans, textStartY,
+  mergeSpans, offsetAtX, rangeAllHave, rangeAttr, richLayout, richStyleToWbPatch,
+  sliceSpans, spansOf, spliceSpans, stEq, stNorm, styleAt, styleSpans, textStartY,
+  wbPatchToRichStyle,
   xInLine,
 } from "../../src/wb/richtext";
 import { textFrame } from "../../src/wb/geometry";
@@ -132,6 +133,17 @@ describe("span ops", () => {
     expect(rangeAttr(sp, 0, 6, s => s.b)).toBe("mixed");
     expect(rangeAttr(sp, 4, 6, s => s.c)).toBeUndefined();
     expect(rangeAttr([S("x", { c: 2 }), S("y", { c: 2 })], 0, 2, s => s.c)).toBe(2);
+  });
+
+  test("pending-style adapter preserves explicit attribute clears", () => {
+    const patch = { c: undefined, h: undefined, f: undefined, px: undefined, b: false };
+    const rich = wbPatchToRichStyle(patch);
+    expect(rich && "colorIndex" in rich).toBe(true);
+    expect(rich?.colorIndex).toBeUndefined();
+    const roundTrip = richStyleToWbPatch(rich);
+    expect(roundTrip && "c" in roundTrip).toBe(true);
+    expect(roundTrip?.c).toBeUndefined();
+    expect(roundTrip?.b).toBe(false);
   });
 
   test("sliceSpans extracts a rich range", () => {

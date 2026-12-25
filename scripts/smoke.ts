@@ -34,13 +34,15 @@ async function key(k: string, mods: Record<string, unknown> = {}): Promise<void>
 
 // Click coords below are authored in logical (CSS-space) px — the same space
 // wb_state's screen coords report. dispatch_click takes buffer px, so scale
-// by the display's devicePixelRatio (app_state.dpr).
+// by the app's effective pixel scale (app_state.dpr = display density × UI zoom).
 let DPR = 1;
 let contentX = 0;
 let contentY = 0;
 
-async function click(x: number, y: number, type = "click"): Promise<void> {
-  await mcp("dispatch_click", { x: x * DPR, y: y * DPR, type });
+async function click(x: number, y: number, type = "click", button?: number): Promise<void> {
+  const args: Record<string, unknown> = { x: x * DPR, y: y * DPR, type };
+  if (button !== undefined) args.button = button;
+  await mcp("dispatch_click", args);
 }
 
 /** Whiteboard canvas coordinates are content-local logical px. The floating
@@ -64,6 +66,32 @@ function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(msg);
 }
 
+type SheetMenuSnapshot = {
+  x: number;
+  y: number;
+  rows?: Array<{ type?: string; label?: string }>;
+};
+
+async function sheetMenuState(): Promise<SheetMenuSnapshot | null> {
+  for (let i = 0; i < 12; i++) {
+    const st = await mcp("sheet_state");
+    const menu = st.menu as SheetMenuSnapshot | null;
+    if (menu) return menu;
+    await Bun.sleep(60);
+  }
+  return null;
+}
+
+async function clickSheetMenuItem(label: string): Promise<void> {
+  const menu = await sheetMenuState();
+  assert(menu?.rows, `menu open for ${label}`);
+  const idx = menu.rows!.findIndex(row => row.label === label);
+  assert(idx >= 0, `menu item ${label} in ${JSON.stringify(menu.rows)}`);
+  let y = menu.y + 6;
+  for (let i = 0; i < idx; i++) y += menu.rows![i]!.type === "sep" ? 9 : 26;
+  await click(menu.x + 28, y + 13);
+}
+
 console.log("smoke: driving running instance via MCP");
 
 const state = await mcp("app_state");
@@ -73,6 +101,35 @@ contentX = initialContentRect.x / DPR;
 contentY = initialContentRect.y / DPR;
 assert(state.pages && Object.keys(state.pages as object).length > 0, "workspace has pages");
 console.log(`  workspace: ${Object.keys(state.pages as object).length} pages, active=${state.activePageId}`);
+
+await check("Ctrl+=/Ctrl+- zoom the whole app UI in 5% steps and Ctrl+0 resets", async () => {
+  const before = await mcp("app_state");
+  const z0 = typeof before.uiZoom === "number" ? before.uiZoom : 1;
+  assert(Math.abs(z0 - 1) < 1e-6, `smoke expects a fresh instance at 100% zoom, got ${z0}`);
+  const r0 = before.contentRect as { x: number; y: number; w: number; h: number };
+  const d0 = before.dpr as number;
+  await key("=", { ctrlKey: true });
+  await Bun.sleep(180);
+  const zoomed = await mcp("app_state");
+  const z1 = zoomed.uiZoom as number;
+  const r1 = zoomed.contentRect as { x: number; y: number; w: number; h: number };
+  const d1 = zoomed.dpr as number;
+  const display = zoomed.displayDpr as number;
+  assert(Math.abs(z1 - (z0 + 0.05)) < 1e-6, `zoom-in state ${z0} -> ${z1}`);
+  assert(Math.abs(d1 - display * z1) < 1e-6, `effective scale ${d1} display=${display} zoom=${z1}`);
+  assert(r1.x >= r0.x && r1.y > r0.y, `chrome did not scale ${JSON.stringify({ before: r0, after: r1 })}`);
+  assert(r1.w / d1 < r0.w / d0, `content CSS width did not shrink ${JSON.stringify({ before: r0, after: r1, d0, d1 })}`);
+  await key("-", { ctrlKey: true });
+  await Bun.sleep(180);
+  const reset = await mcp("app_state");
+  assert(Math.abs((reset.uiZoom as number) - z0) < 1e-6, `zoom-out state ${JSON.stringify(reset.uiZoom)} != ${z0}`);
+  await key("=", { ctrlKey: true });
+  await Bun.sleep(120);
+  await key("0", { ctrlKey: true });
+  await Bun.sleep(180);
+  const zeroed = await mcp("app_state");
+  assert(Math.abs((zeroed.uiZoom as number) - 1) < 1e-6, `Ctrl+0 zoom ${JSON.stringify(zeroed.uiZoom)} != 1`);
+});
 
 let docId = "";
 await check("create doc page", async () => {
@@ -179,16 +236,18 @@ await check("spreadsheet type/copy/paste/chart", async () => {
   await Bun.sleep(250);
   const app = await mcp("app_state");
   const r = app.contentRect as { x: number; y: number };
-  const ox = r.x / DPR;
-  const oy = r.y / DPR;
-  await click(ox + 62, oy + 118); // A1 center (row 1 is frozen)
+  let ox = r.x / DPR;
+  let oy = r.y / DPR;
+  const cellX = (col: number) => ox + 94 + col * 96;
+  const cellY = (row: number) => oy + 135 + row * 26;
+  await click(cellX(0), cellY(0));
   await mcp("dispatch_type", { text: "Month" });
   await key("Enter");
   await ([[0, 1, "Value"], [1, 0, "Jan"], [1, 1, "3"], [2, 0, "Feb"], [2, 1, "4"]] as const)
     .reduce((p, cell) => p.then(() => mcp("sheet_set_cell", { row: cell[0], col: cell[1], text: cell[2] })), Promise.resolve());
   await key("a", { ctrlKey: true });
   await key("c", { ctrlKey: true });
-  await click(ox + 734, oy + 378); // H11, clear of toolbars/charts
+  await click(cellX(7), cellY(10));
   await key("v", { ctrlKey: true });
   await Bun.sleep(500);
   let st = await mcp("sheet_state");
@@ -196,12 +255,171 @@ await check("spreadsheet type/copy/paste/chart", async () => {
   assert(cells.A1?.v === "Month" && cells.H11?.v === "Month" && cells.I13?.v === "4",
     `matrix paste ${JSON.stringify({ a1: cells.A1, h11: cells.H11, i13: cells.I13 })}`);
   assert(st.freezeRows === 1, "first row frozen by default");
-  // Select the used source range again and insert an embedded chart from the toolbar.
+
   await key("a", { ctrlKey: true });
-  await click(ox + 855, oy + 47); // Chart toolbar button in the sheet chrome
+  const chartButtons = ((await mcp("sheet_state")).buttons as { id: string; x: number; y: number; w: number; h: number }[]);
+  const insertMenu = chartButtons.find(b => b.id === "insert-menu");
+  assert(insertMenu, "insert ribbon menu exposed");
+  await click(insertMenu.x + insertMenu.w / 2, insertMenu.y + insertMenu.h / 2);
+  await clickSheetMenuItem("Chart from selection");
   await Bun.sleep(400);
   st = await mcp("sheet_state");
   assert(((st.charts as unknown[]) ?? []).length === 1, `embedded chart ${JSON.stringify(st.charts)}`);
+  const chartControls = (st.chartControls as Array<{ close: { x: number; y: number; w: number; h: number } }>)[0];
+  assert(chartControls?.close.w >= 30 && chartControls.close.h >= 30,
+    `embedded chart close hit target ${JSON.stringify(chartControls)}`);
+  await click(chartControls.close.x + chartControls.close.w / 2, chartControls.close.y + chartControls.close.h / 2);
+  await Bun.sleep(250);
+  st = await mcp("sheet_state");
+  assert(((st.charts as unknown[]) ?? []).length === 0, `chart close control ${JSON.stringify(st.charts)}`);
+  await key("z", { ctrlKey: true });
+  await Bun.sleep(250);
+  st = await mcp("sheet_state");
+  assert(((st.charts as unknown[]) ?? []).length === 1, `chart close undo ${JSON.stringify(st.charts)}`);
+
+  await click(cellX(9), cellY(14));
+  await mcp("dispatch_type", { text: "abcx" });
+  await key("Backspace");
+  await key("Enter");
+  await click(cellX(9), cellY(15));
+  await mcp("dispatch_type", { text: "abc" });
+  await key("ArrowLeft");
+  await key("Delete");
+  await key("Enter");
+  await click(cellX(9), cellY(16));
+  await mcp("dispatch_type", { text: "**Bold** and `code` " });
+  st = await mcp("sheet_state");
+  assert(st.editing?.text?.startsWith("Bold and code")
+    && !st.editing.text.includes("**") && !st.editing.text.includes("`")
+    && st.editing.spans?.some((span: { text?: string; bold?: boolean }) => span.text === "Bold" && span.bold)
+    && st.editing.spans?.some((span: { text?: string; code?: boolean }) => span.text === "code" && span.code),
+    `wysiwyg markdown edit state ${JSON.stringify(st.editing)}`);
+  await key("Enter");
+  await click(cellX(9), cellY(17));
+  await mcp("dispatch_type", { text: "partial format" });
+  for (let i = 0; i < 6; i++) await key("ArrowLeft", { shiftKey: true });
+  st = await mcp("sheet_state");
+  const boldButton = st.buttons?.find((button: { id?: string }) => button.id === "bold");
+  assert(boldButton, `ribbon bold button exposed ${JSON.stringify(st.buttons)}`);
+  await click(boldButton.x + boldButton.w / 2, boldButton.y + boldButton.h / 2);
+  st = await mcp("sheet_state");
+  assert(st.editing, `ribbon format keeps cell editor active ${JSON.stringify(st.editing)}`);
+  await key("i", { ctrlKey: true });
+  st = await mcp("sheet_state");
+  assert(st.editing?.spans?.some((span: { text?: string; bold?: boolean }) => span.text === "format" && span.bold)
+    && st.editing?.spans?.some((span: { text?: string; italic?: boolean }) => span.text === "format" && span.italic),
+    `inline ribbon+keyboard selection formatting ${JSON.stringify(st.editing)}`);
+  await key("Enter");
+  await Bun.sleep(250);
+  st = await mcp("sheet_state");
+  const inputCells = st.cells as Record<string, {
+    v?: string;
+    rich?: { text?: string; spans?: Array<{ text?: string; bold?: boolean; italic?: boolean; code?: boolean }> };
+  }>;
+  assert(inputCells.J15?.v === "abc", `backspace edit ${JSON.stringify(inputCells.J15)}`);
+  assert(inputCells.J16?.v === "ab", `delete edit ${JSON.stringify(inputCells.J16)}`);
+  assert(inputCells.J17?.rich?.text?.startsWith("Bold and code")
+    && inputCells.J17.rich.spans?.some(span => span.text === "Bold" && span.bold)
+    && inputCells.J17.rich.spans?.some(span => span.text === "code" && span.code),
+    `typed rich text ${JSON.stringify(inputCells.J17)}`);
+  assert(inputCells.J18?.rich?.spans?.some(span => span.text === "format" && span.bold && span.italic),
+    `committed inline selection formatting ${JSON.stringify(inputCells.J18)}`);
+
+  await click(cellX(9), cellY(19));
+  await mcp("dispatch_type", { text: "mouse select" });
+  await click(cellX(9) + 30, cellY(19), "mousedown");
+  await click(cellX(9) - 35, cellY(19), "mousemove");
+  await click(cellX(9) - 35, cellY(19), "mouseup");
+  st = await mcp("sheet_state");
+  assert(st.editing && st.editing.caret !== st.editing.anchor,
+    `mouse drag selected cell text ${JSON.stringify(st.editing)}`);
+  await key("u", { ctrlKey: true });
+  st = await mcp("sheet_state");
+  assert(st.editing?.spans?.some((span: { underline?: boolean }) => span.underline),
+    `mouse-selected underline span ${JSON.stringify(st.editing)}`);
+  await key("Enter");
+
+  await click(cellX(9), cellY(20));
+  await mcp("dispatch_type", { text: "local undo" });
+  st = await mcp("sheet_state");
+  assert(st.editing?.text === "local undo", `local undo fixture ${JSON.stringify(st.editing)}`);
+  await key("z", { ctrlKey: true });
+  st = await mcp("sheet_state");
+  assert(st.editing?.text === "", `text-local cell undo ${JSON.stringify(st.editing)}`);
+  await key("z", { ctrlKey: true, shiftKey: true });
+  st = await mcp("sheet_state");
+  assert(st.editing?.text === "local undo", `text-local cell redo ${JSON.stringify(st.editing)}`);
+  await key("Enter");
+
+  // Editing near the bottom intentionally scrolls the grid. Return to the
+  // top before using fixed screen coordinates for high rows again.
+  for (let i = 0; i < 8; i++) await key("ArrowUp", { ctrlKey: true });
+  st = await mcp("sheet_state");
+  assert((st.scrollY as number) === 0, `scroll reset before high-row coordinate steps ${st.scrollY}`);
+
+  await click(cellX(8), cellY(2));
+  await mcp("dispatch_type", { text: "=SUM(foo_bar_)" });
+  for (let i = 0; i < 20; i++) {
+    st = await mcp("sheet_state");
+    if (st.editing?.text === "=SUM(foo_bar_)") break;
+    await Bun.sleep(50);
+  }
+  assert(st.editing?.text === "=SUM(foo_bar_)", `formula edit active ${JSON.stringify(st.editing)}`);
+  await key("Enter");
+  for (let i = 0; i < 20; i++) {
+    st = await mcp("sheet_state");
+    if ((st.cells as Record<string, { v?: string }>).I3?.v) break;
+    await Bun.sleep(50);
+  }
+  assert((st.cells as Record<string, { v?: string }>).I3?.v === "=SUM(foo_bar_)",
+    `formula underscores stay literal ${JSON.stringify((st.cells as Record<string, unknown>).I3)}`);
+
+  await click(cellX(9), cellY(1));
+  await mcp("dispatch_type", { text: "clear me" });
+  for (let i = 0; i < 20; i++) {
+    st = await mcp("sheet_state");
+    if (st.editing?.text === "clear me") break;
+    await Bun.sleep(50);
+  }
+  assert(st.editing?.text === "clear me" && st.editing.row === 1 && st.editing.col === 9,
+    `clear-format edit active ${JSON.stringify(st.editing)}`);
+  await key("Home", { shiftKey: true });
+  await key("b", { ctrlKey: true });
+  await key("Enter");
+  await click(cellX(9), cellY(1));
+  await click(cellX(9), cellY(1), "click", 2);
+  const formatMenu = await sheetMenuState();
+  assert(formatMenu?.rows?.some(row => row.label === "Clear formatting"), `clear formatting menu ${JSON.stringify(formatMenu)}`);
+  await clickSheetMenuItem("Clear formatting");
+  await Bun.sleep(300);
+  st = await mcp("sheet_state");
+  assert(!st.menu, `clear formatting menu action closed menu ${JSON.stringify(st.menu)}`);
+  assert((st.cells as Record<string, { v?: string; rich?: unknown }>).J2?.v === "clear me"
+    && !(st.cells as Record<string, { rich?: unknown }>).J2?.rich,
+    `clear formatting strips inline spans ${JSON.stringify((st.cells as Record<string, unknown>).J2)}`);
+
+  await click(cellX(9), cellY(18));
+  await mcp("dispatch_type", { text: "switch commit" });
+  for (let i = 0; i < 20; i++) {
+    st = await mcp("sheet_state");
+    if (st.editing?.text === "switch commit") break;
+    await Bun.sleep(50);
+  }
+  assert(st.editing?.text === "switch commit" && st.editing.row === 18 && st.editing.col === 9,
+    `switch-commit edit active before page switch ${JSON.stringify(st.editing)}`);
+  await mcp("open_page", { id: docId });
+  await Bun.sleep(350);
+  await mcp("open_page", { id: sheetId });
+  let switched: Record<string, { v?: string }> = {};
+  for (let i = 0; i < 20; i++) {
+    await Bun.sleep(100);
+    st = await mcp("sheet_state");
+    switched = st.cells as Record<string, { v?: string }>;
+    if (switched.J19?.v === "switch commit") break;
+  }
+  const switchMatches = Object.entries(switched).filter(([, cell]) => cell.v === "switch commit");
+  assert(switched.J19?.v === "switch commit",
+    `page switch committed active edit J19=${JSON.stringify(switched.J19)} matches=${JSON.stringify(switchMatches)} keys=${Object.keys(switched).slice(-20).join(",")}`);
 
   const linked = await mcp("create_page", { type: "sheet", title: "Smoke Link Source" });
   linkedSheetId = linked.id as string;
@@ -211,12 +429,13 @@ await check("spreadsheet type/copy/paste/chart", async () => {
   await Bun.sleep(250);
   await mcp("sheet_set_cell", { row: 0, col: 2, text: "=SUM(B2:B3)" });
   await mcp("sheet_set_cell", { row: 1, col: 2, text: "=[[Smoke Link Source]]!A1*2" });
-  await click(ox + 62, oy + 118); // A1
+  await click(cellX(0), cellY(0));
   await key("b", { ctrlKey: true });
   const buttons = ((await mcp("sheet_state")).buttons as { id: string; x: number; y: number; w: number; h: number }[]);
-  const freezeCol = buttons.find(b => b.id === "freeze-col");
-  assert(freezeCol, "freeze-column toolbar button exposed");
-  await click(freezeCol.x + freezeCol.w / 2, freezeCol.y + freezeCol.h / 2);
+  const freezeMenu = buttons.find(b => b.id === "freeze-menu");
+  assert(freezeMenu, "freeze ribbon menu exposed");
+  await click(freezeMenu.x + freezeMenu.w / 2, freezeMenu.y + freezeMenu.h / 2);
+  await clickSheetMenuItem("Freeze columns through A");
   await key("ArrowRight", { ctrlKey: true });
   await key("ArrowRight", { ctrlKey: true });
   await Bun.sleep(300);
@@ -227,7 +446,73 @@ await check("spreadsheet type/copy/paste/chart", async () => {
   assert(styled.A1?.style?.bold === true, `bold style ${JSON.stringify(styled.A1)}`);
   assert(st.freezeCols === 1, `freeze column count ${st.freezeCols}`);
   assert((st.scrollX as number) > 0, `horizontal scroll after frozen column ${st.scrollX}`);
+
+  await mcp("sheet_set_cell", { row: 4, col: 0, text: "**Bold** and `code`" });
+  const appNow = await mcp("app_state");
+  const contentNow = appNow.contentRect as { x: number; y: number };
+  ox = contentNow.x / DPR;
+  oy = contentNow.y / DPR;
+  await click(cellX(0), cellY(0), "click", 2);
+  let menu = await sheetMenuState();
+  assert(menu?.rows?.some(row => row.label === "Copy"), `cell context menu ${JSON.stringify(menu)}`);
+  await key("Escape");
+  await Bun.sleep(140);
+  st = await mcp("sheet_state");
+  assert(!st.menu, `cell context menu dismissed ${JSON.stringify(st.menu)}`);
+  await click(cellX(0), oy + 110, "click", 2);
+  menu = await sheetMenuState();
+  assert(menu?.rows?.some(row => row.label === "Insert column left"), `column context menu ${JSON.stringify(menu)}`);
+  await key("Escape");
+  await Bun.sleep(140);
+  await click(ox + 20, cellY(2), "click", 2);
+  menu = await sheetMenuState();
+  assert(menu?.rows?.some(row => row.label === "Insert row above"), `row context menu ${JSON.stringify(menu)}`);
+  await clickSheetMenuItem("Insert row above");
+  await Bun.sleep(300);
+  st = await mcp("sheet_state");
+  const afterInsert = st.cells as Record<string, { v?: string }>;
+  assert(afterInsert.B4?.v === "4" && !afterInsert.B3?.v,
+    `row insertion moved B3→B4 ${JSON.stringify({ b3: afterInsert.B3, b4: afterInsert.B4 })}`);
   await shot("sheet");
+});
+
+const crossPageIds: string[] = [];
+await check("document and spreadsheet rich clipboard round-trip", async () => {
+  const source = await mcp("create_page", { type: "doc", title: "Smoke Rich Source" });
+  const target = await mcp("create_page", { type: "doc", title: "Smoke Rich Target" });
+  const crossSheet = await mcp("create_page", { type: "sheet", title: "Smoke Rich Clipboard" });
+  crossPageIds.push(source.id as string, target.id as string, crossSheet.id as string);
+  await mcp("open_page", { id: source.id });
+  await Bun.sleep(250);
+  await click(600, 200);
+  await mcp("dispatch_type", { text: "**bold** plain " });
+  await key("a", { ctrlKey: true });
+  await key("c", { ctrlKey: true });
+  await mcp("open_page", { id: crossSheet.id });
+  await Bun.sleep(300);
+  const app = await mcp("app_state");
+  const r = app.contentRect as { x: number; y: number };
+  const ox = r.x / DPR;
+  const oy = r.y / DPR;
+  const cx = ox + 94;
+  const cy = oy + 135;
+  await click(cx, cy);
+  await key("F2");
+  await key("v", { ctrlKey: true });
+  let st = await mcp("sheet_state");
+  assert(st.editing?.spans?.some((span: { text?: string; bold?: boolean }) => span.text === "bold" && span.bold)
+    && !st.editing.text.includes("**"), `doc→sheet rich paste ${JSON.stringify(st.editing)}`);
+  await key("a", { ctrlKey: true });
+  await key("c", { ctrlKey: true });
+  await mcp("open_page", { id: target.id });
+  await Bun.sleep(300);
+  await click(600, 200);
+  await key("v", { ctrlKey: true });
+  await Bun.sleep(250);
+  const ed = await mcp("editor_state");
+  assert((ed.doc as Array<{ spans?: Array<{ t?: string; w?: number }> }>)
+    .some(block => block.spans?.some(span => span.t === "bold" && span.w === 700)),
+    `sheet→doc rich paste ${JSON.stringify((ed.doc as unknown[]).slice(0, 2))}`);
 });
 
 await check("kanban opens spreadsheet and chart representations", async () => {
@@ -501,12 +786,12 @@ await check("persistence: doc saved", async () => {
 
 // Clean up the pages this run created so repeated runs don't pile up clutter.
 await check("cleanup: destroy smoke pages", async () => {
-  for (const id of [docId, boardId, wbId, sheetId, linkedSheetId, chartDocId, boardSheetId, boardChartId]) {
+  for (const id of [docId, boardId, wbId, sheetId, linkedSheetId, chartDocId, boardSheetId, boardChartId, ...crossPageIds]) {
     if (id) await mcp("delete_page", { id, hard: true });
   }
   const st = await mcp("app_state");
   const pages = st.pages as Record<string, unknown>;
-  assert(![docId, boardId, wbId, sheetId, linkedSheetId, chartDocId, boardSheetId, boardChartId, subId].some(id => id && pages[id]), "smoke pages removed");
+  assert(![docId, boardId, wbId, sheetId, linkedSheetId, chartDocId, boardSheetId, boardChartId, subId, ...crossPageIds].some(id => id && pages[id]), "smoke pages removed");
 });
 
 console.log(failures === 0 ? "\nsmoke: all checks passed" : `\nsmoke: ${failures} failure(s)`);

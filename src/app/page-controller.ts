@@ -126,6 +126,17 @@ export function installPageController(views: ViewSurfaces): () => void {
   views.whiteboard.onChange = scheduleWbSave;
   views.sheet.onChange = scheduleSheetSave;
 
+  const deactivateViews = () => {
+    // Active edit sessions must commit into the OUTGOING page model before
+    // pending content is snapshotted/flushed or a different page's content is
+    // loaded. Loading first would both lose the edit and risk writing it into
+    // the incoming document at the same coordinates.
+    views.editor.setActive(false);
+    views.kanban.setActive(false);
+    views.whiteboard.setActive(false);
+    views.sheet.setActive(false);
+  };
+
   const routeViews = () => {
     const s = store.getState();
     const p = s.activePageId ? s.pages[s.activePageId] : null;
@@ -203,6 +214,7 @@ export function installPageController(views: ViewSurfaces): () => void {
       if (pendingSwitch === undefined) return;
       const next = pendingSwitch;
       pendingSwitch = undefined;
+      deactivateViews();
       flushSave();
       currentId = next;
       loadInto(currentId);
@@ -212,6 +224,7 @@ export function installPageController(views: ViewSurfaces): () => void {
   log.info("page-controller", `installed (active=${currentId})`);
 
   return () => {
+    deactivateViews();
     flushSave();
     unsub();
   };

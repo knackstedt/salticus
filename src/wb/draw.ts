@@ -7,12 +7,12 @@
 // emission, dashed polylines, clipped hatching, and convex scanline fills.
 // ============================================================================
 
-import { drawTextChunk, fragmentCorners, type GpuTextPass, type Rgba } from "../text/gpu-text";
+import { fragmentCorners, type GpuTextPass, type Rgba } from "../text/gpu-text";
 import type { RunCache } from "../text/run-cache";
 import { hex, withAlpha } from "../text/color";
 import { INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS } from "../text/format-toolbar";
-import { FALLBACK_FACES } from "../text/fonts";
 import type { TextAtlas, AtlasRegion } from "../text/atlas";
+import { drawTextBaseline, drawTextTop, measureTextWidth } from "../text/rich-text";
 import type { ThemeTokens } from "../app/theme";
 import { wbFontSize, type WbItem } from "./model";
 import {
@@ -287,54 +287,22 @@ export class WbPainter {
     return adv === null ? text.length * size * (font === "hand" ? 0.7 : 0.52) : adv / this.zoom;
   };
 
-  private fallbackChain(): string[] {
-    return FALLBACK_FACES.map(f => f.key).filter(k => this.cache.hasFace(k));
-  }
-
   /** Advance of a string honoring fallback run splits — missing
    *  glyphs measure in the fallback face, not the primary's .notdef.
    *  `sizePx` is physical raster px. */
   private runAdvance(face: string, sizePx: number, str: string): number | null {
-    if (!this.cache.hasFace(face)) return null;
-    let total = 0;
-    this.cache.fallbackPieces(face, sizePx, str, this.fallbackChain()).forEach(p => {
-      total += this.cache.getRun(p.face, sizePx, p.text)?.advance ?? 0;
-    });
-    return total;
+    return measureTextWidth(this.cache, face, sizePx, str, 1);
   }
 
   /** Advance measured at the physical raster size, returned in logical px. */
   private logicalAdvance(face: string, sizePx: number, str: string): number | null {
-    const adv = this.runAdvance(face, sizePx * this.pixelScale, str);
-    return adv === null ? null : adv / this.pixelScale;
-  }
-
-  private snapPx(v: number): number {
-    return Math.round(v * this.pixelScale) / this.pixelScale;
-  }
-
-  /** Draw one glyph-run piece at penX; returns its logical-px advance. */
-  private drawPiece(penX: number, y: number, face: string, sizePx: number, str: string, color: Rgba): number {
-    if (!str) return 0;
-    const scale = this.pixelScale;
-    const rasterSize = sizePx * scale;
-    const chunk = this.cache.getChunk(face, rasterSize, str);
-    if (chunk?.pieces.length) {
-      drawTextChunk(this.pass, this.atlas, chunk, this.snapPx(penX), this.snapPx(y), color, scale);
-    }
-    return (this.cache.getRun(face, rasterSize, str)?.advance ?? 0) / scale;
+    return measureTextWidth(this.cache, face, sizePx, str, this.pixelScale);
   }
 
   /** Draw a text run; x,y = bitmap top-left (logical screen px). Splits
    *  emoji and other uncovered glyphs into fallback-face pieces. */
   text(x: number, y: number, face: string, sizePx: number, str: string, color: Rgba): void {
-    const size = Math.max(4, sizePx);
-    let penX = x;
-    this.cache.fallbackPieces(face, size * this.pixelScale, str, this.fallbackChain()).forEach(p => {
-      // ZWJ pieces ride the primary face — invisible, zero-advance; skip.
-      if (/^\u200D+$/.test(p.text)) return;
-      penX += this.drawPiece(penX, y, p.face, size, p.text, color);
-    });
+    drawTextTop(this.pass, this.cache, this.atlas, x, y, face, sizePx, str, color, this.pixelScale);
   }
 
   /** Convenience: draw `str` so its BASELINE sits at `baselineY` (screen). */
@@ -347,20 +315,7 @@ export class WbPainter {
    *  via chunk.baselineInBitmap. */
   private textAtBaseline(x: number, baselineY: number, face: string,
     sizePx: number, str: string, color: Rgba): number {
-    const size = Math.max(4, sizePx);
-    const scale = this.pixelScale;
-    let penX = x;
-    this.cache.fallbackPieces(face, size * scale, str, this.fallbackChain()).forEach(p => {
-      if (/^\u200D+$/.test(p.text)) return;
-      const rasterSize = size * scale;
-      const chunk = this.cache.getChunk(p.face, rasterSize, p.text);
-      if (chunk?.pieces.length) {
-        drawTextChunk(this.pass, this.atlas, chunk, this.snapPx(penX),
-          this.snapPx(baselineY - chunk.baselineInBitmap / scale), color, scale);
-      }
-      penX += (this.cache.getRun(p.face, rasterSize, p.text)?.advance ?? 0) / scale;
-    });
-    return penX - x;
+    return drawTextBaseline(this.pass, this.cache, this.atlas, x, baselineY, face, sizePx, str, color, this.pixelScale);
   }
 
   /** Advance width of a run at a logical screen-px size. */

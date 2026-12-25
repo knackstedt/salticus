@@ -9,7 +9,7 @@ mock.module("../../src/app/downloads", () => ({
   downloadsDir: () => dir,
 }));
 
-const { activeSheet, emptySpreadsheet, setCellInput, styleSelection } = await import("../../src/sheet/model");
+const { activeSheet, emptySpreadsheet, setCellInput, setCellRich, styleSelection } = await import("../../src/sheet/model");
 const { exportSpreadsheetPdf, exportSpreadsheetXlsx } = await import("../../src/sheet/export");
 
 function fixture() {
@@ -23,6 +23,13 @@ function fixture() {
   setCellInput(sheet, 2, 1, "4");
   setCellInput(sheet, 3, 0, "Total");
   setCellInput(sheet, 3, 1, "=SUM(B2:B3)");
+  setCellInput(sheet, 4, 0, "**Bold** `code`");
+  setCellRich(sheet, 5, 0, [
+    { text: "Real " },
+    { text: "bold", style: { weight: 700 } },
+    { text: " " },
+    { text: "code", style: { code: true } },
+  ]);
   styleSelection(sheet, { r0: 0, c0: 0, r1: 0, c1: 1 }, { bold: true, bg: [0.3, 0.4, 0.9, 0.2] });
   sheet.charts.push({ id: "chart", type: "bar", title: "Demo", x: 0, y: 0, w: 420, h: 280, source: { kind: "range", range: "A1:B3" } });
   return book;
@@ -42,6 +49,14 @@ test("XLSX export writes a real workbook archive", async () => {
   expect(ws!.getCell("B4").value).toMatchObject({ formula: "SUM(B2:B3)", result: 7 });
   expect(ws!.getCell("A1").font?.bold).toBe(true);
   expect(ws!.views?.[0]).toMatchObject({ state: "frozen", ySplit: 1 });
+  const rich = ws!.getCell("A5").value as ExcelJS.CellRichTextValue;
+  expect(rich.richText.map(part => part.text).join("")).toBe("Bold code");
+  expect(rich.richText.find(part => part.text === "Bold")?.font?.bold).toBe(true);
+  expect(rich.richText.find(part => part.text === "code")?.font?.name).toBe("JetBrains Mono");
+  const real = ws!.getCell("A6").value as ExcelJS.CellRichTextValue;
+  expect(real.richText.map(part => part.text).join("")).toBe("Real bold code");
+  expect(real.richText.find(part => part.text === "bold")?.font?.bold).toBe(true);
+  expect(real.richText.find(part => part.text === "code")?.font?.name).toBe("JetBrains Mono");
 });
 
 test("PDF export writes a multipage PDF including chart output", async () => {

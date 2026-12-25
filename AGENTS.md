@@ -49,13 +49,18 @@
   DownDraft projects leave stale/alien entries — probe `app_state` to
   confirm an instance is salticus before driving it.
 - `app_state.contentRect`/window dimensions are buffer px, while
-  editor-surface geometry is logical px (`rect / dpr`). `dispatch_click`
-  expects buffer px — author script coordinates in logical px and multiply
-  by `dpr` at dispatch time.
+  editor-surface geometry is logical px (`rect / dpr`). `app_state.dpr` is
+  the effective pixel scale (`displayDpr × uiZoom` from browser-style
+  Ctrl/Cmd+= / Ctrl+- app zoom), not the raw display density. Ctrl/Cmd+0
+  resets app zoom; on a whiteboard it also preserves the canvas camera-reset
+  shortcut. `dispatch_click` expects buffer px — author script coordinates in
+  logical px and multiply by `dpr` at dispatch time.
 - Whiteboard interactions: `SALTICUS_PID=<pid> bun run scripts/wb-harness.ts`.
   This is the isolated/cumulative regression harness; scenarios create fresh
   boards and author canvas coordinates in content-local logical px. Keep
-  x coordinates clear of the floating props panel (roughly x<250,y>58).
+  x coordinates clear of the floating props panel (roughly x<250,y>58). The
+  image-insertion scenario needs the app launched with `DD_DIALOGS_MOCK=1`
+  and `DD_DIALOGS_MOCK_PATH` pointing at a real PNG.
 
 
 ## Android packaging / on-device verification
@@ -378,6 +383,32 @@ feature is actually user-visible.
   charts, and XLSX/PDF export. MCP hooks: `sheet_state`, `sheet_type_text`,
   `sheet_set_cell`. Smoke coverage lives in `scripts/smoke.ts` under
   "spreadsheet type/copy/paste/chart" and the board/chart integration checks.
+- Spreadsheet chrome is canvas-rendered: the grouped toolbar uses prioritized
+  overflow plus tooltip titles, and right-clicking cells/row headers/column
+  headers opens a custom menu for clipboard, chart insertion, sorting,
+  insertion/deletion, freezing, auto-fit, and clearing. `sheet_state.menu`
+  exposes menu rows/geometry for MCP tests.
+- Cell inline editing is true WYSIWYG rich text. `SheetCell.v` remains the
+  concatenated plain text/formula source, while optional `SheetCell.spans`
+  must partition it exactly and carry inline style overrides. Active cell
+  editing has text-local undo/redo snapshots; workbook undo remains the
+  commit-boundary history. The shared
+  editing core is `src/text/rich-edit.ts`; measurement/rendering is
+  `src/text/rich-text.ts`. The document editor, whiteboard text adapter, and
+  spreadsheet cell editor all use those span/mutation/shortcut operations.
+  `sheetRichSpans`/`sheetDisplayRichSpans` are only compatibility for
+  pre-WYSIWYG markdown-ish saves — do not reintroduce raw-marker editing.
+  Inline copy serializes through the document markdown clipboard codec and
+  inline paste parses the same representation (including HTML→markdown when
+  offered), while internal clip payloads preserve markdown-inexpressible
+  attributes. XLSX export maps spans to Excel richText; PDF export draws
+  equivalent inline runs, and chart category/series labels use plain text.
+  The rich-text module also owns fallback-aware measuring/drawing primitives
+  used by WbPainter — extend it rather than forking another glyph-run path.
+- Page switches must deactivate surfaces (committing active edit sessions)
+  before snapshotting/flushing the outgoing page or loading incoming content.
+  Reversing that order loses in-progress sheet/whiteboard edits or can write
+  them into the incoming page.
 - Kanban integrations are in `src/sheet/integrations.ts` / `kanban.ts`:
   boards can materialize as spreadsheet rows (a snapshot page) or open a
   standalone live chart document referencing the board by stable page id.

@@ -8,6 +8,9 @@
 // ============================================================================
 
 import { blockText, type Block, type BlockKind, type Span, type TextStyle } from "./model";
+import {
+  matchRichInlineShortcut, richInlineMarkerLen, styleRichRange,
+} from "../text/rich-edit";
 
 export interface BlockShortcut {
   /** Marker text at offset 0 (without the trailing space). */
@@ -47,62 +50,29 @@ export function matchBlockShortcut(textBeforeCaret: string, kind: BlockKind):
 
 // ── Inline markdown ─────────────────────────────────────────────────────────
 
-const INLINE_RE = /(\*\*|__|\*|_|~~|`)([^\n]*?)\1$/;
-
 /** If the text just before the caret ends in a closed inline pattern
  *  (e.g. "**bold**"), return its span so the caller can split spans and
  *  apply the style. Triggered after typing a space or punctuation. */
 export function matchInlineShortcut(textBeforeCaret: string): { start: number; end: number; style: Partial<TextStyle> } | null {
-  const m = textBeforeCaret.match(INLINE_RE);
-  if (!m || m.index === undefined) return null;
-  const inner = m[2]!;
-  if (!inner || !inner.trim()) return null;
-  const marker = m[1]!;
-  const style: Partial<TextStyle> =
-    marker === "**" || marker === "__" ? { weight: 700 } :
-    marker === "*" || marker === "_" ? { italic: true } :
-    marker === "~~" ? { strikethrough: true } :
-    { code: true };
-  return {
-    start: m.index,
-    end: m.index + m[0].length,
-    style,
-    // inner range = start + marker.len .. end - marker.len — caller derives
-  };
+  return matchRichInlineShortcut(textBeforeCaret);
 }
 
 export function inlineMarkerLen(textBeforeCaret: string): number {
-  const m = textBeforeCaret.match(INLINE_RE);
-  return m ? m[1]!.length : 0;
+  return richInlineMarkerLen(textBeforeCaret);
 }
 
 /** Split block.spans to apply `patch` over [start,end) of block text.
  *  Returns true if anything changed. */
 export function styleRange(b: { spans: Span[] }, start: number, end: number, patch: Partial<TextStyle>): boolean {
   if (start >= end) return false;
-  const out: Span[] = [];
-  let pos = 0;
-  let changed = false;
-  for (const sp of b.spans) {
-    const s0 = pos;
-    const s1 = pos + sp.text.length;
-    if (s1 <= start || s0 >= end) {
-      out.push(sp);
-    } else {
-      if (s0 < start) {
-        out.push({ text: sp.text.slice(0, start - s0), style: sp.style });
-      }
-      const mid0 = Math.max(s0, start);
-      const mid1 = Math.min(s1, end);
-      out.push({ text: sp.text.slice(mid0 - s0, mid1 - s0), style: { ...sp.style, ...patch } });
-      changed = true;
-      if (s1 > end) {
-        out.push({ text: sp.text.slice(end - s0), style: sp.style });
-      }
-    }
-    pos = s1;
-  }
-  b.spans = out.filter((s) => s.text.length > 0);
+  const before = b.spans;
+  const next = styleRichRange(before, start, end, patch).map(span => ({
+    text: span.text,
+    style: { ...span.style },
+  }));
+  const changed = next.length !== before.length || next.some((span, i) =>
+    span.text !== before[i]?.text || JSON.stringify(span.style) !== JSON.stringify(before[i]?.style ?? {}));
+  b.spans = next;
   return changed;
 }
 

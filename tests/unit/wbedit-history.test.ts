@@ -129,6 +129,17 @@ describe("whiteboard text-edit history", () => {
     expect(s.editing?.itemId).toBe(it.id);
   });
 
+
+  test("typed inline markdown uses the shared autoformat core", () => {
+    const s = surface();
+    const it = textItem(s, true);
+    s.insertEditTextPublic("**bold** ");
+    expect(it.text).toBe("bold ");
+    expect(it.spans?.[0]?.text).toBe("bold");
+    expect(it.spans?.[0]?.st?.b).toBe(true);
+    expect(s.editing?.caret).toBe(5);
+  });
+
   test("backspace and caret arrows never split surrogate pairs", () => {
     const s = surface();
     const it = textItem(s, true);

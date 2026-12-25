@@ -38,18 +38,20 @@ import {
   hex, withAlpha,
 } from "./draw";
 import {
-  commitSpans, connectorTextLayout, insertSpans, insertSpansAt, lineAtY, lineBaseX, lineForOff,
-  offsetAtX, rangeAllHave, rangeAttr, richLayout, sliceSpans, spansOf, spliceSpans,
-  stNorm, styleAt, styleSpans, textStartY, xInLine,
+  commitSpans, connectorTextLayout, lineAtY, lineBaseX, lineForOff,
+  offsetAtX, rangeAllHave, rangeAttr, richLayout, sliceSpans, spansOf,
+  richSpansToWb, richStyleToWbPatch, textStartY,
+  wbPatchToRichStyle, wbSpansToRich, xInLine,
   type SpanField,
 } from "./richtext";
+import { InlineRichTextEditor, type RichInlineStyle, type RichTextFormat } from "../text/rich-edit";
 import { wbSvg, wbBounds } from "./svg";
 import { WbImageCache, loadAsset, loadAssetBase64, saveImageAsset, saveAsset } from "./assets";
 import { captureWebshot, normalizeWebUrl, webshotAvailable } from "./webshot";
 import type { WebUiContext, WebUiViewHandle } from "@downdraft/engine/modules/webui";
 import { wbVectorPdfBytes } from "./pdf";
 import { cropRgba, pdfFromRgba } from "./raster";
-import { clipboardGet, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
+import { clipboardGet, clipboardGetRich, clipboardSet, clipboardSetFile, clipboardSetImage } from "../app/clipboard";
 import {
   INLINE_HIGHLIGHT_COLORS, INLINE_TEXT_COLORS, formatBarWidth,
   renderChoicePopover, renderFormatBar, renderTonePopover,
@@ -63,6 +65,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { downloadsDir } from "../app/downloads";
 import { IS_ANDROID, textInputWindow } from "../app/ime";
+import { parseInline, serializeInline } from "../editor/clipmd";
+import { htmlToMarkdown } from "../editor/htmlmd";
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -1589,8 +1593,6 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private handleKey(e: KeyboardEvent): boolean {
     const k = e.key;
     const ctrl = e.ctrlKey || e.metaKey;
-    if (ctrl && (k === "=" || k === "+")) { this.zoomStepBy(0.05); return true; }
-    if (ctrl && k === "-") { this.zoomStepBy(-0.05); return true; }
     if (this.editing) return this.editKey(e);
 
     if (k === " " && !ctrl) {
@@ -2186,6 +2188,28 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     return spansOf(it, this.editing!.field as SpanField);
   }
 
+  /** Run one mutation through the shared inline rich-text editor, then write
+   *  spans/caret/pending state back into the whiteboard session. Whiteboard
+   *  layout, hit-testing, and history stay surface-owned; the editing algebra
+   *  (selection replacement, style inheritance, markdown autoformat, pending
+   *  marks, and toggles) is the same core used by spreadsheet cells and the
+   *  document editor. */
+  private withInlineEditor<T>(fn: (editor: InlineRichTextEditor) => T): T | null {
+    const e = this.editing;
+    const it = this.editItem();
+    if (!e || !it || !this.spanField()) return null;
+    const field = e.field as SpanField;
+    const editor = new InlineRichTextEditor(wbSpansToRich(spansOf(it, field)), e.caret);
+    editor.anchor = Math.max(0, Math.min(editor.text.length, e.anchor));
+    editor.pending = wbPatchToRichStyle(e.pending);
+    const result = fn(editor);
+    commitSpans(it, field, richSpansToWb(editor.spans));
+    e.caret = editor.caret;
+    e.anchor = editor.anchor;
+    e.pending = richStyleToWbPatch(editor.pending);
+    return result;
+  }
+
   insertEditTextPublic(s: string): void { this.insertEditText(s); }
 
   private insertEditText(s: string, kind?: string): void {
@@ -2201,20 +2225,13 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
     this.mutateEdit(kind ?? (lo === hi ? "type" : "replace"), () => {
       if (this.spanField()) {
-        const it = this.editItem()!;
-        const field = e.field as SpanField;
-        let spans = spliceSpans(spansOf(it, field), lo, hi - lo);
-        // Typed text inherits the left neighbor's style, plus any armed
-        // (collapsed-caret) format toggles — like the doc editor's pending.
-        const typing = stNorm({ ...styleAt(spans, lo), ...e.pending });
-        spans = insertSpans(spans, lo, s, typing);
-        commitSpans(it, field, spans);
+        this.withInlineEditor(editor => editor.insertText(s, { autoformat: kind !== "paste" }));
       } else {
         const t = this.editText();
         this.setEditText(t.slice(0, lo) + s + t.slice(hi));
+        e.caret = lo + s.length;
+        e.anchor = e.caret;
       }
-      e.caret = lo + s.length;
-      e.anchor = e.caret;
     });
     this.blinkT = 0;
     this.dirty();
@@ -2229,9 +2246,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     if (!n) return false;
     return this.mutateEdit("delete", () => {
       if (this.spanField()) {
-        const it = this.editItem()!;
-        const field = e.field as SpanField;
-        commitSpans(it, field, spliceSpans(spansOf(it, field), at, n));
+        this.withInlineEditor(editor => editor.deleteRange(at, at + n));
       } else {
         const t = this.editText();
         this.setEditText(t.slice(0, at) + t.slice(at + n));
@@ -2252,26 +2267,17 @@ export class WhiteboardSurface implements ScreenUiCompositor {
    *  typing style on a collapsed caret. Mixed selections toggle ON first. */
   private applyMark(k: WbMark): void {
     if (!this.spanField()) return;
+    const format: RichTextFormat = k === "b" ? "bold" : k === "i" ? "italic" :
+      k === "u" ? "underline" : k === "s" ? "strike" : "code";
     const e = this.editing!;
-    const it = this.editItem()!;
-    const field = e.field as SpanField;
-    const spans = spansOf(it, field);
-    const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
-    const has = (st: WbSpanStyle) => !!st[k];
-    if (lo === hi) {
-      const inherited = has(styleAt(spans, lo));
-      const cur = e.pending?.[k] !== undefined ? !!e.pending[k] : inherited;
-      const next = !cur;
-      const p: Partial<WbSpanStyle> = { ...e.pending };
-      if (next === inherited) delete p[k]; else p[k] = next;
-      e.pending = Object.keys(p).length ? p : null;
+    if (e.caret === e.anchor) {
+      this.withInlineEditor(editor => editor.toggleFormat(format));
       this.blinkT = 0;
       this.dirty();
       return;
     }
-    const all = rangeAllHave(spans, lo, hi, has);
     this.mutateEdit("format", () => {
-      commitSpans(it, field, styleSpans(spans, lo, hi, { [k]: !all } as Partial<WbSpanStyle>));
+      this.withInlineEditor(editor => editor.toggleFormat(format));
     });
     this.dirty();
   }
@@ -2280,20 +2286,19 @@ export class WhiteboardSurface implements ScreenUiCompositor {
    *  override so the span inherits the item default again. */
   private applySpanAttr(k: "c" | "h" | "f" | "px", v: number | WbFont | undefined): void {
     if (!this.spanField()) return;
+    const patch: RichInlineStyle = {};
+    if (k === "c") patch.colorIndex = v as number | undefined;
+    else if (k === "h") patch.highlightIndex = v as number | undefined;
+    else if (k === "f") patch.family = v ? (v === "mono" ? "jetbrains" : v as "inter" | "hand") : undefined;
+    else patch.sizePx = v as number | undefined;
     const e = this.editing!;
-    const it = this.editItem()!;
-    const field = e.field as SpanField;
     if (e.caret === e.anchor) {
-      const p: Partial<WbSpanStyle> = { ...e.pending };
-      if (v === undefined) delete p[k]; else (p as Record<string, unknown>)[k] = v;
-      e.pending = Object.keys(p).length ? p : null;
+      this.withInlineEditor(editor => editor.applyStylePatch(patch));
       this.dirty();
       return;
     }
-    const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
     this.mutateEdit("format", () => {
-      commitSpans(it, field, styleSpans(spansOf(it, field), lo, hi,
-        { [k]: v } as Partial<WbSpanStyle>));
+      this.withInlineEditor(editor => editor.applyStylePatch(patch));
     });
     this.dirty();
   }
@@ -2302,13 +2307,13 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private clearFormat(): void {
     if (!this.spanField()) return;
     const e = this.editing!;
-    if (e.caret === e.anchor) { e.pending = null; this.dirty(); return; }
-    const it = this.editItem()!;
-    const field = e.field as SpanField;
-    const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
+    if (e.caret === e.anchor) {
+      this.withInlineEditor(editor => editor.clearFormatting());
+      this.dirty();
+      return;
+    }
     this.mutateEdit("format", () => {
-      commitSpans(it, field, styleSpans(spansOf(it, field), lo, hi,
-        { b: false, i: false, u: false, s: false, m: false, c: undefined, h: undefined, f: undefined, px: undefined }));
+      this.withInlineEditor(editor => editor.clearFormatting());
     });
     this.dirty();
   }
@@ -2341,11 +2346,13 @@ export class WhiteboardSurface implements ScreenUiCompositor {
   private editCopy(cut: boolean): void {
     const e = this.editing!;
     const t = this.editSelText();
-    this.clipSet(t);
     const lo = Math.min(e.caret, e.anchor), hi = Math.max(e.caret, e.anchor);
-    this.lastTextClip = this.spanField() && t
-      ? { text: t, spans: sliceSpans(this.editSpans(), lo, hi) }
-      : null;
+    const spans = this.spanField() && t ? sliceSpans(this.editSpans(), lo, hi) : [];
+    const clipText = spans.length
+      ? serializeInline(wbSpansToRich(spans).map(span => ({ text: span.text, style: span.style ?? {} })))
+      : t;
+    this.clipSet(clipText);
+    this.lastTextClip = spans.length ? { text: clipText, spans } : null;
     if (cut && this.deleteSel()) this.dirty();
   }
 
@@ -2416,19 +2423,26 @@ export class WhiteboardSurface implements ScreenUiCompositor {
           if (e.shiftKey) { this.applyMark("s"); return true; }
           this.editCopy(true); return true;
         case "v": {
+          const clip = clipboardGetRich();
           // oxlint-disable-next-line no-control-regex — strip control chars
-          const t = this.clipGet().replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+          const t = clip.text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
           if (!t) return true;
-          if (this.spanField() && this.lastTextClip?.text === t) {
+          const internal = this.lastTextClip;
+          if (this.spanField() && internal?.text === t) {
             // In-place re-paste restores the copied span styles.
-            const it = this.editItem()!;
-            const field = ed.field as SpanField;
-            const lo = Math.min(ed.caret, ed.anchor), hi = Math.max(ed.caret, ed.anchor);
             this.mutateEdit("paste", () => {
-              let spans = spliceSpans(spansOf(it, field), lo, hi - lo);
-              spans = insertSpansAt(spans, lo, this.lastTextClip!.spans);
-              commitSpans(it, field, spans);
-              ed.caret = lo + t.length; ed.anchor = ed.caret;
+              this.withInlineEditor(editor => editor.insertSpans(wbSpansToRich(internal.spans)));
+            });
+            this.blinkT = 0;
+            this.dirty();
+          } else if (this.spanField()) {
+            // Cross-editor rich text travels as markdown on the plain-text
+            // clipboard; HTML offers use the document editor's HTML→md path.
+            const source = clip.html ? (htmlToMarkdown(clip.html) ?? t) : t;
+            this.mutateEdit("paste", () => {
+              this.withInlineEditor(editor => editor.insertSpans(
+                parseInline(source).map(span => ({ text: span.text, style: span.patch })),
+              ));
             });
             this.blinkT = 0;
             this.dirty();
@@ -3181,10 +3195,6 @@ export class WhiteboardSurface implements ScreenUiCompositor {
 
   private zoomStep(k: number): void {
     this.zoomSetCentered(this.wb.cam.zoom * k);
-  }
-
-  private zoomStepBy(delta: number): void {
-    this.zoomSetCentered(this.wb.cam.zoom + delta);
   }
 
   private zoomReset(): void {

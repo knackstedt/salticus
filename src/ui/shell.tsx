@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import type { HtmlUiContext, OsrDomEvent, UiPanelHandle } from "@downdraft/engine/modules/html-ui";
 import type { AppContext } from "@downdraft/engine/app/main";
 import { createLogger } from "@downdraft/engine/util/logger";
-import { store, type AppState, type PageType } from "../app/store";
+import { effectivePixelScale, store, type AppState, type PageType } from "../app/store";
 import { activatePage, canReorderPage, closeAllTabs, closeOtherTabs, closeTab, createPage, deletePage, destroyPage, duplicatePage, openPage, renamePage, reorderPage, restorePage, toggleExpanded, toggleFavorite, undoPageReorder } from "../app/actions";
 import { clipboardSet } from "../app/clipboard";
 import { chromeCss, tokens, type ThemeTokens } from "../app/theme";
@@ -153,21 +153,23 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   const s0 = store.getState();
   const W = ctx.surface.width;
   const H = ctx.surface.height;
-  // Buffer px per CSS px — panels get zoom=dpr so doc CSS px are logical px,
-  // and chrome rect dims scale up to stay logical-sized.
+  // Panel rects are buffer px. `displayDpr` is the physical density; the
+  // store's `dpr` is the effective pixel scale after browser-style app zoom.
   const dpr0 = ctx.surface.clientWidth > 0 ? ctx.surface.width / ctx.surface.clientWidth : 1;
+  const scale0 = effectivePixelScale(dpr0, s0.uiZoom);
   const insets0 = systemBarInsets(dpr0);
   const sw = s0.sidebarCollapsed ? 0 : s0.sidebarWidth;
   const th = s0.topbarHeight;
   store.setState({
     windowW: W,
     windowH: H,
-    dpr: dpr0,
+    displayDpr: dpr0,
+    dpr: scale0,
     contentRect: {
-      x: sw * dpr0,
-      y: insets0.top + th * dpr0,
-      w: W - sw * dpr0,
-      h: H - insets0.top - insets0.bottom - th * dpr0,
+      x: sw * scale0,
+      y: insets0.top + th * scale0,
+      w: W - sw * scale0,
+      h: H - insets0.top - insets0.bottom - th * scale0,
     },
   });
 
@@ -189,27 +191,29 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
 
   const sidebar = ui.mount(
     wrap(pageCss(t, fontFaces) + sidebarMarkup(st), "sidebar"),
-    { id: "sidebar", rect: { x: 0, y: insets0.top, w: sw * dpr0, h: H - insets0.top - insets0.bottom }, z: 10, scale: rasterScale, zoom: dpr0, smoothWheel: true },
+    { id: "sidebar", rect: { x: 0, y: insets0.top, w: sw * scale0, h: H - insets0.top - insets0.bottom }, z: 10, scale: rasterScale, zoom: scale0, smoothWheel: true },
   );
   const topbar = ui.mount(
     wrap(pageCss(t, fontFaces) + topbarMarkup(st, tabStripStart), "topbar"),
-    { id: "topbar", rect: { x: sw * dpr0, y: insets0.top, w: W - sw * dpr0, h: th * dpr0 }, z: 10, scale: rasterScale, zoom: dpr0 },
+    { id: "topbar", rect: { x: sw * scale0, y: insets0.top, w: W - sw * scale0, h: th * scale0 }, z: 10, scale: rasterScale, zoom: scale0 },
   );
 
   function layout() {
     const s = store.getState();
     const w = s.windowW, h = s.windowH, d = s.dpr;
-    const insets = systemBarInsets(d);
+    const insets = systemBarInsets(s.displayDpr);
     // Panel rects are buffer px — sidebarWidth/topbarHeight are logical px.
     const sw = s.sidebarCollapsed ? 0 : s.sidebarWidth;
     sidebar.setRect({ x: 0, y: insets.top, w: sw * d, h: h - insets.top - insets.bottom }, d);
     topbar.setRect({ x: sw * d, y: insets.top, w: w - sw * d, h: s.topbarHeight * d }, d);
-    store.setState({
-      contentRect: {
-        x: sw * d, y: insets.top + s.topbarHeight * d,
-        w: w - sw * d, h: h - insets.top - insets.bottom - s.topbarHeight * d,
-      },
-    });
+    const contentRect = {
+      x: sw * d, y: insets.top + s.topbarHeight * d,
+      w: w - sw * d, h: h - insets.top - insets.bottom - s.topbarHeight * d,
+    };
+    const cr = s.contentRect;
+    if (cr.x !== contentRect.x || cr.y !== contentRect.y || cr.w !== contentRect.w || cr.h !== contentRect.h) {
+      store.setState({ contentRect });
+    }
     refreshNavRects(false);
   }
 
@@ -226,7 +230,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   const CTX_ROOT = `<div id="ctxroot" style="width:100%;height:100%"></div>`;
   const menu = ui.mount(
     `<div class="sc-col" style="width:100%;height:100%">${pageCss(t, fontFaces)}${CTX_ROOT}</div>`,
-    { id: "ctxmenu", rect: { x: 0, y: 0, w: 0, h: 0 }, z: 60, scale: rasterScale, zoom: dpr0 },
+    { id: "ctxmenu", rect: { x: 0, y: 0, w: 0, h: 0 }, z: 60, scale: rasterScale, zoom: scale0 },
   );
   menu.onEvent((ev) => {
     if (ev.t === "contextmenu" || (ev.t === "keydown" && ev.k === "Escape")) closeCtxMenu();
@@ -603,13 +607,14 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     const cur = chromeSnapshot(s);
     const structuralSame = chromeStructuralEqual(prevChrome, cur);
     const collapsedChanged = s.sidebarCollapsed !== prevChrome.sidebarCollapsed;
+    const scaleChanged = cur.dpr !== prevChrome.dpr;
     const activeChanged = cur.activePageId !== prevChrome.activePageId;
     if (!structuralSame) {
       const win = tabStripWindow(s, tabStripStart, false);
       const pinnedActiveOffscreen = cur.openTabs !== prevChrome.openTabs
         && win.activeIndex >= 0 && !win.activeInRequested;
       prevChrome = cur;
-      if (collapsedChanged) layout();
+      if (collapsedChanged || scaleChanged) layout();
       rerender(activeChanged || pinnedActiveOffscreen);
       return;
     }
@@ -640,7 +645,12 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   ui.onResize((w, h, dpr) => {
     // onResize reports CSS px — panel rects/contentRect are buffer px.
     const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
-    store.setState({ windowW: bw, windowH: bh, dpr });
+    store.setState({
+      windowW: bw,
+      windowH: bh,
+      displayDpr: dpr,
+      dpr: effectivePixelScale(dpr, store.getState().uiZoom),
+    });
     closeCtxMenu();
     layout();
   });

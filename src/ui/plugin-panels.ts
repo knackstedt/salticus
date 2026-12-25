@@ -61,6 +61,10 @@ function contentRectBuffer() {
   return { x: s.contentRect.x, y: s.contentRect.y, w: s.contentRect.w, h: s.contentRect.h, dpr: s.dpr };
 }
 
+function chromeRasterScale(): number {
+  return panelRasterScale(store.getState().displayDpr);
+}
+
 /** Web panels fill the content area: titlebar strip + browser below. */
 function webPanelRects() {
   const b = contentRectBuffer();
@@ -107,7 +111,7 @@ function mountMarkupPanel(id: string, pluginId: string, def: PanelDef): LivePane
   const handle = uiCtx.mount(html, {
     id: `ppanel-${id}`,
     rect: { x: mr.x, y: mr.y, w: mr.w, h: mr.h },
-    z: zBase++, scale: panelRasterScale(mr.dpr), zoom: mr.dpr, smoothWheel: true,
+    z: zBase++, scale: chromeRasterScale(), zoom: mr.dpr, smoothWheel: true,
   });
   return { id, pluginId, kind: def.kind, ui: handle, title: def.title, closed: false };
 }
@@ -151,7 +155,7 @@ function mountWebBar(lp: LivePanel): UiPanelHandle | undefined {
   const bar = uiCtx.mount(html, {
     id: `ppbar-${lp.id}`,
     rect: rects.bar,
-    z: zBase++, scale: panelRasterScale(s.dpr), zoom: s.dpr,
+    z: zBase++, scale: chromeRasterScale(), zoom: s.dpr,
   });
   // Address bar: track keystrokes, navigate on Enter, and follow browser-
   // initiated navigations (links, redirects, history buttons). While the
@@ -360,7 +364,7 @@ async function modalImpl(pluginId: string, opts: { title: string; fields: ModalF
   const x = r.x * r.dpr + (r.w * r.dpr - w * r.dpr) / 2;
   const y = r.y * r.dpr + 40;
   const handle = uiCtx.mount(html, {
-    id, rect: { x, y, w: w * r.dpr, h: h * r.dpr }, z: 90, scale: panelRasterScale(r.dpr), zoom: r.dpr,
+    id, rect: { x, y, w: w * r.dpr, h: h * r.dpr }, z: 90, scale: chromeRasterScale(), zoom: r.dpr,
   });
 
   return new Promise((resolve) => {
@@ -402,7 +406,7 @@ function showToast(message: string, kind: "info" | "error" = "info"): void {
   const handle = uiCtx.mount(html, {
     id,
     rect: { x: (r.x + r.w - w - 16) * r.dpr, y: (r.y + r.h - h - 16) * r.dpr, w: w * r.dpr, h: h * r.dpr },
-    z: 95, scale: panelRasterScale(r.dpr), zoom: r.dpr,
+    z: 95, scale: chromeRasterScale(), zoom: r.dpr,
   });
   const t = setTimeout(() => { try { (handle as unknown as { dispose?: () => void }).dispose?.(); } catch { /* ignore */ } }, 4200);
   (t as unknown as { unref?: () => void }).unref?.();

@@ -350,22 +350,30 @@ await check("camera zoom, pan, hit projection, grid toggle", async () => {
   await scenario("camera", async () => {
     await drawShape("r", 380, 150, 500, 240);
     const r0 = (await detail())[0]!;
-    await key("=", { ctrlKey: true });
+    await key("=");
     let st = await wb();
     const z0 = (st.cam as { zoom: number }).zoom;
-    assert(Math.abs(z0 - 1.05) < 1e-6, `ctrl+= zoom ${z0}`);
-    await key("-", { ctrlKey: true });
+    assert(Math.abs(z0 - 1.25) < 1e-6, `= zoom ${z0}`);
+    await key("-");
     st = await wb();
     const z1 = (st.cam as { zoom: number }).zoom;
-    assert(Math.abs(z1 - 1) < 1e-6, `ctrl+- zoom reset ${z1}`);
-    await key("-", { ctrlKey: true });
+    assert(Math.abs(z1 - 1) < 1e-6, `- zoom reset ${z1}`);
+    await key("-");
     st = await wb();
     const z2 = (st.cam as { zoom: number }).zoom;
-    assert(Math.abs(z2 - 0.95) < 1e-6, `ctrl+- zoom ${z2}`);
-    await key("=", { ctrlKey: true });
+    assert(Math.abs(z2 - 0.8) < 1e-6, `- zoom ${z2}`);
+    await key("=");
     st = await wb();
     const z3 = (st.cam as { zoom: number }).zoom;
-    assert(Math.abs(z3 - 1) < 1e-6, `ctrl+= zoom reset ${z3}`);
+    assert(Math.abs(z3 - 1) < 1e-6, `= zoom reset ${z3}`);
+    await key("=");
+    st = await wb();
+    const z4 = (st.cam as { zoom: number }).zoom;
+    assert(Math.abs(z4 - 1.25) < 1e-6, `= camera zoom before Ctrl+0 ${z4}`);
+    await key("0", { ctrlKey: true });
+    st = await wb();
+    const z5 = (st.cam as { zoom: number }).zoom;
+    assert(Math.abs(z5 - 1) < 1e-6, `Ctrl+0 camera zoom reset ${z5}`);
 
     await key("h");
     await drag(800, 500, 860, 545, 3);

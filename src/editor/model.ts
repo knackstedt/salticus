@@ -9,6 +9,7 @@
 import type { Rgba } from "../text/gpu-text";
 import type { FontFamily } from "../text/fonts";
 import type { WbContent } from "../wb/model";
+import { deleteRichRange, splitRichSpansAt, type RichInlineSpan } from "../text/rich-edit";
 
 export interface TextStyle {
   family: FontFamily;
@@ -194,44 +195,23 @@ export function newBlockId(): string {
   return `b${(nextId++).toString(36)}${Date.now().toString(36).slice(-4)}`;
 }
 
-/** Remove `count` utf16 units of text starting at `off` from a block's spans. */
+function docSpans(spans: RichInlineSpan[]): Span[] {
+  return spans.map(span => ({ text: span.text, style: { ...span.style } }));
+}
+
+/** Remove `count` utf16 units of text starting at `off` from a block's spans.
+ *  The span-partition surgery is shared with the spreadsheet and whiteboard
+ *  inline editors; this wrapper only preserves the document model's mutable
+ *  block shape. */
 export function spliceSpans(b: { spans: Span[] }, off: number, count: number): void {
-  const end = off + count;
-  let pos = 0;
-  const out: Span[] = [];
-  for (const sp of b.spans) {
-    const s0 = pos;
-    const s1 = pos + sp.text.length;
-    if (s1 <= off || s0 >= end) {
-      out.push(sp);
-    } else {
-      const keepStart = Math.max(0, off - s0);
-      const delEnd = Math.min(sp.text.length, end - s0);
-      const text = sp.text.slice(0, keepStart) + sp.text.slice(delEnd);
-      if (text) out.push({ text, style: sp.style });
-    }
-    pos = s1;
-  }
-  b.spans = out;
+  b.spans = docSpans(deleteRichRange(b.spans, off, off + count));
 }
 
 /** Split spans at `off`: the block keeps the head, the tail is returned. */
 export function takeSpansFrom(b: { spans: Span[] }, off: number): Span[] {
-  const tail: Span[] = [];
-  let pos = 0;
-  const keep: Span[] = [];
-  for (const sp of b.spans) {
-    const s1 = pos + sp.text.length;
-    if (off >= s1) { keep.push(sp); }
-    else if (off <= pos) { tail.push(sp); }
-    else {
-      keep.push({ text: sp.text.slice(0, off - pos), style: sp.style });
-      tail.push({ text: sp.text.slice(off - pos), style: sp.style });
-    }
-    pos = s1;
-  }
-  b.spans = keep;
-  return tail;
+  const [head, tail] = splitRichSpansAt(b.spans, off);
+  b.spans = docSpans(head);
+  return docSpans(tail);
 }
 
 /** Default style for a block kind (base — theme colors applied by caller). */
