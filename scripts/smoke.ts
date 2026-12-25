@@ -113,6 +113,47 @@ await check("undo", async () => {
   await key("z", { ctrlKey: true });
 });
 
+await check("down arrow on the last editor line reaches line end", async () => {
+  await mcp("doc_write", { id: docId, markdown: "first\n\nlast line" });
+  await mcp("open_page", { id: docId });
+  await Bun.sleep(250);
+  await click(500, 160);
+  await key("End", { ctrlKey: true });
+  await key("Home");
+  await key("ArrowDown");
+  let st = await mcp("editor_state");
+  const caret = st.caret as { block: number; offset: number };
+  assert(caret.block === 1 && caret.offset === "last line".length,
+    `plain down caret ${JSON.stringify(caret)}`);
+  await key("Home");
+  await key("ArrowDown", { shiftKey: true });
+  st = await mcp("editor_state");
+  const selCaret = st.caret as { block: number; offset: number };
+  const anchor = st.anchor as { block: number; offset: number } | null;
+  assert(selCaret.block === 1 && selCaret.offset === "last line".length &&
+    anchor?.block === 1 && anchor.offset === 0,
+    `shift-down selection ${JSON.stringify({ caret: selCaret, anchor })}`);
+
+  await mcp("doc_write", {
+    id: docId,
+    markdown: "| left | right |\n| --- | --- |\n| abc | def |",
+  });
+  await mcp("open_page", { id: docId });
+  await Bun.sleep(250);
+  const app = await mcp("app_state");
+  const r = app.contentRect as { x: number; y: number };
+  const d = typeof app.dpr === "number" && app.dpr > 0 ? app.dpr : DPR;
+  await click(r.x / d + 140, r.y / d + 114);
+  st = await mcp("editor_state");
+  assert((st.tableCaret as { row?: number } | null)?.row === 1,
+    `bottom table cell ${JSON.stringify(st.tableCaret)}`);
+  await key("Home");
+  await key("ArrowDown");
+  st = await mcp("editor_state");
+  assert((st.tableCaret as { offset?: number } | null)?.offset === "abc".length,
+    `table down caret ${JSON.stringify(st.tableCaret)}`);
+});
+
 let boardId = "";
 let sheetId = "";
 let chartDocId = "";

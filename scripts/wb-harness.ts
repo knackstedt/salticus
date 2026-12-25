@@ -230,6 +230,25 @@ await check("text editing, unicode, rich spans, bound text", async () => {
     assert(item.text === "ab styled", `text mismatch ${JSON.stringify(item.text)}`);
     assert((item.spans?.length ?? 0) >= 1, `formatting spans missing ${JSON.stringify(item.spans)}`);
 
+    await key("t");
+    await click(430, 300);
+    await mcp("wb_type_text", { text: "first" });
+    await key("Enter");
+    await mcp("wb_type_text", { text: "last line" });
+    await key("Home");
+    await key("ArrowDown");
+    st = await wb();
+    const multiLen = "first\nlast line".length;
+    assert((st.editing as { caret: number } | null)?.caret === multiLen,
+      `down on last text line ${JSON.stringify(st.editing)}`);
+    await key("Home");
+    await key("ArrowDown", { shiftKey: true });
+    st = await wb();
+    const ed = st.editing as { caret: number; anchor: number } | null;
+    assert(ed?.caret === multiLen && ed.anchor === "first\n".length,
+      `shift-down on last text line ${JSON.stringify(ed)}`);
+    await key("Escape");
+
     // Bound text on a rectangle.
     await drawShape("r", 670, 140, 810, 230);
     const r = (await detail()).find(i => i.kind === "rect")!;

@@ -2601,7 +2601,7 @@ export class WhiteboardSurface implements ScreenUiCompositor {
     const f = g.frame;
     const { line, li } = lineForOff(lay, e.caret);
     const next = lay.lines[li + dir];
-    if (!next) return e.caret;
+    if (!next) return dir > 0 ? line.end : e.caret;
     const targetW = lineBaseX(g.item, field, f, line, lay) + xInLine(line, e.caret, this.measure);
     return offsetAtX(next, targetW - lineBaseX(g.item, field, f, next, lay), this.measure);
   }

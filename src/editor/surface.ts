@@ -2092,21 +2092,27 @@ export class EditorSurface implements ScreenUiCompositor {
       const shape = this.tableShape(pos);
       const row = pos.row + dir;
       if (!shape || row < 0 || row >= shape.rows) {
-        if (dir > 0 && pos.block >= this.doc.blocks.length - 1) return;
-        this.goalX = found.cell.x + TABLE_CELL_PAD_X + gx;
-        this.deactivateTable();
-        if (dir > 0) this.moveLine(1, false);
-        else this.moveLine(-1, false);
-        return;
+        if (dir > 0 && pos.block >= this.doc.blocks.length - 1) {
+          const line = found.cell.layout.lines[Math.max(0, li)];
+          this.tableCaret = { ...pos, offset: line ? line.blockEnd : pos.offset };
+          this.tableCaretBias = "prev";
+        } else {
+          this.goalX = found.cell.x + TABLE_CELL_PAD_X + gx;
+          this.deactivateTable();
+          if (dir > 0) this.moveLine(1, false);
+          else this.moveLine(-1, false);
+          return;
+        }
+      } else {
+        const nextCell = this.tableCellLayout({ ...pos, row });
+        if (!nextCell) return;
+        const lines = nextCell.cell.layout.lines;
+        const target = dir > 0 ? lines[0] : lines[lines.length - 1];
+        const off = target ? this.layouter.offsetNearX(target, gx) : 0;
+        this.tableAnchor = null; // no cross-cell selection yet
+        this.tableCaret = { block: pos.block, row, col: pos.col, offset: off };
+        this.tableCaretBias = target && off === target.blockStart ? "next" : "prev";
       }
-      const nextCell = this.tableCellLayout({ ...pos, row });
-      if (!nextCell) return;
-      const lines = nextCell.cell.layout.lines;
-      const target = dir > 0 ? lines[0] : lines[lines.length - 1];
-      const off = target ? this.layouter.offsetNearX(target, gx) : 0;
-      this.tableAnchor = null; // no cross-cell selection yet
-      this.tableCaret = { block: pos.block, row, col: pos.col, offset: off };
-      this.tableCaretBias = target && off === target.blockStart ? "next" : "prev";
     }
     this.tableGoalX = gx;
     this.blinkT = 0;
@@ -4243,10 +4249,11 @@ export class EditorSurface implements ScreenUiCompositor {
       this.blinkT = 0;
       return;
     }
+    const atLastLine = dir > 0 && li === this.layout.lines.length - 1;
     const target = this.layout.lines[clamp(li + dir, 0, this.layout.lines.length - 1)]!;
     const cr = this.layouter.caretRect(this.layout, this.caret, this.caretBias);
     const gx = this.goalX ?? cr.x;
-    const off = this.layouter.offsetNearX(target, gx);
+    const off = atLastLine ? target.blockEnd : this.layouter.offsetNearX(target, gx);
     if (this.doc.blocks[target.block]?.kind === "table" &&
       this.enterTableBlock(target.block, dir, gx)) {
       if (this.tableCaret) {
