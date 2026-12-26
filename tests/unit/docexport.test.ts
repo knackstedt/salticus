@@ -53,6 +53,22 @@ describe("paginateDocLayout", () => {
     expect(paginateDocLayout(layout)).toEqual([{ start: 0, end: 1000, first: true }]);
   });
 
+  test("padded block bottoms are content and preferred break points", () => {
+    const padded = layoutOf(1);
+    padded.blocks = [{ block: 0, y: 0, height: 34 }];
+    padded.height = 38;
+    expect(paginateDocLayout(padded, 50, 50)).toEqual([{ start: 0, end: 34, first: true }]);
+
+    const twoBlocks = layoutOf(2, 20);
+    twoBlocks.lines[1]!.y = 44;
+    twoBlocks.blocks = [
+      { block: 0, y: 0, height: 34 },
+      { block: 1, y: 44, height: 20 },
+    ];
+    twoBlocks.height = 68;
+    expect(paginateDocLayout(twoBlocks, 35, 35)[0]).toEqual({ start: 0, end: 34, first: true });
+  });
+
   test("slices tall tables at row boundaries", () => {
     const layout: DocLayout = {
       lines: [line(0, 90)],

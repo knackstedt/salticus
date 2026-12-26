@@ -381,7 +381,7 @@ function drawBody(canvas: SoftCanvas, doc: Doc, layout: DocLayout, cache: RunCac
     const by = oy + lb.y;
     const block = doc.blocks[lb.block]!;
     if (block.kind === "codeblock") {
-      canvas.roundedRect(8, by - 4, pageW - 16, lb.height + 8, 8, theme.codeBg);
+      canvas.roundedRect(ox, by, layout.width, lb.height, 8, theme.codeBg);
     } else if (block.kind === "callout") {
       canvas.roundedRect(8, by - 4, pageW - 16, lb.height + 8, 8, theme.calloutBg);
     } else if (block.kind === "quote") {
@@ -489,6 +489,7 @@ export function paginateDocLayout(layout: DocLayout,
   const out: DocPageSlice[] = [];
   let contentHeight = 0;
   layout.lines.forEach((line) => { contentHeight = Math.max(contentHeight, line.y + line.height); });
+  layout.blocks.forEach((block) => { contentHeight = Math.max(contentHeight, block.y + block.height); });
   if (contentHeight <= 0) contentHeight = layout.height;
   if (contentHeight <= 0) return [{ start: 0, end: 0, first: true }];
   for (let start = 0, first = true, guard = 0; start < contentHeight - 0.01 && guard < 10000; guard++) {
@@ -500,6 +501,12 @@ export function paginateDocLayout(layout: DocLayout,
       layout.lines.forEach((line) => {
         if (line.y >= start - 0.01 && line.y + line.height <= limit + 0.01) {
           breakY = Math.max(breakY, line.y + line.height);
+        }
+      });
+      layout.blocks.forEach((block) => {
+        const bottom = block.y + block.height;
+        if (bottom >= start - 0.01 && bottom <= limit + 0.01) {
+          breakY = Math.max(breakY, bottom);
         }
       });
       // Tables occupy one structural line, but row boundaries are safe break

@@ -20,7 +20,8 @@ mock.module("../../src/text/fonts", () => ({
   bundledFacePath: (key: string) => key.startsWith("inter:") ? new URL("../../assets/fonts/Inter-Regular.ttf", import.meta.url).pathname : null,
   faceKey: () => "f",
 }));
-const { DocLayouter } = await import("../../src/editor/layout");
+const { DocLayouter, CODE_BLOCK_PAD_X, CODE_BLOCK_PAD_Y } = await import("../../src/editor/layout");
+const { highlightLine, darkSyntax } = await import("../../src/editor/highlight");
 
 const ADV = 8;
 const WIDTH = 200;
@@ -191,6 +192,63 @@ describe("soft-wrap caret affinity", () => {
   });
 });
 
+
+describe("syntax highlighting comment tokens", () => {
+  const base = { family: "jetbrains", weight: 400, italic: false, sizePx: 13 } as TextStyle;
+
+  test("bash long flags are not swallowed as comments", () => {
+    const spans = highlightLine("--region us-east-2 \\", "bash", base, darkSyntax);
+    expect(spans.some(s => s.style.color === darkSyntax.comment)).toBe(false);
+    expect(spans.find(s => s.text.includes("region"))?.style.color).toBe(darkSyntax.plain);
+  });
+
+  test("bash hash and TypeScript slashes still mark comments", () => {
+    expect(highlightLine("# comment", "bash", base, darkSyntax)[0]?.style.color).toBe(darkSyntax.comment);
+    expect(highlightLine("// comment", "ts", base, darkSyntax)[0]?.style.color).toBe(darkSyntax.comment);
+  });
+});
+
+describe("codeblock layout padding", () => {
+  const stubCache = {
+    hasFace: () => false,
+    fallbackPieces: (_face: string, _size: number, text: string) => [{ face: "f", text, start: 0 }],
+    getRun: (_face: string, _size: number, text: string) => shape(text.length),
+  } as unknown as RunCache;
+  const layouter = new DocLayouter(stubCache);
+  const theme = {
+    bg: [1, 1, 1, 1], text: [0, 0, 0, 1], textMuted: [0.5, 0.5, 0.5, 1],
+    caret: [0, 0, 0, 1], selection: [0, 0, 1, 0.2], codeBg: [0.9, 0.9, 0.9, 1],
+    codeText: [0, 0, 0, 1], calloutBg: [0.9, 0.9, 0.9, 1], quoteBar: [0, 0, 0, 1],
+    divider: [0.8, 0.8, 0.8, 1], bulletColor: [0.5, 0.5, 0.5, 1],
+    toolbarBg: [1, 1, 1, 1], toolbarText: [0, 0, 0, 1], link: [0, 0, 1, 1],
+    syntax: {} as never,
+  };
+
+  test("padding is part of the laid block geometry", () => {
+    const out = layouter.layout({
+      blocks: [{ id: "c", kind: "codeblock" as const, spans: [{ text: "alpha", style: {} }], lang: "ts" }],
+    }, 160, theme);
+    const line = out.lines[0]!;
+    const block = out.blocks[0]!;
+    expect(line.y).toBe(CODE_BLOCK_PAD_Y);
+    expect(line.indent).toBe(CODE_BLOCK_PAD_X);
+    expect(line.segments[0]!.x).toBe(CODE_BLOCK_PAD_X);
+    expect(block.y).toBe(0);
+    expect(block.height).toBeCloseTo(line.height + CODE_BLOCK_PAD_Y * 2);
+  });
+
+  test("bottom padding hit-tests back into the codeblock", () => {
+    const out = layouter.layout({
+      blocks: [
+        { id: "c", kind: "codeblock" as const, spans: [{ text: "alpha", style: {} }], lang: "ts" },
+        { id: "p", kind: "paragraph" as const, spans: [{ text: "after", style: {} }] },
+      ],
+    }, 160, theme);
+    const block = out.blocks[0]!;
+    const hit = layouter.posAtWithBias(out, CODE_BLOCK_PAD_X, block.y + block.height - 1);
+    expect(hit.pos.block).toBe(0);
+  });
+});
 
 // ── Structured table layout ────────────────────────────────────────────────
 

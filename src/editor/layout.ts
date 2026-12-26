@@ -107,9 +107,11 @@ export interface SelRect {
 // Applied to the font's real ascent+descent (~1.21em for Inter) — lands body
 // text at ≈1.5em leading.
 const LINE_SPACING = 1.25;   // × (ascent + descent)
-const CODE_SPACING = 1.38;
+const CODE_SPACING = 1.15;
 const BLOCK_GAP = 4;         // px between blocks — writer-tight, not double-spaced
 const H_GAP = 8;             // extra gap around headings
+export const CODE_BLOCK_PAD_X = 12;
+export const CODE_BLOCK_PAD_Y = 10;
 export const INDENT = 26;           // list/quote indent
 export const TABLE_CELL_PAD_X = 10;
 export const TABLE_CELL_PAD_Y = 7;
@@ -150,9 +152,11 @@ export class DocLayouter {
     for (let bi = 0; bi < doc.blocks.length; bi++) {
       const block = doc.blocks[bi]!;
       const blockY = y;
-      const indent = (block.kind === "bullet" || block.kind === "number" ||
-        block.kind === "todo" || block.kind === "quote") ? INDENT : 0;
-      const avail = Math.max(40, width - indent);
+      const isCodeblock = block.kind === "codeblock";
+      const insetX = isCodeblock ? CODE_BLOCK_PAD_X : 0;
+      const indent = ((block.kind === "bullet" || block.kind === "number" ||
+        block.kind === "todo" || block.kind === "quote") ? INDENT : 0) + insetX;
+      const avail = Math.max(40, width - indent - insetX);
 
       if (block.kind === "table") {
         const table = this.layoutTable(block, width, theme, bi, y);
@@ -184,6 +188,8 @@ export class DocLayouter {
         y += h + BLOCK_GAP;
         continue;
       }
+
+      if (isCodeblock) y += CODE_BLOCK_PAD_Y;
 
       const runs = this.blockRuns(block, theme);
       const lineH = lineHeightFor(block, runs);
@@ -332,6 +338,8 @@ export class DocLayouter {
         });
         y += lineH;
       }
+
+      if (isCodeblock) y += CODE_BLOCK_PAD_Y;
 
       blocks.push({ block: bi, y: blockY, height: y - blockY });
       const isHead = block.kind === "h1" || block.kind === "h2" || block.kind === "h3";
@@ -616,7 +624,12 @@ export class DocLayouter {
       const mid = (lo + hi) >> 1;
       if (py < lines[mid]!.y + lines[mid]!.height) hi = mid; else lo = mid + 1;
     }
-    const line = lines[lo]!;
+    let line = lines[lo]!;
+    if (py < line.y && lo > 0) {
+      const prev = lines[lo - 1]!;
+      const prevBlock = layout.blocks[prev.block];
+      if (prevBlock && py < prevBlock.y + prevBlock.height) line = prev;
+    }
     const segs = line.segments;
     const edgeBias = (offset: number): LineBias => offset === line.blockStart ? "next" : "prev";
     if (segs.length === 0) return { pos: { block: line.block, offset: line.blockStart }, bias: edgeBias(line.blockStart) };

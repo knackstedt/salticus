@@ -4459,16 +4459,21 @@ export class EditorSurface implements ScreenUiCompositor {
       const by = oy + lb.y;
       if (by + lb.height < viewTop || by > viewBot) continue;
       const block = this.doc.blocks[lb.block]!;
+      const isCodeblock = block.kind === "codeblock";
+      const decoX = isCodeblock ? ox : this.rect.x + 8;
+      const decoY = isCodeblock ? by : by - 4;
+      const decoW = isCodeblock ? this.layout.width : this.rect.w - 16;
+      const decoH = isCodeblock ? lb.height : lb.height + 8;
       if (block.kind === "codeblock") {
-        p.roundedRect(this.rect.x + 8, by - 4, this.rect.w - 16, lb.height + 8, 8, t.codeBg);
+        p.roundedRect(decoX, decoY, decoW, decoH, 8, t.codeBg);
       } else if (block.kind === "callout") {
-        p.roundedRect(this.rect.x + 8, by - 4, this.rect.w - 16, lb.height + 8, 8, t.calloutBg);
+        p.roundedRect(decoX, decoY, decoW, decoH, 8, t.calloutBg);
       } else if (block.kind === "quote") {
         p.roundedRect(ox + INDENT - 14, by + 4, 3, lb.height - 8, 1.5, t.quoteBar);
       }
       // Block drag — tint the source block so it reads as "picked up".
       if (this.blockDrag && this.blockDrag.src === lb.block) {
-        p.roundedRect(this.rect.x + 8, by - 4, this.rect.w - 16, lb.height + 8, 8,
+        p.roundedRect(decoX, decoY, decoW, decoH, 8,
           [t.caret[0], t.caret[1], t.caret[2], 0.10]);
       }
 
@@ -4477,7 +4482,7 @@ export class EditorSurface implements ScreenUiCompositor {
       if (this.flashAnim && this.flashAnim.block === block.id) {
         const fade = 1 - clamp01((this.time - this.flashAnim.t0) / FLASH_DUR);
         if (fade > 0) {
-          p.roundedRect(this.rect.x + 8, by - 4, this.rect.w - 16, lb.height + 8, 8,
+          p.roundedRect(decoX, decoY, decoW, decoH, 8,
             [t.caret[0], t.caret[1], t.caret[2], 0.16 * fade]);
         }
       }

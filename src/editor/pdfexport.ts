@@ -314,7 +314,7 @@ function drawBody(pdf: PdfContext, doc: Doc, layout: DocLayout, cache: RunCache,
     const by = oy + lb.y;
     const block = doc.blocks[lb.block]!;
     if (block.kind === "codeblock") {
-      rr(pdf, 8, by - 4, pageW - 16, lb.height + 8, 8, theme.codeBg);
+      rr(pdf, ox, by, layout.width, lb.height, 8, theme.codeBg);
     } else if (block.kind === "callout") {
       rr(pdf, 8, by - 4, pageW - 16, lb.height + 8, 8, theme.calloutBg);
     } else if (block.kind === "quote") {

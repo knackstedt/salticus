@@ -67,7 +67,29 @@ function langOf(lang?: string): string {
   return l in KEYWORDS ? l : "ts";
 }
 
-const TOKEN = /(\/\/[^\n]*|--[^\n]*|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`)|(\b\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?\b)|(\b[A-Za-z_$][\w$]*\b)|(\n)|([^\sA-Za-z0-9_$]+)|(\s+)/g;
+function tokenRegex(commentPrefix: string | null): RegExp {
+  const comment = commentPrefix ? `${commentPrefix}[^\\n]*` : `(?!)`;
+  return new RegExp(`(${comment})|("(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\\\n])*\`)|(\\b\\d[\\d_]*(?:\\.[\\d_]+)?(?:[eE][+-]?\\d+)?\\b)|(\\b[A-Za-z_$][\\w$]*\\b)|(\\n)|([^\\sA-Za-z0-9_$]+)|(\\s+)`, "g");
+}
+
+const TOKEN_CACHE = new Map<string, RegExp>();
+function tokenizerFor(commentPrefix: string | null): RegExp {
+  const key = commentPrefix ?? "";
+  let re = TOKEN_CACHE.get(key);
+  if (!re) {
+    re = tokenRegex(commentPrefix);
+    TOKEN_CACHE.set(key, re);
+  }
+  return re;
+}
+
+function commentPrefixFor(lang: string | undefined, langKey: string): string | null {
+  const raw = (lang ?? "").toLowerCase();
+  if (raw === "sql" || raw === "lua" || raw === "haskell") return "--";
+  if (langKey === "py" || langKey === "bash") return "#";
+  if (langKey === "json") return null;
+  return "//";
+}
 
 /** Highlight one line; returns styled sub-spans (resolved styles — they're
  *  built over the caller's resolved base, not model deltas). */
@@ -84,14 +106,14 @@ export function highlightLine(text: string, lang: string | undefined, base: Text
   };
 
   if (!text) return spans;
-  TOKEN.lastIndex = 0;
+  const token = tokenizerFor(commentPrefixFor(lang, langKey));
+  token.lastIndex = 0;
   let m: RegExpExecArray | null;
   let prevWord = false;
-  while ((m = TOKEN.exec(text))) {
+  while ((m = token.exec(text))) {
     const [full, comment, str, num, word, nl, punct, ws] = m;
     if (comment !== undefined) {
-      if (langKey === "json" && full.startsWith("--")) push(full, pal.plain);
-      else push(full, pal.comment);
+      push(full, pal.comment);
     } else if (str !== undefined) {
       push(full, pal.string);
     } else if (num !== undefined) {
