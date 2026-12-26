@@ -274,8 +274,8 @@ export interface CollectionHandle {
 }
 
 export interface LibraryApi {
-  /** Open/create a collection rooted at a user-chosen folder. */
-  openCollection(def: { id: string; label: string }): Promise<CollectionHandle | null>;
+  /** Open/create a collection rooted at its configured or default folder. */
+  openCollection(def: { id: string; label: string; defaultRoot?: string }): Promise<CollectionHandle | null>;
   collectionRoot(id: string): string | null;
   importFile(col: string, srcPath: string, provenance: Provenance, opts?: { move?: boolean; tags?: string[] }): Promise<LibItem>;
   importBytes(col: string, bytes: Uint8Array, filename: string, provenance: Provenance, opts?: { tags?: string[] }): Promise<LibItem>;

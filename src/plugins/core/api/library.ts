@@ -104,14 +104,17 @@ export function buildLibraryApi(ctx: ApiBuildContext): LibraryApi {
   return {
     async openCollection(def): Promise<CollectionHandle | null> {
       need(ctx, "library.write");
-      // The root folder comes from the plugin's own settings — the plugin
-      // is expected to have run its folder-picker flow already.
+      // The root folder comes from the plugin's settings, falling back to
+      // the collection default and only then to the folder picker.
       const { buildSettingsApi } = await import("./services");
       const settings = buildSettingsApi(ctx);
       const key = `library.${def.id}.root`;
       let root = settings.get<string>(key);
+      if (!root && def.defaultRoot) {
+        root = def.defaultRoot;
+        settings.set(key, root);
+      }
       if (!root) {
-        // Prompt once through the folder picker.
         const { buildUiApi } = await import("./ui");
         const ui = buildUiApi(ctx);
         const picked = await ui.pickFolder(`Choose a folder for ${def.label}`);

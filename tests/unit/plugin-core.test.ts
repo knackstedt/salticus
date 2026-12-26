@@ -3,6 +3,7 @@ import { validateManifest, permissionHash, PLUGIN_PERMISSIONS } from "../../src/
 import { RpcEndpoint } from "../../src/plugins/core/rpc";
 import { registry } from "../../src/plugins/core/registry";
 import { resetLibraryForTests } from "../../src/plugins/core/api/library";
+import { assetsDir, musicDir } from "../../src/app/user-dirs";
 import { buildPluginAPI } from "../../src/plugins/core/api";
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -217,4 +218,50 @@ describe("library service", () => {
 
     rmSync(root, { recursive: true, force: true });
   });
+
+  test("default collection root avoids the folder picker", async () => {
+    resetLibraryForTests();
+    const defaultRoot = join("/var/tmp", `salticus-lib-default-test-${process.pid}`);
+    rmSync(defaultRoot, { recursive: true, force: true });
+
+    const disposers: (() => void)[] = [];
+    const api = buildPluginAPI({
+      pluginId: "lib-default",
+      granted: new Set(["library.write", "library.read"]),
+      mode: "inproc",
+      disposers,
+    });
+    let picked = false;
+    const g = globalThis as Record<string, unknown>;
+    const prior = g.downdraft;
+    g.downdraft = {
+      pickFolder: async () => {
+        picked = true;
+        return null;
+      },
+    };
+    try {
+      const col = await api.library.openCollection({ id: "defaults", label: "Defaults", defaultRoot });
+      expect(col?.root).toBe(defaultRoot);
+      expect(api.settings.get<string>("library.defaults.root")).toBe(defaultRoot);
+      expect(picked).toBe(false);
+    } finally {
+      if (prior === undefined) delete g.downdraft;
+      else g.downdraft = prior;
+      rmSync(defaultRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("library directory defaults use home assets plus XDG music", () => {
+    const home = join("/var/tmp", `salticus-xdg-home-test-${process.pid}`);
+    const configHome = join(home, ".config");
+    mkdirSync(configHome, { recursive: true });
+    writeFileSync(join(configHome, "user-dirs.dirs"), 'XDG_MUSIC_DIR="$HOME/Audio"\n');
+    expect(assetsDir(home)).toBe(join(home, "Assets"));
+    expect(musicDir(home, { configHome, useCommand: false })).toBe(join(home, "Audio"));
+    writeFileSync(join(configHome, "user-dirs.dirs"), 'XDG_DESKTOP_DIR="$HOME/Desktop"\n');
+    expect(musicDir(home, { configHome, useCommand: false })).toBe(join(home, "Music"));
+    rmSync(home, { recursive: true, force: true });
+  });
+
 });

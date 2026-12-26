@@ -505,8 +505,9 @@ feature is actually user-visible.
 - The library service (`src/plugins/core/api/library.ts`) enforces provenance
   on every import — sourceUrl+accessedAt are mandatory; sidecars are written
   as `<file>.attribution.json` beside the item. Collection roots are
-  per-plugin settings (`library.<col>.root`) chosen via folder picker or the
-  plugins' `<plugin>__configure` MCP tool.
+  per-plugin settings (`library.<col>.root`). Builtins default assets to
+  `~/Assets` and music to the XDG Music directory or `~/Music`; custom roots
+  are chosen through the plugins' `<plugin>__configure` MCP tool.
 - Panels: `src/ui/plugin-panels.ts` implements the UiHostBridge — markup
   panels rewrite plugin `data-action`s into the namespaced `ppanel` verb;
   web panels expose their WebViewHandle as `.webView` on the panel handle.

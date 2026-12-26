@@ -10,6 +10,7 @@
 
 import type { PluginActivateFn, SalticusPluginAPI, PanelHandle, WebViewHandle } from "../../core/api/types";
 import type { NavNode } from "../../core/registry";
+import { assetsDir } from "../../../app/user-dirs";
 
 const COLLECTION = "assets";
 const SECTION = "library";
@@ -210,8 +211,8 @@ async function importFromPage(api: SalticusPluginAPI): Promise<void> {
 }
 
 const activate: PluginActivateFn = async (api) => {
-  // Collection — prompt for a root on first use.
-  const root = await api.library.openCollection({ id: COLLECTION, label: "Asset Library" });
+  // Collection — default to ~/Assets unless the user configured another root.
+  const root = await api.library.openCollection({ id: COLLECTION, label: "Asset Library", defaultRoot: assetsDir() });
 
   api.ui.registerNavSection({
     id: SECTION,
@@ -284,7 +285,7 @@ const activate: PluginActivateFn = async (api) => {
   });
   api.mcp.registerTool({
     name: "configure",
-    description: "Set the library root folder (otherwise a folder-picker is shown). Params: root",
+    description: "Set the library root folder (default: ~/Assets). Params: root",
     inputSchema: { type: "object", properties: { root: { type: "string" } }, required: ["root"] },
     handler: async (p) => {
       api.settings.set("library.assets.root", String(p.root));

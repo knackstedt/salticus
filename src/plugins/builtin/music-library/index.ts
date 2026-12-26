@@ -10,6 +10,7 @@
 
 import type { PluginActivateFn, SalticusPluginAPI, PanelHandle, WebViewHandle } from "../../core/api/types";
 import type { NavNode } from "../../core/registry";
+import { musicDir } from "../../../app/user-dirs";
 import { tagAudioFile } from "./tagging";
 
 const COLLECTION = "music";
@@ -113,7 +114,7 @@ async function importTracks(
 }
 
 const activate: PluginActivateFn = async (api) => {
-  await api.library.openCollection({ id: COLLECTION, label: "Music Library" });
+  await api.library.openCollection({ id: COLLECTION, label: "Music Library", defaultRoot: musicDir() });
 
   api.ui.registerNavSection({ id: SECTION, label: "Music Library", icon: "music", order: 21 });
 
@@ -215,7 +216,7 @@ const activate: PluginActivateFn = async (api) => {
   });
   api.mcp.registerTool({
     name: "configure",
-    description: "Set the library root folder (otherwise a folder-picker is shown). Params: root",
+    description: "Set the library root folder (default: XDG Music or ~/Music). Params: root",
     inputSchema: { type: "object", properties: { root: { type: "string" } }, required: ["root"] },
     handler: async (p) => {
       api.settings.set("library.music.root", String(p.root));
