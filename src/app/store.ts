@@ -13,6 +13,9 @@ export type PageType = string;
 /** Built-in sidebar views. Plugin nav sections use "plugin:<pluginId>:<sectionId>". */
 export type SidebarView = string;
 
+/** Built-in on-device data container id. Cloud containers use their workspace ids. */
+export const LOCAL_CONTAINER_ID = "local";
+
 export interface PageMeta {
   id: string;
   title: string;
@@ -93,6 +96,9 @@ export interface AppState {
   /** Which pane the sidebar shows: the page tree, trash, settings, or a
    *  plugin nav section ("plugin:<pluginId>:<sectionId>"). */
   sidebarView: SidebarView;
+  /** Sidebar data-container expansion keyed by container id. "local" is the
+   *  on-device container; cloud workspace ids join this map when sync lands. */
+  containerExpanded: Record<string, boolean>;
   /** Page being renamed inline in the sidebar (context-menu "Rename"). */
   renamingId: string | null;
   /** Live draft of the sidebar rename input — kept out of the chrome
@@ -138,6 +144,7 @@ export const store = createStore<AppState>(() => ({
   thumbVersion: 0,
   pluginUiVersion: 0,
   sidebarView: "pages",
+  containerExpanded: { [LOCAL_CONTAINER_ID]: true },
   renamingId: null,
   renamingDraft: "",
   reorderUndo: null,

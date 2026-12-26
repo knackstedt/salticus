@@ -81,6 +81,7 @@ export function gameMcpTools(_ctx: AppContext): McpToolRegistration[] {
           contentRect: s.contentRect,
           theme: s.theme,
           saveIndicator: s.saveIndicator,
+          containerExpanded: s.containerExpanded,
           dpr: s.dpr,
           displayDpr: s.displayDpr,
           uiZoom: s.uiZoom,

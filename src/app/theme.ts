@@ -102,6 +102,8 @@ body { background: transparent; color: ${t.text}; font-family: 'Inter'; font-siz
 .sc-item .fav:hover { background: ${t.bgActive}; color: ${t.warn}; }
 .sc-item .fav.add:hover { color: ${t.text}; }
 .sc-item .fav.on { color: ${t.warn}; }
+.sc-item.sc-container { color: ${t.text}; font-weight: 600; }
+.sc-item.sc-container .lb { letter-spacing: 0.1px; }
 .sc-item[data-dragging="true"] { opacity: 0.38; }
 .sc-item .drop-line { display: none; position: absolute; left: 5px; right: 5px; height: 2px;
   border-radius: 1px; background: ${t.accent}; }

@@ -13,7 +13,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rename
 import { join } from "node:path";
 import { resolveNativeUserDataDir } from "@downdraft/platform-native";
 import { createLogger } from "@downdraft/engine/util/logger";
-import { newId, store, type PageMeta } from "./store";
+import { LOCAL_CONTAINER_ID, newId, store, type PageMeta } from "./store";
 import { type Doc, type Span } from "../editor/model";
 import { normalizeTable } from "../editor/table";
 import { migrateLegacyTableCodeblocks } from "../editor/clipmd";
@@ -82,7 +82,13 @@ function atomicWrite(path: string, text: string): void {
 /** Load workspace metadata into the store; seed a welcome page if empty. */
 export function initWorkspace(): void {
   mkdirSync(join(workspaceDir(), "pages"), { recursive: true });
-  let meta: { pages?: Record<string, PageMeta>; rootOrder?: string[]; openTabs?: string[]; activePageId?: string | null } = {};
+  let meta: {
+    pages?: Record<string, PageMeta>;
+    rootOrder?: string[];
+    openTabs?: string[];
+    activePageId?: string | null;
+    containerExpanded?: Record<string, boolean>;
+  } = {};
   try {
     if (existsSync(metaPath())) {
       meta = JSON.parse(readFileSync(metaPath(), "utf8"));
@@ -137,10 +143,12 @@ export function initWorkspace(): void {
   const openTabs = (meta.openTabs ?? []).filter((t) => pages[t] && !pages[t]!.deleted);
   const active = meta.activePageId && pages[meta.activePageId] && !pages[meta.activePageId]!.deleted
     ? meta.activePageId : (openTabs[0] ?? rootOrder.find((r) => !pages[r]!.deleted) ?? null);
+  const persistedContainers = meta.containerExpanded && typeof meta.containerExpanded === "object" ? meta.containerExpanded : {};
   store.setState({
     pages, rootOrder,
     openTabs: openTabs.length ? openTabs : (active ? [active] : []),
     activePageId: active,
+    containerExpanded: { [LOCAL_CONTAINER_ID]: true, ...persistedContainers },
   });
 }
 
@@ -254,6 +262,7 @@ function flushMeta(): void {
     rootOrder: s.rootOrder,
     openTabs: s.openTabs,
     activePageId: s.activePageId,
+    containerExpanded: s.containerExpanded,
     savedAt: Date.now(),
   }, null, 1));
   dirtyMeta = false;
@@ -339,7 +348,7 @@ export function searchPages(query: string): PageHit[] {
 export function installAutosave(): () => void {
   let prev: unknown[] | null = null;
   const unsub = store.subscribe((s) => {
-    const cur = [s.pages, s.rootOrder, s.openTabs, s.activePageId];
+    const cur = [s.pages, s.rootOrder, s.openTabs, s.activePageId, s.containerExpanded];
     if (prev && cur.every((v, i) => v === prev![i])) return;
     prev = cur;
     dirtyMeta = true;

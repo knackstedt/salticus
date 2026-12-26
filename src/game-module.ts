@@ -69,7 +69,7 @@ export const gameModule: AppModule = {
     renderer.setViewportCount(0);
 
     // Document-type registry must exist before workspace load (search-text
-    // extraction) and shell markup (new-page buttons).
+    // extraction) and shell markup (the new-page menu).
     installBuiltinDocTypes();
     // Workspace metadata must be loaded before the shell builds its lists.
     try {

@@ -4,7 +4,7 @@
 // store changes; this is cheap since panels are small.
 // ============================================================================
 
-import { type AppState, type PageMeta } from "../app/store";
+import { LOCAL_CONTAINER_ID, type AppState, type PageMeta } from "../app/store";
 import { creatableDocTypes, getDocType } from "../app/doctypes";
 import { registry, type NavNode } from "../plugins/core/registry";
 import { pluginHost } from "../plugins/core/host";
@@ -173,6 +173,7 @@ function treeItems(s: AppState, parentId: string | null, depth: number): string 
 
 export function visibleTreePageIds(s: AppState): string[] {
   const out: string[] = [];
+  if ((s.containerExpanded ?? {})[LOCAL_CONTAINER_ID] === false) return out;
   const walk = (parentId: string | null) => {
     const ids = parentId === null ? s.rootOrder : (s.pages[parentId]?.children ?? []);
     for (let i = 0; i < ids.length; i++) {
@@ -308,16 +309,21 @@ export function sidebarMarkup(s: AppState): string {
   const favHtml = favs.length > 0
     ? `<div class="sc-section">FAVORITES</div>` + favs.map((p) => pageItem(s, p, 0)).join("")
     : "";
-  const tree = treeItems(s, null, 0);
-  const pagesHtml = tree.length > 0
-    ? tree
-    : `<div class="sc-item" data-action="new-page" style="padding-left:10px"><span class="ic">${icon("plus", 14)}</span><span class="lb sc-faint">New page</span></div>`;
+  const localExpanded = (s.containerExpanded ?? {})[LOCAL_CONTAINER_ID] !== false;
+  const tree = localExpanded ? treeItems(s, null, 1) : "";
+  const pagesHtml = !localExpanded ? ""
+    : tree.length > 0 ? tree
+    : `<div class="sc-item" data-action="new-page-menu" style="padding-left:18px"><span class="tw"></span><span class="ic">${icon("plus", 14)}</span><span class="lb sc-faint">New page</span></div>`;
   const body = s.sidebarView === "trash" ? trashView(s)
     : s.sidebarView === "settings" ? settingsView(s)
     : s.sidebarView.startsWith("plugin:") ? pluginView(s)
     : `${favHtml}
-      <div class="sc-section sc-row"><span class="sc-grow">PAGES</span>
-        ${creatableDocTypes().map((t) => `<span class="sc-btn" data-action="new-page" data-type="${esc(t.type)}" title="New ${esc(t.displayName.toLowerCase())}" style="padding:1px 4px">${icon(t.icon, 12)}</span>`).join("")}
+      <div class="sc-section sc-row"><span class="sc-grow">PAGES</span></div>
+      <div class="sc-item sc-container" data-action="toggle-container" data-container="${LOCAL_CONTAINER_ID}" title="Pages stored on this device" style="margin:0 6px">
+        <span class="tw">${icon(localExpanded ? "chevronDown" : "chevron", 11)}</span>
+        <span class="ic">${icon("folder", 14)}</span>
+        <span class="lb">Local</span>
+        <span class="sc-btn sc-container-add" data-action="new-page-menu" title="New page" style="padding:1px 4px">${icon("plus", 11)}</span>
       </div>
       <div class="sc-col" data-nav-scroll="1" style="gap:1px;padding:0 6px;flex:1;min-height:0;overflow-y:auto">
         ${pagesHtml}
@@ -439,21 +445,22 @@ export function topbarMarkup(s: AppState, tabStripStart = 0): string {
 
 // ── Page/tab context menu ────────────────────────────────────────────────────
 
-export type CtxMenuKind = "page" | "tab" | "trash" | "subpage";
+export type CtxMenuKind = "page" | "tab" | "trash" | "subpage" | "new-page";
 
 const CTX_W = 218;
 const CTX_ROW = 27;
 const CTX_SEP = 9;
 
-/** Right-click menu for sidebar page rows, topbar tabs, and trash rows.
- *  Rendered inside a full-window backdrop panel — clicks anywhere off the
- *  menu fall through to the backdrop's ctx-dismiss action. (x, y) are
- *  screen-space px. */
-export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x: number, y: number): string {
-  const p = s.pages[pageId];
-  if (!p) return "";
+/** Context/creation menu for sidebar page rows, topbar tabs, trash rows, and
+ *  data-container page creation. Rendered inside a full-window backdrop panel —
+ *  clicks anywhere off the menu fall through to the backdrop's ctx-dismiss
+ *  action. (x, y) are screen-space px. */
+export function ctxMenuMarkup(s: AppState, pageId: string | null, kind: CtxMenuKind, x: number, y: number): string {
+  const p = pageId ? s.pages[pageId] : null;
+  if (kind !== "new-page" && !p) return "";
+  const idAttr = pageId ? ` data-id="${esc(pageId)}"` : "";
   const mi = (action: string, label: string, opts: { danger?: boolean; icon?: string; type?: string } = {}) =>
-    `<div class="mi"${opts.danger ? ' data-kind="danger"' : ""} data-action="${action}" data-id="${esc(pageId)}"` +
+    `<div class="mi"${opts.danger ? ' data-kind="danger"' : ""} data-action="${action}"${idAttr}` +
     `${opts.type ? ` data-type="${esc(opts.type)}"` : ""}>` +
     `${opts.icon ? `<span style="display:flex">${icon(opts.icon, 12)}</span>` : ""}` +
     `<span class="sc-grow">${esc(label)}</span></div>`;
@@ -461,7 +468,11 @@ export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x:
   let items = "";
   let h = 10;
   const add = (html: string, hh: number) => { items += html; h += hh; };
-  if (kind === "subpage") {
+  if (kind === "new-page") {
+    creatableDocTypes().forEach((t) => {
+      add(mi("ctx-new-page", t.displayName, { icon: t.icon, type: t.type }), CTX_ROW);
+    });
+  } else if (kind === "subpage") {
     creatableDocTypes().forEach((t) => {
       add(mi("ctx-new-sub", t.displayName, { icon: t.icon, type: t.type }), CTX_ROW);
     });
@@ -470,7 +481,8 @@ export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x:
     add(sep, CTX_SEP);
     add(mi("ctx-destroy", "Delete forever", { icon: "close", danger: true }), CTX_ROW);
   } else {
-    add(mi("ctx-open", "Open", { icon: typeIconName(p) }), CTX_ROW);
+    const page = p!;
+    add(mi("ctx-open", "Open", { icon: typeIconName(page) }), CTX_ROW);
     if (kind === "tab") {
       add(mi("ctx-close", "Close tab"), CTX_ROW);
       add(mi("ctx-close-others", "Close other tabs"), CTX_ROW);
@@ -478,7 +490,7 @@ export function ctxMenuMarkup(s: AppState, pageId: string, kind: CtxMenuKind, x:
     }
     add(sep, CTX_SEP);
     add(mi("ctx-rename", "Rename", { icon: "edit" }), CTX_ROW);
-    add(mi("ctx-fav", p.favorite ? "Remove from favorites" : "Add to favorites", { icon: "star" }), CTX_ROW);
+    add(mi("ctx-fav", page.favorite ? "Remove from favorites" : "Add to favorites", { icon: "star" }), CTX_ROW);
     add(mi("ctx-copy-link", "Copy link", { icon: "link" }), CTX_ROW);
     creatableDocTypes().forEach((t) => {
       add(mi("ctx-new-sub", `New ${t.displayName} sub-page`, { icon: t.icon, type: t.type }), CTX_ROW);

@@ -3,7 +3,7 @@
 //
 // Page types used to be a closed union ("doc"|"board"|"whiteboard") with
 // hardcoded routing in the page controller, search extraction, and the
-// new-page buttons. The registry opens the system: plugins contribute new
+// new-page menu. The registry opens the system: plugins contribute new
 // types at runtime and the shell picks them up automatically.
 //
 // A type definition carries everything type-specific the app needs:

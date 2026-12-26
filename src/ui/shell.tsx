@@ -113,6 +113,7 @@ function chromeSnapshot(s: AppState) {
     openTabs: s.openTabs,
     theme: s.theme,
     sidebarView: s.sidebarView,
+    containerExpanded: s.containerExpanded,
     editorAnimations: s.editorAnimations,
     renamingId: s.renamingId,
     showBreadcrumb: s.showBreadcrumb,
@@ -135,6 +136,7 @@ function chromeStructuralEqual(a: ReturnType<typeof chromeSnapshot>, b: ReturnTy
     && a.openTabs === b.openTabs
     && a.theme === b.theme
     && a.sidebarView === b.sidebarView
+    && a.containerExpanded === b.containerExpanded
     && a.editorAnimations === b.editorAnimations
     && a.renamingId === b.renamingId
     && a.showBreadcrumb === b.showBreadcrumb
@@ -261,7 +263,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     menu.setRect({ x: 0, y: 0, w: 0, h: 0 });
   };
 
-  const openCtxMenu = (pageId: string, kind: CtxMenuKind, sx: number, sy: number) => {
+  const openCtxMenu = (pageId: string | null, kind: CtxMenuKind, sx: number, sy: number) => {
     closeCtxMenu();
     const s = store.getState();
     const css = pageCss(tokens(s.theme), fontFaces);
@@ -659,6 +661,25 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
   ui.onAction("new-page", (d) => {
     createPage({ type: pageType(d.type) });
   });
+  ui.onAction("new-page-menu", (_d, ev) => {
+    const s = store.getState();
+    openCtxMenu(
+      null,
+      "new-page",
+      sidebar.rect.x / s.dpr + (ev.x ?? 0),
+      sidebar.rect.y / s.dpr + (ev.y ?? 0),
+    );
+  });
+  ui.onAction("toggle-container", (d) => {
+    const id = d.container;
+    if (!id) return;
+    store.setState((s) => ({
+      containerExpanded: {
+        ...s.containerExpanded,
+        [id]: !(s.containerExpanded[id] ?? true),
+      },
+    }));
+  });
   ui.onAction("tab-strip-left", () => {
     const win = tabStripWindow(store.getState(), tabStripStart, false);
     tabStripStart = Math.max(0, tabStripStart - Math.max(1, win.maxVisible - 1));
@@ -768,6 +789,7 @@ export function mountShell(ui: HtmlUiContext, ctx: AppContext): ShellHandles {
     const p = d.id ? store.getState().pages[d.id] : null;
     if (p) clipboardSet(`[[${p.title || "Untitled"}]]`);
   });
+  ui.onAction("ctx-new-page", (d) => { closeCtxMenu(); createPage({ type: pageType(d.type) }); });
   ui.onAction("ctx-new-sub", (d) => { closeCtxMenu(); if (d.id) createPage({ type: pageType(d.type), parentId: d.id }); });
   ui.onAction("ctx-dup", (d) => { closeCtxMenu(); if (d.id) duplicatePage(d.id); });
   ui.onAction("ctx-trash", (d) => { closeCtxMenu(); if (d.id) deletePage(d.id); });

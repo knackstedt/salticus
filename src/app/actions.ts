@@ -3,7 +3,7 @@
 // workspace layer. Storage wiring lands in Phase 3; these work in-memory.
 // ============================================================================
 
-import { newId, pageIcon, store, type PageMeta, type PageType } from "./store";
+import { LOCAL_CONTAINER_ID, newId, pageIcon, store, type PageMeta, type PageType } from "./store";
 import { savePageContent, deletePageFile, loadPageContent } from "./workspace";
 import { deleteThumbFile } from "./thumbnails";
 import { emptyContentForType } from "./doctypes";
@@ -31,6 +31,9 @@ export function createPage(opts: { title?: string; type?: PageType; parentId?: s
     pages[meta.parentId] = { ...parent, children: [...parent.children, id], expanded: true };
   } else {
     patch.rootOrder = [...s.rootOrder, id];
+  }
+  if (opts.open !== false && s.containerExpanded[LOCAL_CONTAINER_ID] === false) {
+    patch.containerExpanded = { ...s.containerExpanded, [LOCAL_CONTAINER_ID]: true };
   }
   if (opts.open !== false) {
     patch.activePageId = id;
