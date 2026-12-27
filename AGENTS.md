@@ -29,6 +29,11 @@
   in the engine repo with `node scripts/build-native.mjs --pkg=downdraft-blitz-osr`
   (diagnose with `node scripts/check-native-symbols.mjs`). Same recipe applies
   to any engine cdylib when an FFI commit lands without a native rebuild.
+  In packaged builds first inspect `<appdir>/native/`: downdraft ≤0.15.10
+  could let platform-native's partial postinstall dir shadow the full
+  `@downdraft/native-<plat>` bundle, omitting OSR/audio/physics entirely
+  (blank chrome with `libdowndraft_blitz_osr not found`). Use ≥0.15.11;
+  the release workflow now verifies the OSR artifact before publishing.
 - html-ui panel raster scale is physical-pixel-aware via
   `src/ui/panel-scale.ts` (`panelRasterScale`). Do not reintroduce a blanket
   `scale: 2` alongside `zoom: dpr`: on a 2x Android display that rasters at
