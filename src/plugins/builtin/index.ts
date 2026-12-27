@@ -9,6 +9,7 @@ import type { PluginManifest } from "../core/manifest";
 import assetLibrary from "./asset-library/index";
 import musicLibrary from "./music-library/index";
 import mcpServer from "./mcp-server/index";
+import cloudSync from "./cloud-sync/index";
 
 const assetManifest: PluginManifest = {
   id: "asset-library",
@@ -42,6 +43,22 @@ const musicManifest: PluginManifest = {
   navSections: [{ id: "library", label: "Music Library", icon: "music", order: 21 }],
 };
 
+
+const cloudSyncManifest: PluginManifest = {
+  id: "cloud-sync",
+  name: "Cloud Sync",
+  version: "0.1.0",
+  apiVersion: 1,
+  main: "./index.js",
+  description: "Two-way markdown workspace sync through git and cloud storage, plus GitHub/GitLab/Jira kanban projections.",
+  permissions: [
+    "workspace.read", "workspace.write", "documents.read", "documents.write",
+    "ui.nav", "ui.commands", "mcp.tools",
+    "net.http", "net.server", "secrets", "storage.local", "cloud.provider",
+  ],
+  navSections: [{ id: "cloud", label: "Cloud Sync", icon: "server", order: 10 }],
+};
+
 const mcpManifest: PluginManifest = {
   id: "mcp-server",
   name: "MCP Server",
@@ -60,4 +77,5 @@ export function registerBuiltinPlugins(): void {
   pluginHost.registerBuiltin({ manifest: assetManifest, activate: assetLibrary });
   pluginHost.registerBuiltin({ manifest: musicManifest, activate: musicLibrary });
   pluginHost.registerBuiltin({ manifest: mcpManifest, activate: mcpServer });
+  pluginHost.registerBuiltin({ manifest: cloudSyncManifest, activate: cloudSync });
 }

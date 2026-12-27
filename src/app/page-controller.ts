@@ -30,6 +30,15 @@ import { normalizeChartDocument, type ChartDocument } from "../chartdoc/model";
 const log = createLogger();
 const SAVE_MS = 700;
 
+let activePageFlush: (() => void) | null = null;
+
+/** Flush the page controller's debounced active-surface content immediately.
+ *  Cloud sync uses this before snapshotting/overwriting workspace files so a
+ *  stale timer cannot later re-write pre-sync content over downloaded data. */
+export function flushActivePageContent(): void {
+  activePageFlush?.();
+}
+
 export interface ViewSurfaces {
   editor: EditorSurface;
   kanban: KanbanSurface;
@@ -82,6 +91,8 @@ export function installPageController(views: ViewSurfaces): () => void {
       return;
     }
   };
+
+  activePageFlush = flushSave;
 
   const scheduleDocSave = () => {
     if (!currentId) return;
@@ -226,6 +237,7 @@ export function installPageController(views: ViewSurfaces): () => void {
   return () => {
     deactivateViews();
     flushSave();
+    if (activePageFlush === flushSave) activePageFlush = null;
     unsub();
   };
 }

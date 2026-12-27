@@ -53,7 +53,7 @@ export function buildWorkspaceApi(ctx: ApiBuildContext): WorkspaceApi {
         const cur = [s.pages, s.rootOrder];
         if (prev && cur[0] === prev[0] && cur[1] === prev[1]) return;
         prev = cur;
-        try { cb(); } catch { /* plugin errors don't wedge the store */ }
+        try { void Promise.resolve(cb()).catch(() => {}); } catch { /* plugin errors don't wedge the store */ }
       });
       return track(ctx, unsub);
     },
@@ -138,7 +138,7 @@ export function buildDocumentsApi(ctx: ApiBuildContext): DocumentsApi {
     onDidSave(cb) {
       need(ctx, "documents.read");
       return track(ctx, onPageSaved((id) => {
-        try { cb(id); } catch { /* isolate plugin errors */ }
+        try { void Promise.resolve(cb(id)).catch(() => {}); } catch { /* isolate plugin errors */ }
       }));
     },
 
@@ -153,7 +153,7 @@ export function buildDocumentsApi(ctx: ApiBuildContext): DocumentsApi {
         if (t) clearTimeout(t);
         timers.set(id, setTimeout(() => {
           timers.delete(id);
-          try { cb(id); } catch { /* isolate */ }
+          try { void Promise.resolve(cb(id)).catch(() => {}); } catch { /* isolate */ }
         }, debounceMs));
       });
       return track(ctx, () => {

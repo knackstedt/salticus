@@ -48,6 +48,11 @@
 - MCP discovery: `~/.downdraft/port/<pid>` + `<pid>.token`. Other
   DownDraft projects leave stale/alien entries — probe `app_state` to
   confirm an instance is salticus before driving it.
+- Cloud-sync regression: `SALTICUS_PID=<pid> bun run scripts/cloud-sync-smoke.ts`
+  — creates a scratch git remote, verifies upload/download/rename propagation,
+  MCP-managed filtered kanban views, and the issue-source configuration
+  lifecycle. Use the same scratch-XDG app instance pattern as the main smoke
+  suite; it hard-deletes only the pages it created.
 - `app_state.contentRect`/window dimensions are buffer px, while
   editor-surface geometry is logical px (`rect / dpr`). `app_state.dpr` is
   the effective pixel scale (`displayDpr × uiZoom` from browser-style
@@ -494,7 +499,7 @@ feature is actually user-visible.
 
 - Plugin platform lives in `src/plugins/core/` (manifest/permissions/host/
   loaders/RPC/registry/API namespaces); first-party plugins in
-  `src/plugins/builtin/` (asset-library, music-library, mcp-server) register
+  `src/plugins/builtin/` (asset-library, music-library, mcp-server, cloud-sync) register
   statically in `src/plugins/builtin/index.ts` before `pluginHost.start()`.
 - MCP is served by `src/mcp/server.ts` (NOT the engine harness): semantic doc
   tools + plugin tools namespaced `<pluginId>__<tool>`, real resources/prompts.
@@ -513,3 +518,81 @@ feature is actually user-visible.
   web panels expose their WebViewHandle as `.webView` on the panel handle.
 - Music tagging is pure-TS ID3v2.3 (`src/plugins/builtin/music-library/tagging.ts`),
   MP3-only, best-effort — the sidecar is authoritative.
+
+
+### Cloud sync plugin
+
+- Implementation lives in `src/plugins/builtin/cloud-sync/`. `index.ts` owns
+  configuration state, nav/wizards, scheduling, issue writeback, and MCP tools;
+  `sync-engine.ts` is provider-independent three-way sync; `workspace.ts` is the
+  workspace codec/manifest importer/exporter; `providers/` is only byte-file
+  transport. `scripts/cloud-sync-smoke.ts` is the end-to-end MCP regression.
+- Canonical remote format: docs are markdown, structured pages are versioned
+  Salticus JSON with double extensions (`name.board.json` etc.), hierarchy and
+  page ids live in `.salticus/workspace.json`, and whiteboard images are
+  content-addressed `.salticus/assets/<sha24>.png`. Plain `.md` files in a git
+  target are importable even without a manifest; arbitrary repository `.json`
+  files are not sync content unless they follow the Salticus double-extension
+  or manifest rules.
+- Sync is a three-way baseline per target plus a scope fingerprint. Editing a
+  target's provider location/account/space/repo invalidates the baseline so an
+  empty new remote is not mistaken for mass deletion; an empty remote with a
+  non-empty baseline is refused. Both-sided content edits choose the remote
+  content for the main path but preserve the local bytes under
+  `.salticus/conflicts/<timestamp>/`; if that conflict copy cannot be written,
+  the local page is not overwritten and the old baseline remains for retry.
+  Rename/move protection compares post-manifest export paths, and empty
+  synthetic folder-index pages are pruned after remote deletions.
+- Provider setup constraints:
+  - git: configure the repository root plus `remotePath` as the synced
+    subdirectory; optional clone/push remote URL. Finalize stages/commits only
+    sync-touched paths (`git commit --only`) so unrelated staged user work is
+    not swept into sync commits.
+  - Google Drive/Dropbox/OneDrive: direct PKCE OAuth with a user-supplied
+    public/desktop client id. Google and Microsoft permit runtime loopback
+    ports (Microsoft registrations should use `http://localhost`). Dropbox
+    requires exact redirect registration, so it binds fixed loopback port
+    `53682`: register `http://127.0.0.1:53682/callback`. OAuth tokens and PATs
+    go to the OS keychain when available, otherwise an in-memory session-only
+    fallback; never persist them in plugin state or workspace files.
+  - Proton Drive: uses the external `rclone` CLI and a user-configured rclone
+    remote because Proton does not expose a simple public Drive API. Missing
+    `rclone` is an explicit configuration error.
+  - Confluence: page titles are human-readable, but canonical markdown/JSON
+    bytes live in an attachment whose filename encodes the exact sync path and
+    page version. The attachment is authoritative only when its encoded page
+    version matches the current Confluence page version; edited/legacy pages
+    are imported best-effort from storage HTML. Structured JSON/manifest data
+    cannot be faithfully reconstructed without the exact attachment, and
+    overlong attachment names fail explicitly.
+  - OneDrive simple upload is only for small files; larger files use Graph
+    upload sessions with 320 KiB-aligned chunks.
+- Issue sync (`issues.ts`) supports GitHub, GitLab, and Jira. Cards carry
+  `external` metadata with per-field remote hashes. Clean projections follow
+  upstream content/state changes; locally edited or moved cards stay dirty
+  while unrelated metadata still refreshes. Vanished upstream issues remove
+  only clean projections. GitHub/GitLab have open/closed state only: movement
+  between two non-done lanes is local organization, while done-like lanes
+  close the issue. Jira lanes are status projections and movement attempts a
+  matching transition. On a board attached to exactly one source, new local
+  cards create upstream issues. Writebacks merge only external metadata into a
+  freshly loaded board so slow network calls cannot overwrite concurrent user
+  edits. Workspace sync can carry a board to another machine where the source
+  id differs; projections are adopted by canonical upstream URL rather than
+  duplicated.
+- Jira list uses `/rest/api/3/search/jql` with bounded JQL, explicit fields,
+  and repeated-token protection, falling back to legacy `startAt` search for
+  older/self-hosted instances. Jira creation requires the JQL to contain
+  `project=<KEY>`.
+- Filtered kanban views (`src/board/views.ts`) are visibility-only projections
+  over one backing card set. Filters combine query, tags, provider/source
+  class, remote state, and assignee. Drag insertion indexes are interpreted in
+  the visible projection while hidden cards keep backing order. Removing an
+  issue source can either detach projected cards as local copies (default) or
+  delete those projection cards; it never deletes upstream issues.
+- Cloud-sync MCP tools are namespaced `cloud-sync__*` and write-capable tools
+  call the host `mcp.allowWrites` gate. Useful tools: `status`, `sync_target`,
+  `sync_issues`, `upsert_target`, `remove_target`, `upsert_issue_source`,
+  `remove_issue_source`, `create_board_view`, and `delete_board_view`.
+  `ui_nav` accepts structured `data`; sidebar markup serializes nav-node data
+  through `data-nodedata`, so target/issue rows can open the correct edit menu.

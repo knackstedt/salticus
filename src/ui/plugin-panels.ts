@@ -93,8 +93,14 @@ const panelCss = `
 .pp-close { margin-left:auto; cursor:pointer; padding:2px 8px; border-radius:4px; font-size:12px; }
 .pp-close:hover { background:rgba(255,255,255,0.1); }
 .pp-body { flex:1; min-height:0; overflow-y:auto; padding:10px 12px; font-size:12.5px; }
-.pp-body input[type=text], .pp-body input[type=password] { background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); color:#d7dade; border-radius:4px; padding:4px 8px; font-size:12px; width:100%; box-sizing:border-box; }
+.pp-body input[type=text], .pp-body input[type=password], .pp-body select { background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); color:#d7dade; border-radius:4px; padding:4px 8px; font-size:12px; width:100%; box-sizing:border-box; }
 .pp-row { display:flex; align-items:center; gap:8px; padding:4px 0; }
+.pp-select, .pp-check { cursor:pointer; user-select:none; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); color:#d7dade; border-radius:4px; padding:4px 8px; font-size:12px; box-sizing:border-box; }
+.pp-select { display:flex; justify-content:space-between; width:100%; }
+.pp-options { display:flex; flex-wrap:wrap; gap:4px; width:100%; }
+.pp-opt { cursor:pointer; user-select:none; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1); color:#aab0b8; border-radius:4px; padding:4px 8px; font-size:11.5px; }
+.pp-opt[data-active="true"] { background:rgba(94,230,168,0.16); border-color:rgba(94,230,168,0.45); color:#e5fff2; }
+.pp-check { display:inline-flex; width:20px; height:20px; align-items:center; justify-content:center; padding:0; }
 .pp-btn { cursor:pointer; padding:4px 12px; border-radius:4px; background:rgba(94,230,168,0.15); display:inline-block; }
 .pp-btn:hover { background:rgba(94,230,168,0.3); }
 `;
@@ -331,18 +337,38 @@ export function closePluginPanels(pluginId: string): void {
   }
 }
 
+function cssString(s: string): string {
+  return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function boolish(v: unknown): boolean {
+  return v === true || v === "true" || v === "on" || v === "1";
+}
+
 // ── modal ──────────────────────────────────────────────────────────────────
 
 async function modalImpl(pluginId: string, opts: { title: string; fields: ModalField[]; okLabel?: string }): Promise<Record<string, string | boolean> | null> {
   if (!uiCtx) return null;
   const id = `modal-${++seq}`;
   const values: Record<string, string | boolean> = {};
-  opts.fields.forEach((f) => { values[f.key] = f.value ?? (f.kind === "checkbox" ? false : ""); });
+  const kindByKey = new Map<string, ModalField["kind"]>();
+  opts.fields.forEach((f) => {
+    kindByKey.set(f.key, f.kind);
+    values[f.key] = f.value ?? (f.kind === "checkbox" ? false : "");
+  });
 
   const fieldHtml = opts.fields.map((f) => {
     if (f.kind === "info") return `<div class="pp-row" style="font-size:11.5px;opacity:0.8">${esc(f.label)}</div>`;
     if (f.kind === "checkbox") {
-      return `<div class="pp-row"><input type="checkbox" data-mfield="${esc(f.key)}"${f.value ? " checked" : ""}/><span style="font-size:12px">${esc(f.label)}</span></div>`;
+      // Blitz form controls do not have reliable native checkbox/select
+      // chrome. These small markup controls are real html-ui actions and
+      // mutate the modal value model explicitly instead.
+      return `<div class="pp-row"><span class="pp-check" data-action="ppmodal-check" data-ppanel="${id}" data-mfield="${esc(f.key)}" data-mcheck-display="${esc(f.key)}">${f.value ? "☑" : "☐"}</span><span style="font-size:12px">${esc(f.label)}</span></div>`;
+    }
+    if (f.kind === "select") {
+      const cur = String(f.value ?? f.options?.[0] ?? "");
+      const options = (f.options ?? []).map(o => `<span class="pp-opt" data-action="ppmodal-select" data-ppanel="${id}" data-mfield="${esc(f.key)}" data-mvalue="${esc(o)}" data-moptsel="${esc(f.key)}"${o === cur ? ' data-active="true"' : ""}>${esc(o)}</span>`).join("");
+      return `<div style="padding:3px 0"><div style="font-size:11px;opacity:0.7;padding-bottom:2px">${esc(f.label)}</div><div class="pp-options">${options}</div></div>`;
     }
     const type = f.kind === "password" ? "password" : "text";
     return `<div style="padding:3px 0"><div style="font-size:11px;opacity:0.7;padding-bottom:2px">${esc(f.label)}</div><input type="${type}" data-mfield="${esc(f.key)}" value="${esc(String(f.value ?? ""))}"/></div>`;
@@ -354,11 +380,10 @@ async function modalImpl(pluginId: string, opts: { title: string; fields: ModalF
   const html = `<style>${chromeCss(tokens(s.theme))}${panelCss}</style>
     <div class="pp-wrap" style="border:1px solid rgba(255,255,255,0.14);border-radius:8px">
       <div class="pp-title">${esc(opts.title)}</div>
-      <div class="pp-body">${fieldHtml}
-        <div class="pp-row" style="padding-top:10px;justify-content:flex-end">
-          <span class="pp-btn" data-action="ppmodal-cancel" data-ppanel="${id}">Cancel</span>
-          <span class="pp-btn" data-action="ppmodal-ok" data-ppanel="${id}">${esc(opts.okLabel ?? "OK")}</span>
-        </div>
+      <div class="pp-body">${fieldHtml}</div>
+      <div class="pp-row" style="padding:9px 12px;border-top:1px solid rgba(255,255,255,0.08);justify-content:flex-end">
+        <span class="pp-btn" data-action="ppmodal-cancel" data-ppanel="${id}">Cancel</span>
+        <span class="pp-btn" data-action="ppmodal-ok" data-ppanel="${id}">${esc(opts.okLabel ?? "OK")}</span>
       </div>
     </div>`;
   const x = r.x * r.dpr + (r.w * r.dpr - w * r.dpr) / 2;
@@ -381,13 +406,33 @@ async function modalImpl(pluginId: string, opts: { title: string; fields: ModalF
       if (d.ppanel !== id) return;
       cleanup(); done(null);
     });
+    const checkText = (key: string) => `[data-mcheck-display="${cssString(key)}"]`;
+    const offSelect = uiCtx!.onAction("ppmodal-select", (d) => {
+      if (d.ppanel !== id || !d.mfield) return;
+      const field = opts.fields.find(f => f.key === d.mfield && f.kind === "select");
+      const options = field?.options ?? [];
+      if (!field || !options.length) return;
+      const next = d.mvalue ?? options[0]!;
+      values[field.key] = next;
+      handle.removeAttr(`[data-moptsel="${cssString(field.key)}"]`, "data-active");
+      handle.setAttr(`[data-moptsel="${cssString(field.key)}"][data-mvalue="${cssString(next)}"]`, "data-active", "true");
+    });
+    const offCheck = uiCtx!.onAction("ppmodal-check", (d) => {
+      if (d.ppanel !== id || !d.mfield) return;
+      const field = opts.fields.find(f => f.key === d.mfield && f.kind === "checkbox");
+      if (!field) return;
+      const next = !boolish(values[field.key]);
+      values[field.key] = next;
+      handle.setText(checkText(field.key), next ? "☑" : "☐");
+    });
     const offEvents = handle.onEvent((ev) => {
       const mf = ev.d?.["mfield"];
       if (mf && ev.t === "input") values[mf] = ev.v ?? "";
-      if (mf && ev.t === "change") values[mf] = ev.v === "true" || ev.v === "on";
+      if (mf && ev.t === "change") {
+        values[mf] = kindByKey.get(mf) === "checkbox" ? (ev.v === "true" || ev.v === "on") : (ev.v ?? values[mf] ?? "");
+      }
     });
-    const cleanup = () => { offOk(); offCancel(); };
-    void offEvents;
+    const cleanup = () => { offOk(); offCancel(); offSelect(); offCheck(); offEvents?.(); };
   });
 }
 
@@ -396,7 +441,6 @@ async function modalImpl(pluginId: string, opts: { title: string; fields: ModalF
 let toastSeq = 0;
 function showToast(message: string, kind: "info" | "error" = "info"): void {
   if (!uiCtx) return;
-  const s = store.getState();
   const id = `toast-${++toastSeq}`;
   const r = contentRectLogical();
   const color = kind === "error" ? "rgba(230,126,126,0.95)" : "rgba(94,230,168,0.95)";

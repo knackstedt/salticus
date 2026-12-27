@@ -312,6 +312,29 @@ function contentText(c: PageContent): string {
  *  major churn/latency source. Saves and deletes keep the cache coherent. */
 const searchTextCache = new Map<string, string>();
 
+/** Move a page content file to a replacement id without rewriting timestamps
+ *  or emitting save events. Cloud sync uses this when adopting the canonical
+ *  page identity already published in a shared remote manifest. */
+export function renamePageFile(oldId: string, newId: string): boolean {
+  if (oldId === newId) return true;
+  try {
+    const from = pagePath(oldId);
+    const to = pagePath(newId);
+    if (existsSync(to)) return false;
+    if (!existsSync(from)) return true;
+    mkdirSync(join(workspaceDir(), "pages"), { recursive: true });
+    renameSync(from, to);
+    const cached = searchTextCache.get(oldId);
+    if (cached !== undefined) {
+      searchTextCache.delete(oldId);
+      searchTextCache.set(newId, cached);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function cachedSearchText(id: string): string {
   const hit = searchTextCache.get(id);
   if (hit !== undefined) return hit;

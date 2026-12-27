@@ -8,6 +8,7 @@
 // ============================================================================
 
 import type { ScreenUiCompositor, RendererModuleContext } from "@downdraft/engine/module/renderer-module";
+import { downdraft } from "@downdraft/engine/app/main";
 import { GpuTextPass, drawTextChunk, type Rgba } from "../text/gpu-text";
 import { RunCache } from "../text/run-cache";
 import { TextAtlas } from "../text/atlas";
@@ -16,6 +17,7 @@ import { store } from "../app/store";
 import { IS_ANDROID, textInputWindow } from "../app/ime";
 import { hex } from "../text/color";
 import { newCard, newColumn, type BoardContent, type BoardCard, type BoardColumn } from "./model";
+import { activeBoardView, insertCardAtVisibleIndex, normalizeBoardViews, visibleCardCount, visibleCards } from "./views";
 import { openBoardAsChart, openBoardAsSpreadsheet } from "../sheet/integrations";
 
 const COL_W = 272;
@@ -62,7 +64,7 @@ interface EditState {
 }
 
 interface CardGeom { card: BoardCard; x: number; y: number; w: number; h: number }
-interface BoardButton { id: "sheet" | "chart"; label: string; x: number; y: number; w: number; h: number }
+interface BoardButton { id: string; kind: "sheet" | "chart" | "view"; label: string; x: number; y: number; w: number; h: number; active?: boolean }
 
 export class KanbanSurface implements ScreenUiCompositor {
   order = -10;
@@ -148,7 +150,7 @@ export class KanbanSurface implements ScreenUiCompositor {
   }
 
   setBoard(b: BoardContent | null): void {
-    this.board = b ?? { columns: [newColumn("To Do", 0), newColumn("In Progress", 1), newColumn("Done", 3)] };
+    this.board = normalizeBoardViews(b ?? { columns: [newColumn("To Do", 0), newColumn("In Progress", 1), newColumn("Done", 3)] });
     this.editing = null;
     this.drag = null;
     this.syncAndroidTextInput();
@@ -166,9 +168,11 @@ export class KanbanSurface implements ScreenUiCompositor {
       active: this.active,
       columns: this.board.columns.map((c) => ({
         id: c.id, title: c.title, color: c.color,
-        cards: c.cards.map((card) => ({ id: card.id, title: card.title, desc: card.desc, tags: card.tags })),
+        cards: c.cards.map((card) => ({ id: card.id, title: card.title, desc: card.desc, tags: card.tags, external: card.external ? { ...card.external } : undefined })),
         scroll: this.colScroll(c.id),
       })),
+      views: (this.board.views ?? []).map(v => ({ ...v, filter: { ...v.filter } })),
+      activeViewId: this.board.activeViewId ?? null,
       offsetX: this.offsetX,
       editing: this.editing ? { ...this.editing } : null,
       dragging: this.drag ? { cardId: this.drag.card.id, fromCol: this.drag.fromCol, targetCol: this.drag.targetCol, targetIdx: this.drag.targetIdx, started: this.drag.started } : null,
@@ -195,8 +199,12 @@ export class KanbanSurface implements ScreenUiCompositor {
 
   private cardH(c: BoardCard): number {
     let h = CARD_PAD * 2 + 20; // title line
-    if (c.desc) h += this.descLines(c).length * 16 + 4;
+    if (this.editing?.cardId === c.id) {
+      const extraLines = Math.max(0, this.editing.text.split("\n").length - 1);
+      if (extraLines) h += extraLines * 16 + 4;
+    } else if (c.desc) h += this.descLines(c).length * 16 + 4;
     if (c.tags.length > 0) h += 22;
+    if (c.external) h += 19;
     return h;
   }
 
@@ -232,7 +240,8 @@ export class KanbanSurface implements ScreenUiCompositor {
 
   private colH(col: BoardColumn): number {
     let h = HEADER_H + ADD_H + 8;
-    for (const c of col.cards) h += this.cardH(c) + CARD_GAP;
+    const cards = visibleCards(col, activeBoardView(this.board));
+    for (const c of cards) h += this.cardH(c) + CARD_GAP;
     return Math.min(h, this.rect.h - COL_TOP - 16);
   }
 
@@ -241,7 +250,8 @@ export class KanbanSurface implements ScreenUiCompositor {
     const x = this.colX(colIdx) + 8;
     let y = this.colCardsTop(col) + 4;
     const out: CardGeom[] = [];
-    for (const c of col.cards) {
+    const cards = visibleCards(col, activeBoardView(this.board));
+    for (const c of cards) {
       const h = this.cardH(c);
       out.push({ card: c, x, y, w: COL_W - 16, h });
       y += h + CARD_GAP;
@@ -319,7 +329,13 @@ export class KanbanSurface implements ScreenUiCompositor {
       const integrationButton = this.hitButton(x, y);
       if (integrationButton) {
         this.commitEdit();
-        this.openIntegration(integrationButton.id);
+        if (integrationButton.kind === "view") {
+          this.board.activeViewId = integrationButton.id === "all" ? null : integrationButton.id;
+          this.scroll.clear();
+          this.dirty();
+        } else {
+          this.openIntegration(integrationButton.kind);
+        }
         return;
       }
       if (this.editing && this.hitEditingCard(x, y)) this.syncAndroidTextInput(true);
@@ -327,8 +343,15 @@ export class KanbanSurface implements ScreenUiCompositor {
 
       const hc = this.hitCard(x, y);
       if (hc && e.button === 2) {
-        this.board.columns[hc.col]!.cards = this.board.columns[hc.col]!.cards.filter(c => c.id !== hc.geom.card.id);
-        this.dirty();
+        // Remote projection cards cannot be deleted upstream by removing the
+        // local copy — they would simply reappear on the next refresh. Use the
+        // context click for the meaningful external action instead.
+        const url = hc.geom.card.external?.url;
+        if (url) downdraft.openExternal(url);
+        else {
+          this.board.columns[hc.col]!.cards = this.board.columns[hc.col]!.cards.filter(c => c.id !== hc.geom.card.id);
+          this.dirty();
+        }
         return;
       }
       if (hc) {
@@ -347,6 +370,9 @@ export class KanbanSurface implements ScreenUiCompositor {
         if (x > this.colX(hi) + COL_W - 30) {
           const card = newCard("");
           col.cards.push(card);
+          // A new local card usually does not match a remote-only filtered
+          // projection; editing an invisible card would look like lost input.
+          this.board.activeViewId = null;
           this.editing = { colId: col.id, cardId: card.id, text: "", isNew: true };
           this.syncAndroidTextInput();
           this.dirty();
@@ -361,6 +387,7 @@ export class KanbanSurface implements ScreenUiCompositor {
         const col = this.board.columns[ai]!;
         const card = newCard("");
         col.cards.push(card);
+        this.board.activeViewId = null;
         this.editing = { colId: col.id, cardId: card.id, text: "", isNew: true };
           this.syncAndroidTextInput();
         this.dirty();
@@ -410,7 +437,7 @@ export class KanbanSurface implements ScreenUiCompositor {
       this.drag = null;
       if (!d.started) {
         // Plain click → edit card title.
-        this.editing = { colId: d.fromCol, cardId: d.card.id, text: d.card.title, isNew: false };
+        this.editing = { colId: d.fromCol, cardId: d.card.id, text: d.card.title + (d.card.desc ? `\n${d.card.desc}` : ""), isNew: false };
         this.syncAndroidTextInput();
         return;
       }
@@ -418,7 +445,7 @@ export class KanbanSurface implements ScreenUiCompositor {
         const src = this.board.columns.find(c => c.id === d.fromCol)!;
         src.cards = src.cards.filter(c => c.id !== d.card.id);
         const dst = this.board.columns.find(c => c.id === d.targetCol)!;
-        dst.cards.splice(Math.min(d.targetIdx, dst.cards.length), 0, d.card);
+        insertCardAtVisibleIndex(dst, d.card, d.targetIdx, activeBoardView(this.board));
         this.dirty();
       }
     }, -20));
@@ -444,6 +471,11 @@ export class KanbanSurface implements ScreenUiCompositor {
     this.unsubs.push(bus.onKeyDown((e, ctrl) => {
       if (!this.active || !this.editing) return;
       const key = e.key;
+      if (key === "Enter" && (e.altKey || e.shiftKey)) {
+        this.editing.text += "\n";
+        ctrl.stopPropagation();
+        return;
+      }
       if (key === "Enter") { this.commitEdit(); ctrl.stopPropagation(); return; }
       if (key === "Escape") { this.cancelEdit(); ctrl.stopPropagation(); return; }
       if (key === "Backspace") {
@@ -477,7 +509,8 @@ export class KanbanSurface implements ScreenUiCompositor {
 
   private colContentH(col: BoardColumn): number {
     let h = 8;
-    for (const c of col.cards) h += this.cardH(c) + CARD_GAP;
+    const cards = visibleCards(col, activeBoardView(this.board));
+    for (const c of cards) h += this.cardH(c) + CARD_GAP;
     return h;
   }
 
@@ -497,7 +530,11 @@ export class KanbanSurface implements ScreenUiCompositor {
         col.cards = col.cards.filter(c => c.id !== e.cardId);
       } else if (card) {
         if (!text) col.cards = col.cards.filter(c => c.id !== e.cardId);
-        else card.title = text;
+        else {
+          const lines = text.split("\n");
+          card.title = (lines[0] ?? "").trim();
+          card.desc = lines.slice(1).join("\n").trim();
+        }
       }
     }
     this.dirty();
@@ -594,7 +631,10 @@ export class KanbanSurface implements ScreenUiCompositor {
     // Page header.
     const title = this.pageTitle();
     this.text(this.rect.x + COL_X, this.rect.y + 6, "inter:600:normal", 20, title, hex(t.text));
-    const sub = `${this.board.columns.length} lists · ${this.board.columns.reduce((n, c) => n + c.cards.length, 0)} cards`;
+    const view = activeBoardView(this.board);
+    const totalCards = this.board.columns.reduce((n, c) => n + c.cards.length, 0);
+    const shownCards = visibleCardCount(this.board);
+    const sub = `${this.board.columns.length} lists · ${view ? `${shownCards}/${totalCards}` : totalCards} cards`;
     this.text(this.rect.x + COL_X + this.measure("inter:600:normal", 20, title) + 14,
       this.rect.y + 10, "inter:400:normal", 12, sub, hex(t.textFaint));
     this.buttons = [];
@@ -603,11 +643,25 @@ export class KanbanSurface implements ScreenUiCompositor {
     ([["chart", "Chart"], ["sheet", "Sheet"]] as const).forEach(([id, label]) => {
       const w = this.measure("inter:500:normal", 11, label) + 22;
       bx -= w;
-      this.buttons.unshift({ id, label, x: bx, y: by, w, h: 22 });
+      this.buttons.unshift({ id, kind: id, label, x: bx, y: by, w, h: 22 });
       p.roundedRect(bx, by, w, 22, 6, hex(t.bgPanel));
       this.text(bx + 11, by + 5, "inter:500:normal", 11, label, hex(t.textDim));
       bx -= 7;
     });
+
+    const viewDefs = [{ id: "all", title: "All" }, ...(this.board.views ?? [])];
+    if (viewDefs.length > 1) {
+      const vy = by + 2;
+      viewDefs.slice(0, 8).reverse().forEach((v) => {
+        const active = v.id === "all" ? !this.board.activeViewId : this.board.activeViewId === v.id;
+        const w = this.measure("inter:500:normal", 10, v.title) + 18;
+        bx -= w;
+        this.buttons.unshift({ id: v.id, kind: "view", label: v.title, x: bx, y: vy, w, h: 18, active });
+        p.roundedRect(bx, vy, w, 18, 9, hex(active ? t.accentSoft : t.bgPanel));
+        this.text(bx + 9, vy + 4, "inter:500:normal", 10, v.title, hex(active ? t.accent : t.textDim));
+        bx -= 5;
+      });
+    }
     ranges[0]!.end = p.quadCount;
 
     for (let i = 0; i < this.board.columns.length; i++) {
@@ -626,7 +680,8 @@ export class KanbanSurface implements ScreenUiCompositor {
       const titleStr = this.editing?.cardId === null && this.editing.colId === col.id
         ? this.editing.text : col.title;
       this.text(cx + 26, cy + 8, "inter:600:normal", 13, titleStr || " ", hex(t.text));
-      const count = `${col.cards.length}`;
+      const visible = visibleCards(col, view);
+      const count = `${view ? `${visible.length}/${col.cards.length}` : col.cards.length}`;
       const cw = this.measure("inter:500:normal", 11, count) + 12;
       p.roundedRect(cx + COL_W - cw - 34, cy + 9, cw, 16, 8, hex(t.bgHover));
       this.text(cx + COL_W - cw - 34 + 6, cy + 10, "inter:500:normal", 11, count, hex(t.textDim));
@@ -653,18 +708,29 @@ export class KanbanSurface implements ScreenUiCompositor {
         if (this.hoverCard === g.card.id && !editingThis) {
           p.roundedRect(g.x, g.y, g.w, g.h, 8, hex(t.accentSoft));
         }
-        const shown = editingThis ? this.editing!.text : g.card.title;
+        const editLines = editingThis ? this.editing!.text.split("\n") : null;
+        const shown = editLines ? editLines[0]! : g.card.title;
         if (shown || editingThis) {
           this.text(g.x + CARD_PAD, g.y + CARD_PAD - 1, "inter:500:normal", 13, shown || " ", hex(t.text));
         } else {
           this.text(g.x + CARD_PAD, g.y + CARD_PAD - 1, "inter:400:normal", 13, "New card", hex(t.textFaint));
         }
-        if (editingThis && this.blinkT % 1 < BLINK_DUTY) {
-          const tw = this.measure("inter:500:normal", 13, shown);
-          p.rect(g.x + CARD_PAD + tw + 1, g.y + CARD_PAD, 1.5, 15, hex(t.accent));
-        }
         let ty = g.y + CARD_PAD + 20;
-        if (g.card.desc) {
+        if (editLines) {
+          for (let li = 1; li < editLines.length; li++) {
+            this.text(g.x + CARD_PAD, ty, "inter:400:normal", 12, editLines[li]!, hex(t.text));
+            ty += 16;
+          }
+        }
+        if (editingThis && this.blinkT % 1 < BLINK_DUTY) {
+          const lineCount = editLines?.length ?? 1;
+          const lastLine = editLines?.[lineCount - 1] ?? shown;
+          const descLine = lineCount > 1;
+          const tw = this.measure(descLine ? "inter:400:normal" : "inter:500:normal", descLine ? 12 : 13, lastLine);
+          const cy2 = descLine ? g.y + CARD_PAD + 20 + (lineCount - 2) * 16 : g.y + CARD_PAD;
+          p.rect(g.x + CARD_PAD + tw + 1, cy2, 1.5, 15, hex(t.accent));
+        }
+        if (!editLines && g.card.desc) {
           for (const line of this.descLines(g.card)) {
             this.text(g.x + CARD_PAD, ty, "inter:400:normal", 12, line, hex(t.textDim));
             ty += 16;
@@ -680,6 +746,15 @@ export class KanbanSurface implements ScreenUiCompositor {
             this.text(tx + 6, ty + 1, "inter:500:normal", 10, tag, [1, 1, 1, 0.85]);
             tx += tw2 + 6;
           }
+        }
+        if (g.card.external) {
+          const ext = g.card.external;
+          const my = g.y + g.h - 18;
+          const left = `${ext.key}${ext.state ? ` · ${ext.state}` : ""}`;
+          this.text(g.x + CARD_PAD, my, "inter:500:normal", 9, left, hex(t.accent));
+          const who = ext.assignee ? `@${ext.assignee}` : ext.provider;
+          const ww = this.measure("inter:400:normal", 9, who);
+          this.text(g.x + g.w - CARD_PAD - ww, my, "inter:400:normal", 9, who, hex(t.textFaint));
         }
       }
 

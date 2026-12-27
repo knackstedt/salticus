@@ -8,7 +8,7 @@
 // ============================================================================
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createLogger } from "@downdraft/engine/util/logger";
 import type { TextAtlas, AtlasRegion } from "../text/atlas";
@@ -35,6 +35,15 @@ export function saveAsset(png: Uint8Array): string {
     writeFileSync(path, png);
   }
   return id;
+}
+
+
+export function deleteAsset(id: string): void {
+  try {
+    const path = assetPath(id);
+    if (existsSync(path)) unlinkSync(path);
+  } catch {
+  }
 }
 
 export function loadAsset(id: string): Uint8Array | null {

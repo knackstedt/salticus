@@ -238,12 +238,12 @@ function semanticTools(): McpToolRegistration[] {
     {
       def: {
         name: "ui_nav",
-        description: "Drive plugin UI navigation: open a plugin sidebar section and/or trigger a nav-node action. Params: view? (e.g. 'plugin:<pluginId>:<sectionId>' or 'pages'), pluginId?, sectionId?, nodeId?, action?",
+        description: "Drive plugin UI navigation: open a plugin sidebar section and/or trigger a nav-node action. Params: view? (e.g. 'plugin:<pluginId>:<sectionId>' or 'pages'), pluginId?, sectionId?, nodeId?, action?, data?",
         inputSchema: {
           type: "object",
           properties: {
             view: { type: "string" }, pluginId: { type: "string" }, sectionId: { type: "string" },
-            nodeId: { type: "string" }, action: { type: "string" },
+            nodeId: { type: "string" }, action: { type: "string" }, data: {},
           },
         },
       },
@@ -254,7 +254,7 @@ function semanticTools(): McpToolRegistration[] {
         }
         if (p.pluginId && p.sectionId) {
           const { dispatchNavAction } = await import("../plugins/core/api/ui");
-          dispatchNavAction(String(p.pluginId), String(p.sectionId), String(p.nodeId ?? ""), (p.action as string) ?? null, null);
+          dispatchNavAction(String(p.pluginId), String(p.sectionId), String(p.nodeId ?? ""), (p.action as string) ?? null, p.data ?? null);
         }
         return jsonResult({ ok: true });
       },
