@@ -29,6 +29,11 @@
   in the engine repo with `node scripts/build-native.mjs --pkg=downdraft-blitz-osr`
   (diagnose with `node scripts/check-native-symbols.mjs`). Same recipe applies
   to any engine cdylib when an FFI commit lands without a native rebuild.
+  In packaged builds first inspect `<appdir>/native/`: downdraft ≤0.15.10
+  could let platform-native's partial postinstall dir shadow the full
+  `@downdraft/native-<plat>` bundle, omitting OSR/audio/physics entirely
+  (blank chrome with `libdowndraft_blitz_osr not found`). Use ≥0.15.11;
+  the release workflow now verifies the OSR artifact before publishing.
 - html-ui panel raster scale is physical-pixel-aware via
   `src/ui/panel-scale.ts` (`panelRasterScale`). Do not reintroduce a blanket
   `scale: 2` alongside `zoom: dpr`: on a 2x Android display that rasters at
@@ -80,6 +85,14 @@
   skipped the small Java shim compile/package step — usually because the app
   picked up a stale published `@downdraft/cli` instead of the linked local
   engine packages.
+- CI release APKs must keep one signing identity. The workflow decodes
+  `ANDROID_KEYSTORE_BASE64` and signs with `ANDROID_KEYSTORE_PASSWORD` /
+  `ANDROID_KEYSTORE_ALIAS` / optional `ANDROID_KEY_PASSWORD`; the local backup
+  is `~/.android/salticus-release/`. Changing signers makes Android updates
+  fail with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, often surfaced by the GUI
+  installer as a generic "app not installed". Verify both signature and
+  launcher-icon regression with `aapt2 dump badging` — `application:` must
+  have a non-empty `icon='res/...'`.
 - Omitting `--mcp` strips the in-app MCP listener entirely. A live app whose
   forwarded `127.0.0.1:<port>/mcp` socket closes immediately is normally an
   APK built without `--mcp`, not an adb-forward problem.

@@ -88,6 +88,18 @@ jobs:
             "${key_pass_args[@]}" \
             release/salticus-android.apk
 
+      - name: Verify Linux artifact
+        working-directory: release/salticus-linux-bun
+        run: |
+          test -s salticus
+          for f in \
+            native/libdowndraft_platform.so \
+            native/libdowndraft_blitz_osr.so \
+            native/libdowndraft_webui_cef.so \
+            native/libcef.so; do
+            test -s "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+
       - name: Verify Android APK
         run: |
           test -s release/salticus-android.apk
@@ -103,6 +115,7 @@ jobs:
           test -s vulkan-1.dll
           for f in \
             native/downdraft_platform.dll \
+            native/downdraft_blitz_osr.dll \
             native/downdraft_webui_cef.dll \
             native/downdraft_cef_helper.exe \
             native/libcef.dll \
