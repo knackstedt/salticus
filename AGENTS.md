@@ -41,10 +41,26 @@
   Structural chrome changes still rebuild the small documents, but active
   page/save-label changes should use selector mutations (`setAttr`,
   `removeAttr`, `setText`) rather than `setHtml`.
+- Dependency installs: `bun install` remains the primary path. npm 11 blocks
+  dependency lifecycle scripts unless they are covered by `allowScripts`;
+  this repo explicitly denies the npm-side scripts for
+  `@downdraft/platform-native`, `koffi`, and `esbuild` because their prebuilt
+  optional platform packages resolve without postinstall on supported desktop
+  targets. Review the native-artifact layout before changing that policy.
+- `exceljs@4.4.0` is the latest upstream release but effectively stagnant.
+  package.json scopes overrides to that package for `unzipper`, `uuid`, and
+  `fast-csv`; do not run `npm audit fix --force` (npm's suggested "fix" is a
+  breaking downgrade to exceljs 1.x). The remaining fresh-install deprecation
+  noise is `glob`/`inflight` through `archiver@5`; upgrading archiver across
+  a major version breaks exceljs streaming, so don't force it casually.
 
 ## Verification
 
 - Typecheck: `bunx tsc --noEmit`
+- `bun test` shares module state across test files: partial `mock.module`
+  replacements for shared modules such as `src/text/fonts` must keep pure
+  helpers (notably `faceKey`) behaviorally faithful or unrelated rich-text
+  tests fail only in the full suite.
 - Smoke suite: `SALTICUS_PID=<pid> bun run scripts/smoke.ts` — drives a running
   instance over MCP (launch it first). To keep smoke pages out of the real
   workspace, launch the instance with `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and

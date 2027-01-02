@@ -10,7 +10,7 @@ mock.module("../../src/text/fonts", () => ({
   EMOJI_FACE: "emoji:400:normal",
   loadFaces: async () => [],
   bundledFacePath: (key: string) => key.startsWith("inter:") ? new URL("../../assets/fonts/Inter-Regular.ttf", import.meta.url).pathname : null,
-  faceKey: () => "f",
+  faceKey: (family: string, weight: number, style = "normal") => `${family}:${weight}:${style}`,
 }));
 
 const { paginateDocLayout, docExportGeometry, DOC_EXPORT_PAGE_H, DOC_EXPORT_HEADER_H, DOC_EXPORT_PAGE_BOTTOM } = await import("../../src/editor/export");

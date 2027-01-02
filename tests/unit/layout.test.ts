@@ -18,7 +18,7 @@ mock.module("../../src/text/fonts", () => ({
   EMOJI_FACE: "emoji:400:normal",
   loadFaces: async () => [],
   bundledFacePath: (key: string) => key.startsWith("inter:") ? new URL("../../assets/fonts/Inter-Regular.ttf", import.meta.url).pathname : null,
-  faceKey: () => "f",
+  faceKey: (family: string, weight: number, style = "normal") => `${family}:${weight}:${style}`,
 }));
 const { DocLayouter, CODE_BLOCK_PAD_X, CODE_BLOCK_PAD_Y } = await import("../../src/editor/layout");
 const { highlightLine, darkSyntax } = await import("../../src/editor/highlight");
